@@ -3050,8 +3050,8 @@ impl MetaStore for RedisMetaStore {
             crate::observability::MetadataOp::SetXattr,
             self.name(),
         );
-        let create_only = flags & (libc::XATTR_CREATE as u32) != 0;
-        let replace_only = flags & (libc::XATTR_REPLACE as u32) != 0;
+        let create_only = flags & (crate::meta::XATTR_CREATE as u32) != 0;
+        let replace_only = flags & (crate::meta::XATTR_REPLACE as u32) != 0;
         let result: String = redis::Script::new(SET_XATTR_LUA)
             .key(self.node_key(inode))
             .key(self.xattr_key(inode))

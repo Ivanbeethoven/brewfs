@@ -4,12 +4,15 @@
 
 pub mod cadapter;
 pub mod chunk;
+#[cfg(any(feature = "fuse", feature = "gateway-s3", feature = "gateway-webdav"))]
 pub mod cli;
 pub mod config;
+#[cfg(any(feature = "fuse", feature = "gateway-s3", feature = "gateway-webdav"))]
 pub(crate) mod console;
 pub(crate) mod control;
 pub mod daemon;
 pub(crate) mod fs;
+#[cfg(feature = "fuse")]
 pub mod fuse;
 #[cfg(any(feature = "gateway-s3", feature = "gateway-webdav"))]
 pub mod gateway;
@@ -32,6 +35,9 @@ pub mod vfs;
 
 #[cfg(feature = "workspace")]
 pub mod workspace;
+
+#[cfg(all(feature = "winfsp", windows))]
+pub mod winfsp;
 
 pub(crate) mod tikv_transaction;
 pub(crate) mod utils;

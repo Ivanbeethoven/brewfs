@@ -525,6 +525,7 @@ impl WriteBackCache for FsWriteBackCache {
 
         let slice_path = key.slice_path(&self.root);
 
+        #[cfg(unix)]
         if let Some(allocation_unit) = std::num::NonZeroU64::new(self.allocation_unit) {
             let allocation_unit = allocation_unit.get();
             let data_len = data.iter().map(Bytes::len).sum::<usize>() as u64;

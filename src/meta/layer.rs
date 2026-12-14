@@ -75,6 +75,7 @@ pub trait MetaLayer: Send + Sync {
         Ok(None)
     }
     /// Roots permits may be carried inline through actual enclosing deallocation.
+    #[cfg(feature = "fuse")]
     fn reserve_inline_roots(
         &self,
         _bytes: u64,

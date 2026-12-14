@@ -4138,8 +4138,8 @@ impl MetaStore for DatabaseMetaStore {
             .one(&txn)
             .await
             .map_err(MetaError::Database)?;
-        let create_only = flags & (libc::XATTR_CREATE as u32) != 0;
-        let replace_only = flags & (libc::XATTR_REPLACE as u32) != 0;
+        let create_only = flags & (crate::meta::XATTR_CREATE as u32) != 0;
+        let replace_only = flags & (crate::meta::XATTR_REPLACE as u32) != 0;
 
         match existing {
             Some(entry) => {

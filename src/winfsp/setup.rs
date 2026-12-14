@@ -1,0 +1,286 @@
+//! Build the BrewFS data/meta stack from a [`MountConfig`] and mount it with
+//! WinFsp.
+
+use std::sync::Arc;
+
+use anyhow::Context as _;
+
+use crate::cadapter::client::ObjectClient;
+use crate::cadapter::localfs::LocalFsBackend;
+use crate::cadapter::s3::{S3Backend, S3Config};
+use crate::chunk::bandwidth::BandwidthLimiter;
+use crate::chunk::cache::ChunksCacheConfig;
+use crate::chunk::layout::ChunkLayout;
+use crate::chunk::store::{BlockStore, BlockStoreConfig, ObjectBlockStore};
+use crate::config::{DataBackendKind, MetaBackendKind, MountConfig, VolumeFormat};
+use crate::fs::{FileSystem, FileSystemConfig};
+use crate::meta::MetaStore;
+use crate::meta::client::MetaClient;
+use crate::meta::config::{
+    CacheConfig as MetaCacheConfig, ClientOptions, Config, DatabaseConfig, DatabaseType,
+    MetaClientConfig,
+};
+use crate::meta::stores::{DatabaseMetaStore, EtcdMetaStore, RedisMetaStore, TiKvMetaStore};
+use crate::vfs::cache::config::{CacheConfig as VfsCacheConfig, WriteBackMode};
+use crate::vfs::fs::VFS;
+
+/// Validate that the requested volume format is supported by the Windows
+/// client. Only flat volumes are exposed through the WinFsp adapter for now.
+fn validate_volume_format(args: &MountConfig) -> anyhow::Result<()> {
+    match args.volume_format {
+        VolumeFormat::Flat => Ok(()),
+        other => anyhow::bail!("winfsp mount supports only volume_format=flat, got {other:?}"),
+    }
+}
+
+fn namespace_flat_volume_cache(args: &mut MountConfig) -> anyhow::Result<()> {
+    if args.volume_format != VolumeFormat::Flat {
+        return Ok(());
+    }
+    let unscoped_root = args.cache.cache_root.clone();
+    let scope = args.flat_volume_cache_scope()?;
+    args.cache.cache_root = unscoped_root.join("flat").join(&scope);
+    args.cache.volume_scope = Some(scope);
+    Ok(())
+}
+
+fn database_type_from_url(url: &str) -> DatabaseType {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
+        DatabaseType::Postgres {
+            url: url.to_string(),
+        }
+    } else {
+        DatabaseType::Sqlite {
+            url: url.to_string(),
+        }
+    }
+}
+
+async fn create_meta_store(args: &MountConfig) -> anyhow::Result<Arc<dyn MetaStore>> {
+    match args.meta_backend {
+        MetaBackendKind::Sqlx => {
+            let config = Config {
+                database: DatabaseConfig {
+                    db_config: database_type_from_url(&args.meta_url),
+                },
+                cache: MetaCacheConfig::default(),
+                client: ClientOptions::default(),
+                compact: args.compact.clone(),
+            };
+            Ok(Arc::new(DatabaseMetaStore::from_config(config).await?) as Arc<dyn MetaStore>)
+        }
+        MetaBackendKind::Etcd => {
+            if args.meta_etcd_urls.is_empty() {
+                anyhow::bail!("etcd urls must be set when meta backend is etcd");
+            }
+            let config = Config {
+                database: DatabaseConfig {
+                    db_config: DatabaseType::Etcd {
+                        urls: args.meta_etcd_urls.clone(),
+                    },
+                },
+                cache: MetaCacheConfig::default(),
+                client: ClientOptions::default(),
+                compact: args.compact.clone(),
+            };
+            Ok(Arc::new(EtcdMetaStore::from_config(config).await?) as Arc<dyn MetaStore>)
+        }
+        MetaBackendKind::Redis => {
+            let config = Config {
+                database: DatabaseConfig {
+                    db_config: DatabaseType::Redis {
+                        url: args.meta_url.clone(),
+                    },
+                },
+                cache: MetaCacheConfig::default(),
+                client: ClientOptions::default(),
+                compact: args.compact.clone(),
+            };
+            Ok(Arc::new(RedisMetaStore::from_config(config).await?) as Arc<dyn MetaStore>)
+        }
+        MetaBackendKind::TiKv => {
+            if args.meta_tikv_pd_endpoints.is_empty() {
+                anyhow::bail!("tikv PD endpoints must be set when meta backend is tikv");
+            }
+            let config = Config {
+                database: DatabaseConfig {
+                    db_config: DatabaseType::TiKv {
+                        pd_endpoints: args.meta_tikv_pd_endpoints.clone(),
+                        namespace: args.meta_tikv_namespace.clone(),
+                    },
+                },
+                cache: MetaCacheConfig::default(),
+                client: ClientOptions::default(),
+                compact: args.compact.clone(),
+            };
+            Ok(Arc::new(TiKvMetaStore::from_config(config).await?) as Arc<dyn MetaStore>)
+        }
+    }
+}
+
+fn create_localfs_client(args: &MountConfig) -> anyhow::Result<ObjectClient<LocalFsBackend>> {
+    if !args.data_dir.exists() {
+        std::fs::create_dir_all(&args.data_dir)?;
+    }
+    if !args.data_dir.is_dir() {
+        anyhow::bail!("data dir must be a directory");
+    }
+    Ok(ObjectClient::new(LocalFsBackend::new(&args.data_dir)))
+}
+
+async fn create_s3_client(args: &MountConfig) -> anyhow::Result<ObjectClient<S3Backend>> {
+    let bucket = args
+        .s3_bucket
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("s3 bucket must be set when data backend is s3"))?;
+    if bucket.is_empty() {
+        anyhow::bail!("s3 bucket must not be empty");
+    }
+    if args.s3_part_size == 0 {
+        anyhow::bail!("--s3-part-size must be greater than 0");
+    }
+    if args.s3_max_concurrency == 0 {
+        anyhow::bail!("--s3-max-concurrency must be greater than 0");
+    }
+    let backend = S3Backend::with_config(S3Config {
+        bucket,
+        region: args.s3_region.clone(),
+        endpoint: args.s3_endpoint.clone(),
+        part_size: args.s3_part_size,
+        max_concurrency: args.s3_max_concurrency,
+        force_path_style: args.s3_force_path_style,
+        disable_payload_checksum: args.s3_disable_payload_checksum,
+        rustfs_ec_block_size_hint: args.s3_rustfs_ec_block_size_hint,
+        ..Default::default()
+    })
+    .await?;
+    Ok(ObjectClient::new(backend))
+}
+
+async fn create_object_store<B>(
+    client: ObjectClient<B>,
+    layout: ChunkLayout,
+    cache: &VfsCacheConfig,
+    create_only_writes: bool,
+) -> anyhow::Result<ObjectBlockStore<B>>
+where
+    B: crate::cadapter::client::ObjectBackend + Send + Sync + 'static,
+{
+    let reuse_writeback_stage = cache.persist_write_cache_after_upload
+        && matches!(cache.writeback_mode, WriteBackMode::CommitBeforeUpload);
+    let chunks_cache_config = ChunksCacheConfig::with_budgets(
+        cache.read_memory_bytes,
+        cache.read_ssd_bytes,
+        cache.cache_root.join("chunks"),
+    )
+    .with_integrity_mode(cache.verify_cache_checksum);
+    let mut block_store_config = BlockStoreConfig {
+        block_size: layout.block_size as usize,
+        compression: cache.compression,
+        range_background_prefetch: cache.range_background_prefetch,
+        range_prefetch_working_set_factor: cache.range_prefetch_working_set_factor,
+        populate_write_cache_after_upload: cache.populate_write_cache_after_upload,
+        persist_write_cache_after_upload: cache.persist_write_cache_after_upload
+            && !reuse_writeback_stage,
+        persistent_slice_cache_dir: reuse_writeback_stage.then(|| cache.cache_root.join("chunks")),
+        create_only_writes,
+        coalesce_cold_header_range: true,
+        ..BlockStoreConfig::default()
+    };
+    if cache.read_memory_bytes == 0 {
+        block_store_config.page_cache_capacity = 0;
+    }
+    let bandwidth = BandwidthLimiter::new(&cache.bandwidth);
+    Ok(
+        ObjectBlockStore::new_with_configs_async(client, chunks_cache_config, block_store_config)
+            .await?
+            .with_bandwidth(bandwidth)
+            .with_read_fetch_policy(cache.read_fetch_policy),
+    )
+}
+
+async fn mount_with_store<S>(
+    layout: ChunkLayout,
+    store: S,
+    meta_client: Arc<MetaClient<dyn MetaStore>>,
+    args: &MountConfig,
+    mount_point: &str,
+) -> anyhow::Result<()>
+where
+    S: BlockStore + Send + Sync + 'static,
+{
+    let vfs = VFS::with_meta_layer_with_cache_config(
+        layout,
+        Arc::new(store),
+        meta_client,
+        args.compact.clone(),
+        args.cache.clone(),
+    )
+    .map_err(anyhow::Error::from)?;
+    let filesystem = FileSystem::from_vfs(vfs, FileSystemConfig::default());
+    crate::winfsp::mount(filesystem, mount_point, args.fuse_workers as u32).await
+}
+
+/// Build the volume described by `args` and mount it with WinFsp. Blocks until
+/// Ctrl-C.
+pub async fn mount_from_config(mut args: MountConfig) -> anyhow::Result<()> {
+    validate_volume_format(&args)?;
+    if args.chunk_size < args.block_size as u64 {
+        anyhow::bail!("chunk_size must be >= block_size");
+    }
+
+    let mount_point = args.mount_point.clone();
+    crate::winfsp::ensure_mount_point(mount_point.as_os_str())?;
+    let mount_point_str = mount_point.to_string_lossy().into_owned();
+
+    namespace_flat_volume_cache(&mut args)?;
+    let layout = ChunkLayout {
+        chunk_size: args.chunk_size,
+        block_size: args.block_size,
+    };
+
+    let meta_store = create_meta_store(&args)
+        .await
+        .context("create metadata store")?;
+
+    let mut meta_config = MetaClientConfig::default();
+    meta_config.options.mount_point = Some(mount_point_str.clone());
+    if let Some(ttl_ms) = args.meta_open_file_cache_ttl_ms {
+        meta_config.options.open_file_cache.ttl =
+            std::time::Duration::from_millis(ttl_ms);
+    }
+    if let Some(capacity) = args.meta_open_file_cache_capacity {
+        meta_config.options.open_file_cache.capacity = capacity;
+    }
+    meta_config.options.open_file_cache.allow_write = args.meta_allow_write_open_cache;
+    if let Some(interval_ms) = args.meta_slice_version_check_interval_ms {
+        meta_config.options.slice_version_check_interval =
+            std::time::Duration::from_millis(interval_ms);
+    }
+    meta_config.compact = args.compact.clone();
+
+    let meta_client = MetaClient::with_options(
+        meta_store,
+        meta_config.capacity.clone(),
+        meta_config.effective_ttl(),
+        meta_config.options.clone(),
+    );
+    crate::meta::layer::MetaLayer::initialize(meta_client.as_ref())
+        .await
+        .map_err(anyhow::Error::from)
+        .context("initialize metadata client")?;
+
+    match args.data_backend {
+        DataBackendKind::LocalFs => {
+            let client = create_localfs_client(&args)?;
+            let store = create_object_store(client, layout, &args.cache, false).await?;
+            mount_with_store(layout, store, meta_client, &args, &mount_point_str).await
+        }
+        DataBackendKind::S3 => {
+            let client = create_s3_client(&args).await?;
+            let store = create_object_store(client, layout, &args.cache, false).await?;
+            mount_with_store(layout, store, meta_client, &args, &mount_point_str).await
+        }
+    }
+}

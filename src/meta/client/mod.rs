@@ -8,8 +8,12 @@ use crate::control::protocol::{
     CONTROL_ACL_XATTR_NAME, ControlAclEntry, ControlDirectoryEntry, ControlFileKind,
     ControlPathMetadata, ControlRequest, ControlResponse, ControlTrashEntry, validate_acl_entries,
 };
+#[cfg(unix)]
 use crate::control::runtime::{InstanceRecord, RuntimeRegistry};
+#[cfg(unix)]
 use crate::control::server::{ControlHandler, ControlServer};
+#[cfg(not(unix))]
+use crate::control::compat::{ControlHandler, ControlServer, InstanceRecord, RuntimeRegistry};
 use crate::meta::config::{CacheCapacity, CacheTtl};
 use crate::meta::file_lock::{FileLockInfo, FileLockQuery, FileLockRange, FileLockType};
 use crate::meta::layer::MetaLayer;

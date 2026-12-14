@@ -20,6 +20,7 @@ use crate::meta::store::{
     DirEntry, FileAttr, FileType, MetaError, SetAttrFlags, SetAttrRequest, StatFsSnapshot,
 };
 use crate::vfs::fs::VFS;
+#[cfg(unix)]
 use libc::{getegid, geteuid, getgroups};
 use std::io;
 use std::sync::Arc;
@@ -268,18 +269,24 @@ impl LogContext {
 }
 
 fn make_log_context() -> LogContext {
-    // SAFETY: geteuid/getegid are thread-safe libc calls and do not dereference pointers.
-    let uid = unsafe { geteuid() as u32 };
-    let gid = unsafe { getegid() as u32 };
+    let (uid, gid) = current_ids();
     let pid = std::process::id();
     LogContext::new(uid, gid, pid)
 }
 
+#[cfg(unix)]
 fn current_ids() -> (u32, u32) {
     // SAFETY: geteuid/getegid are thread-safe libc calls and do not dereference pointers.
     let uid = unsafe { geteuid() as u32 };
     let gid = unsafe { getegid() as u32 };
     (uid, gid)
+}
+
+#[cfg(not(unix))]
+fn current_ids() -> (u32, u32) {
+    // Windows has no POSIX uid/gid; BrewFS permissions are emulated with a
+    // single fixed identity (root) on this platform.
+    (0, 0)
 }
 
 #[derive(Debug, Clone)]
@@ -309,6 +316,7 @@ impl CallerIdentity {
     }
 }
 
+#[cfg(unix)]
 fn current_groups(primary_gid: u32) -> Vec<u32> {
     let mut groups = Vec::new();
     // SAFETY: getgroups follows POSIX semantics. We first query the count with a null pointer,
@@ -327,6 +335,11 @@ fn current_groups(primary_gid: u32) -> Vec<u32> {
         groups.push(primary_gid);
     }
     groups
+}
+
+#[cfg(not(unix))]
+fn current_groups(primary_gid: u32) -> Vec<u32> {
+    vec![primary_gid]
 }
 
 /// FileSystem configuration.
@@ -411,7 +424,7 @@ fn meta_error_to_io(path: &str, err: MetaError) -> io::Error {
 pub struct FileSystem<S, M>
 where
     S: BlockStore + Send + Sync + 'static,
-    M: MetaStore + 'static,
+    M: MetaStore + ?Sized + 'static,
 {
     vfs: VFS<S, MetaClient<M>>,
     config: FileSystemConfig,
@@ -430,10 +443,13 @@ bitflags::bitflags! {
 impl<S, M> FileSystem<S, M>
 where
     S: BlockStore + Send + Sync + 'static,
-    M: MetaStore + 'static,
+    M: MetaStore + ?Sized + 'static,
 {
     /// Create a new FileSystem with default meta/client configuration.
-    pub async fn new(layout: ChunkLayout, store: S, meta: M) -> io::Result<Self> {
+    pub async fn new(layout: ChunkLayout, store: S, meta: M) -> io::Result<Self>
+    where
+        M: Sized,
+    {
         Self::with_configs(
             layout,
             store,
@@ -450,7 +466,10 @@ where
         store: S,
         meta: M,
         config: FileSystemConfig,
-    ) -> io::Result<Self> {
+    ) -> io::Result<Self>
+    where
+        M: Sized,
+    {
         Self::with_configs(layout, store, meta, MetaClientConfig::default(), config).await
     }
 
@@ -460,7 +479,10 @@ where
         store: S,
         meta: M,
         meta_config: MetaClientConfig,
-    ) -> io::Result<Self> {
+    ) -> io::Result<Self>
+    where
+        M: Sized,
+    {
         Self::with_configs(
             layout,
             store,
@@ -477,7 +499,10 @@ where
         meta: M,
         meta_config: MetaClientConfig,
         config: FileSystemConfig,
-    ) -> io::Result<Self> {
+    ) -> io::Result<Self>
+    where
+        M: Sized,
+    {
         let vfs = VFS::with_meta_client_config(layout, store, meta, meta_config)
             .await
             .map_err(|e| io::Error::other(format!("vfs init failed: {e}")))?;
@@ -512,6 +537,18 @@ where
             access_log_tx,
             next_file_id: AtomicU64::new(1),
         })
+    }
+
+    /// Wrap an already constructed VFS (for callers that need custom cache and
+    /// background settings, such as the WinFsp mount path).
+    pub fn from_vfs(vfs: VFS<S, MetaClient<M>>, config: FileSystemConfig) -> Self {
+        let access_log_tx = access_log_sender(&config);
+        Self {
+            vfs,
+            config,
+            access_log_tx,
+            next_file_id: AtomicU64::new(1),
+        }
     }
 
     fn meta_layer(&self) -> &MetaClient<M> {
@@ -1721,7 +1758,7 @@ async fn read_inode<S, M>(
 ) -> io::Result<Vec<u8>>
 where
     S: BlockStore + Send + Sync + 'static,
-    M: MetaStore + 'static,
+    M: MetaStore + ?Sized + 'static,
 {
     if len == 0 {
         return Ok(Vec::new());
@@ -1751,7 +1788,7 @@ async fn write_inode<S, M>(
 ) -> io::Result<usize>
 where
     S: BlockStore + Send + Sync + 'static,
-    M: MetaStore + 'static,
+    M: MetaStore + ?Sized + 'static,
 {
     match attr.kind {
         FileType::File => {}
@@ -1775,7 +1812,7 @@ where
 pub struct File<S, M>
 where
     S: BlockStore + Send + Sync + 'static,
-    M: MetaStore + 'static,
+    M: MetaStore + ?Sized + 'static,
 {
     id: u64,
     path: String,
@@ -1792,7 +1829,7 @@ where
 impl<S, M> File<S, M>
 where
     S: BlockStore + Send + Sync + 'static,
-    M: MetaStore + 'static,
+    M: MetaStore + ?Sized + 'static,
 {
     fn meta_layer(&self) -> &MetaClient<M> {
         self.vfs.meta_layer()
@@ -2075,7 +2112,7 @@ where
 impl<S, M> Drop for File<S, M>
 where
     S: BlockStore + Send + Sync + 'static,
-    M: MetaStore + 'static,
+    M: MetaStore + ?Sized + 'static,
 {
     fn drop(&mut self) {
         if !self.closed.load(Ordering::Acquire) {
@@ -2087,7 +2124,7 @@ where
 fn close_handle_best_effort<S, M>(vfs: VFS<S, MetaClient<M>>, fh: u64)
 where
     S: BlockStore + Send + Sync + 'static,
-    M: MetaStore + 'static,
+    M: MetaStore + ?Sized + 'static,
 {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {

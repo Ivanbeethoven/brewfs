@@ -1,0 +1,156 @@
+# BrewFS Windows 原生挂载（WinFsp）实现报告
+
+> 分支：`feature/winfsp`（**未合并到 main**，仅本地/实验分支）
+> 版本基线：`b5ca6bd`
+> 日期：2026-12-14
+
+## 1. 架构结论
+
+BrewFS 没有中心化的服务端进程。它的部署模型是：
+
+```
+Linux 服务器：  元数据后端（Redis / PostgreSQL / etcd / TiKV） + 对象存储（RustFS / MinIO / S3）
+Windows 客户端： brewfs-winfsp.exe（WinFsp 适配器 + BrewFS 客户端栈）
+Linux 客户端：   brewfs mount（FUSE 适配器 + 同一套 BrewFS 客户端栈）
+```
+
+因此"Windows 上只运行一个 adapter、BrewFS 主体在 Linux 服务器上"是成立的：
+
+- Linux 服务器侧运行元数据后端与对象存储（以及可选的 Linux FUSE/网关客户端）；
+- Windows 侧只运行 **`brewfs-winfsp.exe` 一个进程**，不运行任何 BrewFS 服务端；
+- 多个 Windows 客户端可以同时挂载同一个卷，共享同一份 Redis/对象存储元数据与数据；
+- 客户端与 Linux FUSE 走的是同一条数据路径（VFS → chunk → 对象存储，元数据走 Redis/S3），
+  中间不经过 WebDAV HTTP 协议栈，这正是性能能逼近 Linux FUSE 的原因。
+
+本次压测为与 Linux FUSE 基线对齐，对象存储用 Windows 本地盘（`local-fs`）、元数据用 WSL 中的 Redis
+（跨网络访问 `redis://172.30.252.28:16379/0`）。生产部署改为
+`--data-backend s3 --s3-endpoint http://<linux-server>:9000 ...`，对象数据就全部留在 Linux 服务器上。
+
+## 2. 实现内容（全部在 `feature/winfsp` 分支）
+
+### 2.1 Cargo feature（独立、增量）
+
+- 新增 feature `winfsp = ["dep:winfsp"]`（依赖 `winfsp` crate 0.13.2，WinFsp 2.1）；
+- 新增 feature `fuse`，`fuse-io-uring-runtime` / `fuse-tokio-runtime` 依赖它；`asyncfuse` 改为可选依赖；
+- 新增 Windows 专用二进制 `brewfs-winfsp`（`src/bin/brewfs-winfsp.rs`，`required-features = ["winfsp"]`）；
+- 原 `brewfs` 二进制增加 `required-features = ["fuse"]`；
+- `build.rs` 在启用 `winfsp` 时发射 WinFsp 动态链接延迟加载参数
+  （`rustc-link-lib=dylib=delayimp` + `/DELAYLOAD:winfsp-x64.dll`）。
+
+启用方式（仅 Windows）：
+
+```powershell
+cargo build --release -p brewfs --bin brewfs-winfsp `
+  --no-default-features --features winfsp
+```
+
+Linux 默认构建（`default = fuse-io-uring-runtime + gateway-s3 + gateway-webdav`）不受任何影响。
+
+### 2.2 Windows 适配层：`src/winfsp/`
+
+- `src/winfsp/mod.rs`：实现 `winfsp::filesystem::FileSystemContext`，把 WinFsp 回调映射到
+  `crate::fs::FileSystem`（路径级 BrewFS API）：
+  `get_security_by_name / open / create / cleanup / close / flush / get_file_info / read /
+  write / set_file_size / set_basic_info / set_delete / rename / read_directory /
+  get_volume_info / overwrite` 等；
+- 卷参数：`filesystem_name("BrewFS")`、`unicode_on_disk`、`case_sensitive_search(true)`、
+  `case_preserved_names(true)`、关闭 ACL/重解析点/命名流；
+- 每个打开的句柄保存 `WinFile<S>`：路径、inode、`DirBuffer`、是否目录、
+  `delete_on_close` 标志、以及一个真正的 BrewFS `File` 句柄（读写直接走它的 `read_at` /
+  `write_at`，避免每次按路径重开）；
+- `src/winfsp/setup.rs`：从与 `brewfs mount` 相同的 `MountConfig` 构建后端（SQLx/Redis/etcd/TiKV
+  元数据，local-fs/S3 对象存储），构造 `VFS` 与 `FileSystem`，再交给 WinFsp 挂载；
+- 挂载入口：`brewfs-winfsp mount Z: --data-backend local-fs --data-dir ... --meta-backend redis
+  --meta-url redis://...`，支持 `--config <yaml>`。
+
+### 2.3 Windows 编译支持（`#[cfg]` 平台适配，不改 Linux 行为）
+
+为让核心库在 Windows 上编译，做了最小化平台适配：
+
+| 文件 | 改动 |
+|---|---|
+| `src/lib.rs` | `fuse` 模块由 `fuse` feature 控制；`cli/console` 仅在 fuse 或 gateway feature 下编译；`winfsp` 模块仅在 `winfsp + windows` 下编译 |
+| `src/control/mod.rs` + 新 `compat.rs` | Unix 域的 `client/runtime/server` 仅在 `cfg(unix)` 编译；Windows 提供 `InstanceRecord/RuntimeRegistry/ControlServer/ControlHandler` 空实现 |
+| `src/meta/client/mod.rs` | control-plane 相关导入按平台选择真实实现 / 兼容桩 |
+| `src/fs.rs` | uid/gid 在非 Unix 固定为 root；`FileSystem` 的 `MetaStore` 泛型放宽为 `?Sized`（可接受 `dyn MetaStore`），新增 `from_vfs` |
+| `src/meta/file_lock.rs` | libc 锁常量改为与 Linux 值一致的字面常量（0/1/2） |
+| `src/meta/mod.rs` + stores | `XATTR_CREATE/REPLACE` 改为平台无关常量（1/2） |
+| `src/meta/layer.rs` | `reserve_inline_roots` 归入 `fuse` feature |
+| `src/native_base/ingest/source.rs` | 非 Unix 下用 `Metadata` 的通用字段合成 mode/mtime/identity |
+| `src/vfs/fs/mod.rs` | `FuseNotify` 在无 fuse feature 时用空实现；FUSE 读取消与 `asyncfuse::Errno` 方法归入 `fuse` feature；状态字段与构造器相应 cfg |
+| `src/vfs/mod.rs` / `stats.rs` | `fuse_read_cancel` 模块与 `RequestObserver` 实现归入 `fuse` feature |
+| `src/vfs/cache/write_back.rs` | `fallocate` 预分配仅在 Unix 执行 |
+| `src/cadapter/localfs.rs` | Windows 用 `seek_read` 实现 `read_at` |
+
+## 3. 构建环境说明
+
+Windows 侧编译 `winfsp` crate 需要：
+
+- **WinFsp 2.1 运行时**（已安装 `C:\Program Files (x86)\WinFsp`，服务 `WinFsp.Launcher`）；
+- **protoc**（`etcd-client` 的 build script，已放在 `tools/protoc/bin`，设置 `PROTOC`）；
+- **libclang**（`winfsp-sys` 的 bindgen 生成绑定，已用 `pip install --target tools/libclang libclang`，
+  设置 `LIBCLANG_PATH=...\tools\libclang\clang\native`）；
+- WinFsp SDK 头/库来自 `winfsp-sys` crate 自带副本（不依赖 `system` feature）。
+
+## 4. 功能验证
+
+挂载后通过 Windows 侧操作验证：
+
+| 操作 | 结果 |
+|---|---|
+| 挂载 `Z:`（WinFsp） | ✅ 成功，根目录可列举 |
+| 中文目录/文件名 `测试目录\子目录\hello.txt` | ✅ 创建 / 读写正常 |
+| 8 MiB 随机数据写入后回读 | ✅ SHA-256 一致 |
+| `Rename-Item` / 跨目录 `Move-Item` | ✅ 成功（修复了 WinFsp 大写目录名问题） |
+| 递归删除 `Remove-Item -Recurse` | ✅ 成功 |
+| 服务端落盘 | ✅ `D:\brewfs-winfsp-data` 出现对象文件，Redis 元数据正常 |
+
+调试发现并修复：WinFsp 默认将新路径按大写规范化（`/DEMO/hello9.txt`），导致大小写敏感的 BrewFS
+重命名返回 NotFound；将卷参数 `case_sensitive_search(true)` 后修复。
+
+## 5. 端到端性能压测（同一数据集）
+
+数据集：`D:\qy-unpacked\qy-steel-full-delivery-20261127`
+17,683 文件 / 1,789.7 MB（1,876,687,108 字节），17,683 文件校验一致。
+
+| 路径 | 耗时 | 吞吐 | 文件速率 | 相对 FUSE |
+|---|---|---|---|---|
+| Linux FUSE `cp -r`（基线） | 37.1 s | 49.6 MB/s | 476 文件/s | 1.00× |
+| **Windows WinFsp 适配器（本次）** | **75.4 s** | **23.7 MB/s** | **235 文件/s** | **2.03×** |
+| Windows rclone mount（WebDAV） | 181.2 s | 9.9 MB/s | 98 文件/s | 4.88× |
+| Windows rclone copy（WebDAV 直传） | 732.7 s | 2.4 MB/s | 24 文件/s | 19.75× |
+
+结论：WinFsp 适配器路径比 WebDAV/WebClient 快约 **2.4×**（对比 rclone mount）到 **9.7×**（对比 rclone
+copy），达到 Linux FUSE 的约 **一半**吞吐。剩余差距主要来自 Windows 文件系统回调语义（每个文件
+open/close、属性查询、robocopy 的 CreateFile/SetInformation 流程）以及每次回调到异步 VFS 的
+`block_on` 调度开销；不再经过 HTTP/WebDAV 协议栈。
+
+## 6. 已知限制 / 后续改进
+
+- 只支持 `volume_format=flat`；workspace/packed 卷暂未在 Windows 暴露；
+- 目录枚举对每个子项执行一次 `lstat` 以填充 WinFsp `FileInfo`（保证大小/时间正确），
+  超大目录首屏会慢一些（可后续用 readdir+ 批量属性优化）；
+- `set_basic_info` 仅处理时间与只读属性，ACL/安全描述符返回空描述符；
+- `get_stream_info` 返回空；命名流/重解析点/硬链接未实现（与 WinFsp 卷参数一致关闭）；
+- Windows 客户端控制平面（Unix socket）未实现，Windows 侧的 `brewfs gc/info` 管理命令暂不可用；
+- 未做 Windows 与 Linux 同时挂载同一卷的并发锁/缓存一致性专项测试；
+- 发布版二进制包含完整 debuginfo（59 MB），可后续 strip。
+
+## 7. 复现步骤
+
+```powershell
+# 1) 构建（Windows）
+$env:PROTOC="<tools>\protoc\bin\protoc.exe"
+$env:LIBCLANG_PATH="<tools>\libclang\clang\native"
+cargo build --release -p brewfs --bin brewfs-winfsp --no-default-features --features winfsp
+
+# 2) 启动 Linux 侧元数据（示例：WSL Redis 监听 0.0.0.0:16379）
+redis-server --port 16379 --bind 0.0.0.0 --protected-mode no
+
+# 3) 挂载（Windows）
+target\release\brewfs-winfsp.exe mount Z: `
+  --data-backend s3 --s3-bucket brewfs-data --s3-endpoint http://<linux-server>:9000 `
+  --meta-backend redis --meta-url redis://<linux-server>:16379/0
+```
+
+（本地联调时可用 `--data-backend local-fs --data-dir <dir>` 替代 S3。）

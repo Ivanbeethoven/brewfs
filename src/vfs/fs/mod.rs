@@ -19,7 +19,15 @@ use crate::meta::store::{
     AclRule, CreateEntryResult, MetaError, MetaStore, SetAttrFlags, SetAttrRequest, StatFsSnapshot,
 };
 use crate::posix::NAME_MAX;
+#[cfg(feature = "fuse")]
 use asyncfuse::notify::Notify as FuseNotify;
+#[cfg(not(feature = "fuse"))]
+#[derive(Clone)]
+struct FuseNotify;
+#[cfg(not(feature = "fuse"))]
+impl FuseNotify {
+    async fn invalid_inode(&self, _ino: u64, _offset: i64, _len: i64) {}
+}
 use dashmap::{DashMap, Entry};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[cfg(feature = "native-packed-base")]
@@ -372,6 +380,7 @@ where
     append_locks: DashMap<i64, Arc<Mutex<()>>>,
     split_write_barriers: DashMap<i64, SplitWriteBarrier>,
     fuse_write_order: Arc<FuseWriteOrder>,
+    #[cfg(feature = "fuse")]
     fuse_read_cancel: crate::vfs::fuse_read_cancel::ReadRegistry,
     fuse_notify: StdMutex<Option<FuseNotify>>,
     fuse_cache_ttl: std::sync::OnceLock<Duration>,
@@ -523,6 +532,7 @@ where
     fn new(
         config: Arc<VFSConfig>,
         backend: Arc<Backend<S, M>>,
+        #[cfg(feature = "fuse")]
         fuse_read_cancel: crate::vfs::fuse_read_cancel::ReadRegistry,
         #[cfg(feature = "workspace")] packed_mutation_gate: Arc<PackedMutationGate>,
     ) -> Result<Self, VfsError> {
@@ -789,6 +799,7 @@ where
             append_locks: DashMap::new(),
             split_write_barriers: DashMap::new(),
             fuse_write_order: Arc::new(FuseWriteOrder::default()),
+            #[cfg(feature = "fuse")]
             fuse_read_cancel,
             fuse_notify: StdMutex::new(None),
             fuse_cache_ttl: std::sync::OnceLock::new(),
@@ -1419,6 +1430,7 @@ where
         let meta_metrics = meta_layer.metrics();
         // Acquire the actual packed mount Roots owner before either initial
         // registry Arc is allocated. Generic unbudgeted mounts preserve Default.
+        #[cfg(feature = "fuse")]
         let fuse_read_cancel = if meta_layer.supports_fuse_read_cancellation() {
             let bytes = crate::vfs::fuse_read_cancel::ReadRegistry::roots_requested_layout_bytes()
                 .checked_add(Self::client_roots_owner_bytes())
@@ -1452,6 +1464,7 @@ where
         let state = Arc::new(VfsState::new(
             config,
             backend,
+            #[cfg(feature = "fuse")]
             fuse_read_cancel,
             #[cfg(feature = "workspace")]
             packed_mutation_gate,
@@ -1832,6 +1845,7 @@ where
         self.core.meta_layer.as_ref()
     }
 
+    #[cfg(feature = "fuse")]
     pub(crate) fn register_fuse_read(
         &self,
         unique: u64,
@@ -1851,6 +1865,7 @@ where
         self.state.fuse_read_cancel.register(unique, owner)
     }
 
+    #[cfg(feature = "fuse")]
     pub(crate) fn interrupt_fuse_read(&self, unique: u64) -> Result<(), asyncfuse::Errno> {
         self.state.fuse_read_cancel.interrupt(unique)
     }
@@ -1871,6 +1886,7 @@ where
         }
     }
 
+    #[cfg(feature = "fuse")]
     pub(crate) fn begin_fuse_client_open(
         &self,
         ino: u64,
@@ -1898,6 +1914,7 @@ where
             .map(Some)
     }
 
+    #[cfg(feature = "fuse")]
     pub(crate) fn begin_fuse_client_release(
         &self,
         ino: u64,
@@ -1913,10 +1930,12 @@ where
             .map(Some)
     }
 
+    #[cfg(feature = "fuse")]
     pub(crate) async fn prepare_fuse_client_unmount(&self) -> Result<(), asyncfuse::Errno> {
         self.state.fuse_read_cancel.prepare_unmount().await
     }
 
+    #[cfg(feature = "fuse")]
     pub(crate) async fn shutdown_fuse_reads(&self) {
         self.state.fuse_read_cancel.shutdown().await;
     }
