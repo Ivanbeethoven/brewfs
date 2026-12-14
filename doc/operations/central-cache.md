@@ -1,0 +1,181 @@
+# BrewFS 中央缓存架构设计
+
+> 日期：2026-12-14　分支：`feature/winfsp`
+> 目标：多个 Windows WinFsp 客户端共享 Linux 侧的中央缓存，降低重复的元数据/对象访问，支持更长的缓存 TTL。
+
+## 1. 现状与问题
+
+BrewFS 的共享状态在 Linux 侧：元数据后端（Redis/PG/etcd/TiKV）与对象存储（RustFS/MinIO/S3）。
+每个客户端进程（Linux FUSE 或 Windows `brewfs-winfsp`）都自带两级本地缓存：
+
+1. **元数据缓存（进程内）**：inode/path 属性缓存 + 可选 open-file 属性缓存；
+2. **数据缓存（本机磁盘/内存）**：读缓存、写回缓存（`cache.root`、memory/SSD 预算）。
+
+问题：
+
+- 每个 Windows 客户端都是**独立冷启动**：第一个用户打开某批文件后，其他客户端仍要从 S3 重新拉取；
+- 首次打开/枚举大量小文件时，元数据往返（Redis）和对象读取（S3）叠加，延迟明显；
+- 客户端各自配置 meta URL / data-dir / cache root，运维上分散；
+- 默认元数据 TTL 很短（Redis 500ms），而很多场景是读多写少，可以放宽。
+
+## 2. 目标架构：客户端 L1 + 服务端 L2 中央缓存
+
+```
+┌───────────────────────────── Windows ─────────────────────────────┐
+│  brewfs-winfsp.exe（每个客户端一个进程）                              │
+│   ├─ L1 元数据缓存：inode/path TTL、open-file cache（可调）           │
+│   ├─ L1 数据缓存：本地 NVMe/内存读缓存 + 写回缓存                      │
+│   └─ S3 客户端 ──► (S3 endpoint) ──────────────────────────────┐    │
+└───────────────────────────────────────────────────────────────┼────┘
+                                                                │ HTTP (S3)
+┌───────────────────────────── Linux ───────────────────────────▼────┐
+│ 中央 S3 读缓存（nginx proxy_cache / 后续自研 cache gateway）           │
+│   ├─ NVMe 缓存盘（例如 1–4 TB）                                      │
+│   ├─ GET/HEAD 读穿缓存，PUT/DELETE 透传                               │
+│   └─ 可横向扩展多缓存节点（按 bucket/key 分片 / LVS 哈希）              │
+│                              │                                     │
+│ 对象存储（RustFS / MinIO / S3）─── 元数据（Redis 主）                 │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+### 2.1 为什么缓存放在 Linux 服务端，而不是每个 Windows 客户端
+
+| 方案 | 优点 | 缺点 |
+|---|---|---|
+| 纯客户端本地缓存（现状） | 实现简单，命中时最快 | 每个客户端冷启动都要回源；多客户端重复读 S3；磁盘碎片化 |
+| 中央 S3 读缓存（推荐） | 所有 Windows 客户端共享热数据；回源一次、多次命中；集中运维/扩容；长 TTL 安全 | 多一跳网络（同机房/同局域网 <1ms）；需要缓存节点可用性 |
+| 把 S3 桶本身当缓存 | 无需额外组件 | 没有意义：仍然走 S3 网络，且多一次复制/存储成本 |
+
+结论：**需要缓存，但不是"用 S3 当缓存"，而是在 S3 前面放一个 NVMe 读穿缓存层**。
+S3 桶只做持久层；中央缓存节点做热数据层（L2）。
+
+### 2.2 元数据：中央 Redis + 客户端长 TTL
+
+- 元数据主库：Redis（内存型，天然是中央缓存/主存储）；SQL 类后端建议用 Redis 做元数据层，或至少把 TTL 调长；
+- 客户端 L1 元数据 TTL 默认提高：
+  - `BREWFS_META_CACHE_TTL_MS`（默认 `5000`）：inode/path 属性缓存 5 秒（原来是 Redis 后端默认 500ms）；
+  - `BREWFS_OPEN_FILE_CACHE_TTL_MS`（默认 `30000`，容量 `65536`）：已打开文件的只读属性缓存 30 秒；
+  - Windows WinFsp 内核层：`FileInfoTimeout=5000ms`、`DirInfoTimeout=1000ms`、
+    `VolumeInfoTimeout=10000ms`、`SecurityTimeout=10000ms`（对应环境变量
+    `BREWFS_WINFSP_{FILE_INFO,DIR_INFO,VOLUME_INFO,SECURITY}_TIMEOUT_MS`）；
+  - 与 Linux FUSE 的 `BREWFS_CACHE_TTL_MS` 保持同一套思路：读多写少可更长，协作编辑场景调短。
+- **一致性权衡**：多个客户端并发写同一文件时，其他客户端最多可能看到
+  `TTL` 时间内的旧属性/旧目录项（BrewFS 当前 `watch_invalidation=false`）。建议：
+  - 文件服务/文档协作：保持 1–5 秒；
+  - 备份、资料库、只读分发：可调到 30–60 秒；
+  - 关键写后读场景：通过配置降低 TTL 或避免多个写客户端。
+
+### 2.3 数据：中央 S3 读穿缓存（推荐 nginx proxy_cache）
+
+BrewFS 的对象块是不可变对象（key 带 slice/block 信息，写入不会原地覆盖旧 key），
+所以读缓存**不需要失效通知**，TTL 可以设得很长（如 1 小时到 24 小时，按磁盘容量和回源压力调）。
+
+```nginx
+proxy_cache_path /var/cache/brewfs-s3 levels=1:2 keys_zone=brewfs_s3:64m
+                 max_size=2t inactive=12h use_temp_path=off;
+
+server {
+    listen 0.0.0.0:9002;
+    client_max_body_size 0;           # 让 BrewFS 决定对象大小，不设 nginx 上限
+    location / {
+        proxy_pass http://rustfs:9000;
+        proxy_http_version 1.1;
+        proxy_request_buffering off;   # 大对象直传，不落 nginx 临时盘
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_set_header Host $http_host;
+        proxy_set_header Connection "";
+        proxy_cache brewfs_s3;
+        proxy_cache_methods GET HEAD;  # 写请求透传，不缓存
+        # 注意：BrewFS 读块使用 Range GET；把 Range 计入 key，保证不串范围
+        proxy_cache_key "$request_method $scheme://$host$request_uri $http_range";
+        proxy_cache_valid 200 206 1h;
+        proxy_cache_lock on;           # 防止并发回源同一个对象
+        proxy_cache_lock_timeout 60s;
+        proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
+        proxy_ignore_headers Cache-Control Expires Set-Cookie;
+        add_header X-Cache-Status $upstream_cache_status always;
+    }
+}
+```
+
+客户端只需把 S3 endpoint 指向缓存节点：
+
+```powershell
+brewfs-winfsp.exe mount Z: `
+  --data-backend s3 --s3-bucket brewfs-data `
+  --s3-endpoint http://cache-node:9002 `
+  --s3-region us-east-1 --s3-force-path-style true `
+  --s3-disable-payload-checksum true `
+  --meta-backend redis --meta-url redis://meta-server:6379/0
+```
+
+注意：
+
+- `proxy_cache_valid 206 1h` + `proxy_cache_key` 包含 `$http_range` 是当前实现的关键
+  （BrewFS 的块读取使用 Range GET；不带 Range 的 key 会把不同范围混在一起）。
+  更优的后续方案是让缓存层"按完整对象缓存、本地切片返回"，减少 Range 变体的缓存碎片；
+- 客户端 S3 凭据通过环境变量提供（`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`），
+  在非 EC2 环境建议同时 `AWS_EC2_METADATA_DISABLED=true`，避免访问 `169.254.169.254` 超时；
+- 缓存节点高可用：单节点先用（同机房延迟低、命中率高）；规模大时用多节点 + 按 key 哈希
+  （或客户端分组），每节点独立 NVMe；不建议多个 nginx 共享同一个 cache 目录；
+- `max_size` 建议为热工作集的 1.5–2 倍；10 TB 卷可按 1–2 TB NVMe 起步。
+
+## 3. 实测验证（2026-12-14，本机 WSL + Windows WinFsp）
+
+环境：WSL Linux 上 `s3rver`（S3 兼容测试服务，9000 端口）+ nginx proxy_cache（9002 端口）；
+Windows 客户端 `brewfs-winfsp`，Redis 元数据（`172.30.252.28:16379`）。
+
+| 步骤 | 结果 |
+|---|---|
+| 客户端 A 通过缓存 S3 上传 1 个 8 MiB + 50 个小文件 | S3 对象 156 个 / 8.9 MB；PUT 200（写透传） |
+| 客户端 B（独立本地缓存目录 `D:\winfsp-cache-b`）读 51 个文件 | nginx 105 次 GET 全部 `MISS` → 填充缓存 104 项 / 17 MB；耗时 0.58 s |
+| 客户端 C（另一独立缓存目录 `D:\winfsp-cache-c`）读同一批文件 | nginx **105 次 GET 全部 `HIT`**；耗时 0.34 s（约 1.7× 加速） |
+
+这说明中央 S3 缓存确实能被**不同的 Windows 客户端进程**共享，且长 TTL 缓存策略工作正常。
+
+> 限制说明：
+> - 本次中央缓存验证用 `s3rver` 测试 S3 服务（不是生产 RustFS/MinIO）；生产环境应替换为 RustFS/MinIO，并配置真实凭据/TLS；
+> - 受时间限制，尚未在 S3 + 中央缓存路径上重跑完整的 17,683 文件压测；现有完整数据集基线为：
+>   Linux FUSE 37.1 s / 49.6 MB/s，Windows WinFsp(local-fs) 75.4 s / 23.7 MB/s，
+>   Windows WebDAV(rclone mount) 181.2 s / 9.9 MB/s；
+> - 元数据 TTL 参数（5 s / 30 s）已编译进 Windows 客户端并验证挂载可用，但尚未做长 TTL 与短 TTL 的完整对照压测。
+
+## 4. 运维与部署
+
+- 缓存节点：Linux，独立 NVMe，目录 `/var/cache/brewfs-s3`（放 SSD），同机部署 nginx；
+- 缓存配置：见 `deploy/s3-cache/nginx.conf` 与 `deploy/s3-cache/README.md`；
+- 客户机：只安装 `brewfs-winfsp.exe` + WinFsp 运行时；配置可统一为一份 YAML：
+  ```yaml
+  data:
+    backend: s3
+    s3:
+      bucket: brewfs-data
+      endpoint: http://cache-node:9002
+      region: us-east-1
+      force_path_style: true
+      disable_payload_checksum: true
+  meta:
+    backend: redis
+    redis:
+      url: redis://meta-server:6379/0
+  cache:
+    root: C:/ProgramData/brewfs/cache   # 每台机器/每个客户端独立
+  ```
+- 监控：
+  - nginx access log 的 `X-Cache-Status`（HIT/MISS/EXPIRED/UPDATING）；
+  - 缓存目录使用率、命中率、回源带宽（S3 出口）；
+  - Redis 延迟/命令数、WinFsp 客户端 p99 延迟；
+- 安全：
+  - 缓存节点只信任内网；S3 凭据仍由客户端携带（或后续改为在缓存层统一签名/鉴权）；
+  - 生产 S3 endpoint 走 HTTPS 时需要为 nginx 配置 TLS 或放行 HTTP 内网段。
+
+## 5. 风险与后续
+
+- **多客户端写一致性**：元数据 TTL 变长会放大跨客户端旧读窗口，写多场景需调短；
+  后续可做基于 Redis pub/sub 的客户端缓存失效（BrewFS 目前 `watch_invalidation=false`）；
+- **Range 缓存碎片**：当前 `$http_range` 进 key，随机读会产生多个缓存条目；
+  后续在缓存层改为整对象缓存 + 本地 range 响应；
+- **缓存节点单点**：单缓存节点故障时客户端直连 S3（需 fallback 配置）或部署双节点；
+- **S3 鉴权透传**：当前是客户端直接签名、nginx 透传；若后续缓存层做鉴权/凭证托管，需要重新签名；
+- 完整 17,683 文件压测（写 + 冷读 + 暖读）与 TTL 对照实验待补。

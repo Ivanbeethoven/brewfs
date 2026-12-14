@@ -66,6 +66,13 @@ const STATUS_END_OF_FILE: u32 = 0xC000_0011;
 /// epoch.
 const FILETIME_UNIX_EPOCH_OFFSET: i64 = 116_444_736_000_000_000;
 
+fn env_u32(name: &str, default_value: u32) -> u32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(default_value)
+}
+
 fn fsp_from_io(error: io::Error) -> FspError {
     match error.kind() {
         ErrorKind::NotFound => FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND as i32),
@@ -851,7 +858,11 @@ where
         .directory_marker_as_next_offset(false)
         .sectors_per_allocation_unit(1)
         .sector_size(4096)
-        .max_component_length(255);
+        .max_component_length(255)
+        .file_info_timeout(env_u32("BREWFS_WINFSP_FILE_INFO_TIMEOUT_MS", 5_000))
+        .dir_info_timeout(env_u32("BREWFS_WINFSP_DIR_INFO_TIMEOUT_MS", 1_000))
+        .volume_info_timeout(env_u32("BREWFS_WINFSP_VOLUME_INFO_TIMEOUT_MS", 10_000))
+        .security_timeout(env_u32("BREWFS_WINFSP_SECURITY_TIMEOUT_MS", 10_000));
 
     let context = WinFs::new(filesystem, Handle::current());
     let mut host: FileSystemHost<WinFs<S>, FineGuard> = FileSystemHost::new(volume, context)

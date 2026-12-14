@@ -1,0 +1,85 @@
+# BrewFS central S3 read cache (nginx)
+
+## What it is
+
+A read-through cache in front of BrewFS's S3-compatible object store
+(RustFS/MinIO/S3), shared by all clients. BrewFS object blocks are immutable,
+so cached GET/HEAD responses can use long TTLs. PUT/DELETE pass through.
+
+```
+Windows brewfs-winfsp ──S3──► nginx proxy_cache (NVMe) ──S3──► RustFS/MinIO
+Linux brewfs mount    ──S3──►        (same endpoint)
+```
+
+## 1. Object store
+
+Run RustFS / MinIO on the Linux server (this directory assumes `127.0.0.1:9000`
+and bucket `brewfs-data`). Make sure the bucket exists.
+
+## 2. Cache node
+
+```bash
+sudo apt-get install -y nginx
+sudo mkdir -p /var/cache/brewfs-s3
+# adjust proxy_pass (upstream) and max_size in the copy below
+sudo cp nginx.conf /etc/nginx/conf.d/brewfs-s3-cache.conf
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+- Put `/var/cache/brewfs-s3` on local NVMe, not on NFS/CIFS.
+- Size `max_size` to 1.5-2x the hot working set; 1-2 TB is a reasonable start.
+- If the upstream is not on the same host, change `proxy_pass` and consider
+  keeping the `Host` header intact for S3 SigV4.
+- Redis for metadata is unchanged: clients still connect to it directly
+  (e.g. `redis://meta-server:6379/0`).
+
+## 3. Clients
+
+Windows `brewfs-winfsp.exe`:
+
+```powershell
+$env:AWS_ACCESS_KEY_ID="..."
+$env:AWS_SECRET_ACCESS_KEY="..."
+$env:AWS_REGION="us-east-1"
+$env:AWS_EC2_METADATA_DISABLED="true"
+brewfs-winfsp.exe mount Z: `
+  --data-backend s3 --s3-bucket brewfs-data `
+  --s3-endpoint http://cache-node:9002 `
+  --s3-force-path-style true --s3-disable-payload-checksum true `
+  --meta-backend redis --meta-url redis://meta-server:6379/0
+```
+
+Linux `brewfs mount` uses the same `--data-backend s3 --s3-endpoint` arguments.
+
+Longer metadata caching on the client (optional):
+
+```powershell
+$env:BREWFS_META_CACHE_TTL_MS="5000"           # inode/path cache, default 5 s
+$env:BREWFS_OPEN_FILE_CACHE_TTL_MS="30000"     # open-file attribute cache, default 30 s
+$env:BREWFS_WINFSP_FILE_INFO_TIMEOUT_MS="5000" # WinFsp kernel FileInfo cache
+$env:BREWFS_WINFSP_DIR_INFO_TIMEOUT_MS="1000"
+```
+
+## 4. Verify
+
+```bash
+# cache status from response header when calling the proxy
+curl -sI http://cache-node:9002/brewfs-data/chunks-v2/1/0 | grep -i x-cache-status
+# hit/miss statistics from nginx log
+grep -o 'cache=[A-Z]*' /var/log/nginx/brewfs-s3-cache.log | sort | uniq -c
+# cache footprint
+du -sh /var/cache/brewfs-s3
+```
+
+Expected: the first client read of an object/range is `cache=MISS`, subsequent
+reads by any client are `cache=HIT`.
+
+## 5. Notes / limits
+
+- The cache key includes the `Range` header (BrewFS reads blocks with Range
+  GET). Random access patterns can create several entries per object; a future
+  version should cache whole objects and slice locally.
+- A single nginx node is a single point of failure. For HA, run one cache node
+  per S3/rack and shard clients by key, or fall back to S3 directly.
+- S3 credentials are carried by each client and replayed by nginx; for a
+  centralized credential model the cache node would need to re-sign requests.

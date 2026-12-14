@@ -18,7 +18,7 @@ use crate::meta::MetaStore;
 use crate::meta::client::MetaClient;
 use crate::meta::config::{
     CacheConfig as MetaCacheConfig, ClientOptions, Config, DatabaseConfig, DatabaseType,
-    MetaClientConfig,
+    CacheTtl, MetaClientConfig,
 };
 use crate::meta::stores::{DatabaseMetaStore, EtcdMetaStore, RedisMetaStore, TiKvMetaStore};
 use crate::vfs::cache::config::{CacheConfig as VfsCacheConfig, WriteBackMode};
@@ -244,15 +244,35 @@ pub async fn mount_from_config(mut args: MountConfig) -> anyhow::Result<()> {
         .await
         .context("create metadata store")?;
 
+    let env_ms = |name: &str, default_ms: u64| -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(default_ms)
+    };
     let mut meta_config = MetaClientConfig::default();
     meta_config.options.mount_point = Some(mount_point_str.clone());
-    if let Some(ttl_ms) = args.meta_open_file_cache_ttl_ms {
-        meta_config.options.open_file_cache.ttl =
-            std::time::Duration::from_millis(ttl_ms);
-    }
-    if let Some(capacity) = args.meta_open_file_cache_capacity {
-        meta_config.options.open_file_cache.capacity = capacity;
-    }
+
+    // Central-cache friendly TTLs: metadata attributes are cached for a few
+    // seconds per client (instead of the backend's 0.5-10 s default) and the
+    // open-file attribute cache is enabled with a 30 s TTL unless overridden.
+    // Longer TTLs reduce Redis round-trips at the cost of cross-client
+    // staleness; override with BREWFS_META_CACHE_TTL_MS /
+    // BREWFS_OPEN_FILE_CACHE_TTL_MS.
+    let meta_ttl_ms = env_ms("BREWFS_META_CACHE_TTL_MS", 5_000);
+    meta_config.ttl = CacheTtl {
+        inode_ttl: std::time::Duration::from_millis(meta_ttl_ms),
+        path_ttl: std::time::Duration::from_millis(meta_ttl_ms),
+    };
+    let open_file_cache_ttl_ms = args
+        .meta_open_file_cache_ttl_ms
+        .unwrap_or_else(|| env_ms("BREWFS_OPEN_FILE_CACHE_TTL_MS", 30_000));
+    meta_config.options.open_file_cache.ttl =
+        std::time::Duration::from_millis(open_file_cache_ttl_ms);
+    meta_config.options.open_file_cache.capacity = args
+        .meta_open_file_cache_capacity
+        .unwrap_or_else(|| env_ms("BREWFS_OPEN_FILE_CACHE_CAPACITY", 65_536));
     meta_config.options.open_file_cache.allow_write = args.meta_allow_write_open_cache;
     if let Some(interval_ms) = args.meta_slice_version_check_interval_ms {
         meta_config.options.slice_version_check_interval =
