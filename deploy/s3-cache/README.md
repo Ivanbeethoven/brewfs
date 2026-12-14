@@ -76,6 +76,11 @@ reads by any client are `cache=HIT`.
 
 ## 5. Notes / limits
 
+- **Purge the cache when a volume is deleted/recreated.** Object keys are only
+  unique within a volume's lifetime; a recreated volume may reuse the same
+  `chunks-v2/...` keys and then hit stale cache entries. Also clear each
+  client's local cache root (`cache.root`) when resetting a volume. For
+  isolation, give each volume its own bucket/prefix.
 - The cache key includes the `Range` header (BrewFS reads blocks with Range
   GET). Random access patterns can create several entries per object; a future
   version should cache whole objects and slice locally.

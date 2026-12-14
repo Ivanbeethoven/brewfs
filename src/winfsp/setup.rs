@@ -1,9 +1,11 @@
 //! Build the BrewFS data/meta stack from a [`MountConfig`] and mount it with
 //! WinFsp.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::Context as _;
+use serde::Deserialize;
 
 use crate::cadapter::client::ObjectClient;
 use crate::cadapter::localfs::LocalFsBackend;
@@ -13,7 +15,7 @@ use crate::chunk::cache::ChunksCacheConfig;
 use crate::chunk::layout::ChunkLayout;
 use crate::chunk::store::{BlockStore, BlockStoreConfig, ObjectBlockStore};
 use crate::config::{DataBackendKind, MetaBackendKind, MountConfig, VolumeFormat};
-use crate::fs::{FileSystem, FileSystemConfig};
+use crate::fs::{CallerIdentity, FileSystem, FileSystemConfig};
 use crate::meta::MetaStore;
 use crate::meta::client::MetaClient;
 use crate::meta::config::{
@@ -200,6 +202,140 @@ where
     )
 }
 
+#[derive(Debug, Deserialize)]
+struct UsersFile {
+    #[serde(default)]
+    users: BTreeMap<String, UserEntry>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct UserEntry {
+    uid: u32,
+    gid: u32,
+    #[serde(default)]
+    groups: Vec<u32>,
+    /// Optional shared token; when set, the mount process must provide the
+    /// same value in `BREWFS_WINFSP_TOKEN`.
+    #[serde(default)]
+    token: Option<String>,
+}
+
+fn parse_env_groups(value: &str) -> anyhow::Result<Vec<u32>> {
+    let mut groups = Vec::new();
+    for part in value.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        groups.push(
+            part.parse::<u32>()
+                .with_context(|| format!("invalid group id '{part}'"))?,
+        );
+    }
+    Ok(groups)
+}
+
+fn current_windows_user() -> Option<String> {
+    std::env::var("BREWFS_WINFSP_USER")
+        .ok()
+        .filter(|user| !user.is_empty())
+        .or_else(|| {
+            let user = std::env::var("USERNAME").ok()?;
+            Some(match std::env::var("USERDOMAIN") {
+                Ok(domain) if !domain.is_empty() => format!("{domain}\\{user}"),
+                _ => user,
+            })
+        })
+}
+
+/// Resolve the BrewFS caller identity for this Windows mount process.
+///
+/// The Windows logon authenticates the user (the adapter runs under that
+/// user's token). This function adds a simple authorization layer: a YAML
+/// users file maps Windows accounts to POSIX `(uid, gid, groups)` identities
+/// and may require a shared token. If no users file is configured, the adapter
+/// falls back to the historical root identity for backward compatibility.
+fn resolve_identity() -> anyhow::Result<CallerIdentity> {
+    if let Ok(uid_value) = std::env::var("BREWFS_WINFSP_UID") {
+        let uid: u32 = uid_value
+            .parse()
+            .context("invalid BREWFS_WINFSP_UID (expected an integer)")?;
+        let gid: u32 = match std::env::var("BREWFS_WINFSP_GID") {
+            Ok(value) => value
+                .parse()
+                .context("invalid BREWFS_WINFSP_GID (expected an integer)")?,
+            Err(_) => uid,
+        };
+        let mut groups = match std::env::var("BREWFS_WINFSP_GROUPS") {
+            Ok(value) => parse_env_groups(&value)?,
+            Err(_) => Vec::new(),
+        };
+        if !groups.contains(&gid) {
+            groups.push(gid);
+        }
+        eprintln!(
+            "[brewfs-winfsp] identity override: uid={uid} gid={gid} groups={groups:?}"
+        );
+        return Ok(CallerIdentity::new(uid, gid, groups));
+    }
+
+    let Some(users_path) = std::env::var("BREWFS_WINFSP_USERS_FILE")
+        .ok()
+        .filter(|path| !path.is_empty())
+    else {
+        eprintln!(
+            "[brewfs-winfsp] BREWFS_WINFSP_USERS_FILE is not set; using legacy root identity (uid=0). \
+             Set it to enable per-user authorization and POSIX permission enforcement."
+        );
+        return Ok(CallerIdentity::root());
+    };
+
+    let content = std::fs::read_to_string(&users_path)
+        .with_context(|| format!("read WinFsp users file '{users_path}'"))?;
+    let file: UsersFile = serde_yaml::from_str(&content)
+        .with_context(|| format!("parse WinFsp users file '{users_path}'"))?;
+
+    let account = current_windows_user().ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot determine the current Windows user; set BREWFS_WINFSP_USER explicitly"
+        )
+    })?;
+    let short = account.rsplit('\\').next().unwrap_or(&account);
+
+    let (name, entry) = file
+        .users
+        .iter()
+        .find(|(name, _)| {
+            name.eq_ignore_ascii_case(&account) || name.eq_ignore_ascii_case(short)
+        })
+        .map(|(name, entry)| (name.clone(), entry.clone()))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Windows user '{account}' is not authorized: no matching entry in '{users_path}'"
+            )
+        })?;
+
+    if let Some(expected) = entry.token.as_deref() {
+        let provided = std::env::var("BREWFS_WINFSP_TOKEN").unwrap_or_default();
+        if provided != expected {
+            anyhow::bail!(
+                "authentication failed for Windows user '{account}': invalid or missing BREWFS_WINFSP_TOKEN"
+            );
+        }
+    }
+
+    let mut groups = entry.groups.clone();
+    if !groups.contains(&entry.gid) {
+        groups.push(entry.gid);
+    }
+    eprintln!(
+        "[brewfs-winfsp] Windows user '{account}' mapped to users.yaml entry '{name}': \
+         uid={} gid={} groups={groups:?}",
+        entry.uid, entry.gid
+    );
+    Ok(CallerIdentity::new(entry.uid, entry.gid, groups))
+}
+
 async fn mount_with_store<S>(
     layout: ChunkLayout,
     store: S,
@@ -218,7 +354,10 @@ where
         args.cache.clone(),
     )
     .map_err(anyhow::Error::from)?;
-    let filesystem = FileSystem::from_vfs(vfs, FileSystemConfig::default());
+    let config = FileSystemConfig::default()
+        .with_permissions(true)
+        .with_caller(resolve_identity()?);
+    let filesystem = FileSystem::from_vfs(vfs, config);
     crate::winfsp::mount(filesystem, mount_point, args.fuse_workers as u32).await
 }
 

@@ -1,0 +1,16 @@
+# BrewFS Windows client (WinFsp) users.
+#
+# Copy to e.g. C:\ProgramData\brewfs\users.yaml and protect it with Windows ACLs.
+# Windows account -> POSIX identity. Keys are Windows user names (case-insensitive);
+# use "DOMAIN\user" if the same short name exists in multiple domains.
+users:
+  alice:
+    uid: 1001
+    gid: 1001
+    groups: [1001, 100, 200]
+    token: "change-me-alice"   # optional; requires BREWFS_WINFSP_TOKEN to match at mount
+  bob:
+    uid: 1002
+    gid: 1002
+    groups: [1002, 100]
+    token: "change-me-bob"
