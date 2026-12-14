@@ -67,8 +67,9 @@ S3 桶只做持久层；中央缓存节点做热数据层（L2）。
 
 ### 2.3 数据：中央 S3 读穿缓存（推荐 nginx proxy_cache）
 
-BrewFS 的对象块是不可变对象（key 带 slice/block 信息，写入不会原地覆盖旧 key），
-所以读缓存**不需要失效通知**，TTL 可以设得很长（如 1 小时到 24 小时，按磁盘容量和回源压力调）。
+BrewFS 的对象块按 slice/block 唯一 key 写入，正常写入/覆盖不会复用旧 key（**需与存储实现确认**：
+若某对象 key 会被原地覆盖，则必须缩短 TTL 或做失效通知）。在这个前提下读缓存不需要
+失效通知，TTL 可以设得很长（如 1 小时到 24 小时，按磁盘容量和回源压力调）。
 
 ```nginx
 proxy_cache_path /var/cache/brewfs-s3 levels=1:2 keys_zone=brewfs_s3:64m
@@ -131,15 +132,21 @@ Windows 客户端 `brewfs-winfsp`，Redis 元数据（`172.30.252.28:16379`）�
 | 客户端 A 通过缓存 S3 上传 1 个 8 MiB + 50 个小文件 | S3 对象 156 个 / 8.9 MB；PUT 200（写透传） |
 | 客户端 B（独立本地缓存目录 `D:\winfsp-cache-b`）读 51 个文件 | nginx 105 次 GET 全部 `MISS` → 填充缓存 104 项 / 17 MB；耗时 0.58 s |
 | 客户端 C（另一独立缓存目录 `D:\winfsp-cache-c`）读同一批文件 | nginx **105 次 GET 全部 `HIT`**；耗时 0.34 s（约 1.7× 加速） |
+| 客户端 A 上传 64 MiB 对象（`big64.bin`） | S3 侧 204 个对象 / 74 MB（s3rver 测试盘） |
+| 冷客户端（`D:\winfsp-cache-cold`）读 64 MiB | nginx 16 次 GET `MISS` → 缓存增长到 120 项 / 82 MB；0.23 s（约 278 MiB/s） |
+| 暖客户端（另一独立本地缓存目录 `D:\winfsp-cache-warm`）读同一 64 MiB | nginx 16 次 GET 全部 `HIT`；0.14 s（约 457 MiB/s，1.6× 加速） |
 
-这说明中央 S3 缓存确实能被**不同的 Windows 客户端进程**共享，且长 TTL 缓存策略工作正常。
+多个**不同 Windows 客户端进程**（不同本地缓存目录）在冷读后共享了同一个中央缓存，
+第二次读取无需再回源 s3rver。
 
 > 限制说明：
 > - 本次中央缓存验证用 `s3rver` 测试 S3 服务（不是生产 RustFS/MinIO）；生产环境应替换为 RustFS/MinIO，并配置真实凭据/TLS；
 > - 受时间限制，尚未在 S3 + 中央缓存路径上重跑完整的 17,683 文件压测；现有完整数据集基线为：
 >   Linux FUSE 37.1 s / 49.6 MB/s，Windows WinFsp(local-fs) 75.4 s / 23.7 MB/s，
 >   Windows WebDAV(rclone mount) 181.2 s / 9.9 MB/s；
-> - 元数据 TTL 参数（5 s / 30 s）已编译进 Windows 客户端并验证挂载可用，但尚未做长 TTL 与短 TTL 的完整对照压测。
+> - 元数据 TTL 参数（5 s / 30 s）已编译进 Windows 客户端并验证挂载可用，但尚未做长 TTL 与短 TTL 的完整对照压测；
+> - "对象块不可变"是长 TTL 缓存的前提，需要与 BrewFS slice/block 实现确认 key 不复用；
+>   若存在原地覆盖的对象 key，则应缩短 TTL 或在缓存层做失效。
 
 ## 4. 运维与部署
 
