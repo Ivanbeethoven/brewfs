@@ -116,14 +116,17 @@ Windows 侧编译 `winfsp` crate 需要：
 | 路径 | 耗时 | 吞吐 | 文件速率 | 相对 FUSE |
 |---|---|---|---|---|
 | Linux FUSE `cp -r`（基线） | 37.1 s | 49.6 MB/s | 476 文件/s | 1.00× |
-| **Windows WinFsp 适配器（本次）** | **75.4 s** | **23.7 MB/s** | **235 文件/s** | **2.03×** |
+| **Windows WinFsp 适配器（本次，开启元数据长 TTL）** | **62.2 s** | **28.8 MB/s** | **284 文件/s** | **1.68×** |
 | Windows rclone mount（WebDAV） | 181.2 s | 9.9 MB/s | 98 文件/s | 4.88× |
 | Windows rclone copy（WebDAV 直传） | 732.7 s | 2.4 MB/s | 24 文件/s | 19.75× |
 
-结论：WinFsp 适配器路径比 WebDAV/WebClient 快约 **2.4×**（对比 rclone mount）到 **9.7×**（对比 rclone
-copy），达到 Linux FUSE 的约 **一半**吞吐。剩余差距主要来自 Windows 文件系统回调语义（每个文件
+结论：WinFsp 适配器路径比 WebDAV/WebClient 快约 **2.9×**（对比 rclone mount）到 **11.8×**（对比 rclone
+copy），达到 Linux FUSE 约 **58%** 的吞吐（1.68× 耗时）。剩余差距主要来自 Windows 文件系统回调语义（每个文件
 open/close、属性查询、robocopy 的 CreateFile/SetInformation 流程）以及每次回调到异步 VFS 的
 `block_on` 调度开销；不再经过 HTTP/WebDAV 协议栈。
+
+> 最终数据在修复 WinFsp 大目录枚举问题并开启 BrewFS 元数据长 TTL（5 s / open-file cache 30 s）
+> 后重新测量，17,683 文件 / 1,876,687,108 字节逐字节一致。
 
 ## 6. 已知限制 / 后续改进
 
@@ -134,7 +137,15 @@ open/close、属性查询、robocopy 的 CreateFile/SetInformation 流程）以�
 - `get_stream_info` 返回空；命名流/重解析点/硬链接未实现（与 WinFsp 卷参数一致关闭）；
 - Windows 客户端控制平面（Unix socket）未实现，Windows 侧的 `brewfs gc/info` 管理命令暂不可用；
 - 未做 Windows 与 Linux 同时挂载同一卷的并发锁/缓存一致性专项测试；
-- 发布版二进制包含完整 debuginfo（59 MB），可后续 strip。
+- **WinFsp 内核文件/目录属性缓存保持关闭**（`FileInfoTimeout`/`DirInfoTimeout` 为 0）：
+  实测设为非零后，大目录（>385 项）枚举会被截断（WinFsp 缓存路径与当前 `read_directory`
+  适配器不兼容）。元数据层 TTL 已另行放宽（`BREWFS_META_CACHE_TTL_MS` 默认 5 s、
+  `BREWFS_OPEN_FILE_CACHE_TTL_MS` 默认 30 s）；目录枚举已改为按完整目录大小预分配 DirBuffer；
+- 多用户鉴权/权限：Windows 登录身份 + users.yaml 映射到 POSIX uid/gid/groups（可选 token），
+  VFS 强制执行 POSIX 权限；详见 `doc/operations/winfsp-auth.md`。身份为进程级，每用户需独立挂载；
+- 中央 S3 读缓存与长 TTL 架构、部署与实测数据见 `doc/operations/central-cache.md` 与
+  `deploy/s3-cache/`；
+- 发布版二进制包含完整 debuginfo（约 59 MB），可后续 strip。
 
 ## 7. 复现步骤
 

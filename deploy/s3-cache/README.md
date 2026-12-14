@@ -56,9 +56,12 @@ Longer metadata caching on the client (optional):
 ```powershell
 $env:BREWFS_META_CACHE_TTL_MS="5000"           # inode/path cache, default 5 s
 $env:BREWFS_OPEN_FILE_CACHE_TTL_MS="30000"     # open-file attribute cache, default 30 s
-$env:BREWFS_WINFSP_FILE_INFO_TIMEOUT_MS="5000" # WinFsp kernel FileInfo cache
-$env:BREWFS_WINFSP_DIR_INFO_TIMEOUT_MS="1000"
 ```
+
+WinFsp kernel-level attribute/directory caching (FileInfoTimeout/DirInfoTimeout)
+is intentionally left at 0: non-zero values caused truncated large-directory
+listings with the current adapter and should not be enabled until that path is
+fixed.
 
 ## 4. Verify
 

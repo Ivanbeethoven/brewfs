@@ -55,9 +55,10 @@ S3 桶只做持久层；中央缓存节点做热数据层（L2）。
 - 客户端 L1 元数据 TTL 默认提高：
   - `BREWFS_META_CACHE_TTL_MS`（默认 `5000`）：inode/path 属性缓存 5 秒（原来是 Redis 后端默认 500ms）；
   - `BREWFS_OPEN_FILE_CACHE_TTL_MS`（默认 `30000`，容量 `65536`）：已打开文件的只读属性缓存 30 秒；
-  - Windows WinFsp 内核层：`FileInfoTimeout=5000ms`、`DirInfoTimeout=1000ms`、
-    `VolumeInfoTimeout=10000ms`、`SecurityTimeout=10000ms`（对应环境变量
-    `BREWFS_WINFSP_{FILE_INFO,DIR_INFO,VOLUME_INFO,SECURITY}_TIMEOUT_MS`）；
+  - Windows WinFsp 内核属性/目录缓存：当前**保持 WinFsp 默认 0**（关闭）。实测把 WinFsp 的
+    `FileInfoTimeout` / `DirInfoTimeout` 设为非零后，大目录枚举会出现截断（WinFsp 缓存路径与当前
+    `read_directory` 适配器不兼容）；因此只启用 BrewFS 元数据层 TTL，不在 WinFsp 内核层做缓存。
+    后续需要修复 WinFsp 大目录分页/缓存兼容后再启用；
   - 与 Linux FUSE 的 `BREWFS_CACHE_TTL_MS` 保持同一套思路：读多写少可更长，协作编辑场景调短。
 - **一致性权衡**：多个客户端并发写同一文件时，其他客户端最多可能看到
   `TTL` 时间内的旧属性/旧目录项（BrewFS 当前 `watch_invalidation=false`）。建议：
@@ -155,9 +156,10 @@ Windows 客户端 `brewfs-winfsp`，Redis 元数据（`172.30.252.28:16379`）�
 > 限制说明：
 > - 本次中央缓存验证用 `s3rver` 测试 S3 服务（不是生产 RustFS/MinIO）；生产环境应替换为 RustFS/MinIO，并配置真实凭据/TLS；
 > - 受时间限制，尚未在 S3 + 中央缓存路径上重跑完整的 17,683 文件压测；现有完整数据集基线为：
->   Linux FUSE 37.1 s / 49.6 MB/s，Windows WinFsp(local-fs) 75.4 s / 23.7 MB/s，
+>   Linux FUSE 37.1 s / 49.6 MB/s，Windows WinFsp(local-fs，开启元数据长 TTL) 62.2 s / 28.8 MB/s，
 >   Windows WebDAV(rclone mount) 181.2 s / 9.9 MB/s；
-> - 元数据 TTL 参数（5 s / 30 s）已编译进 Windows 客户端并验证挂载可用，但尚未做长 TTL 与短 TTL 的完整对照压测；
+> - 元数据 TTL 参数（5 s / 30 s）已编译进 Windows 客户端并验证挂载可用；完整数据集压测结果来自
+>   长 TTL 开启后的最终版本，但尚未做长 TTL 与短 TTL 的严格对照实验；
 > - "对象块不可变"是长 TTL 缓存的前提，需要与 BrewFS slice/block 实现确认 key 不复用；
 >   若存在原地覆盖的对象 key，则应缩短 TTL 或在缓存层做失效。
 

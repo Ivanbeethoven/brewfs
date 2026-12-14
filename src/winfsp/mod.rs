@@ -61,17 +61,12 @@ const STATUS_NOT_A_DIRECTORY: u32 = 0xC000_0103;
 const STATUS_DIRECTORY_NOT_EMPTY: u32 = 0xC000_0101;
 const STATUS_DISK_FULL: u32 = 0xC000_007F;
 const STATUS_END_OF_FILE: u32 = 0xC000_0011;
+const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
 
 /// 100ns intervals between 1601-01-01 (Windows FILETIME epoch) and the Unix
 /// epoch.
 const FILETIME_UNIX_EPOCH_OFFSET: i64 = 116_444_736_000_000_000;
 
-fn env_u32(name: &str, default_value: u32) -> u32 {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(default_value)
-}
 
 fn fsp_from_io(error: io::Error) -> FspError {
     match error.kind() {
@@ -168,6 +163,18 @@ fn join_vfs_path(parent: &str, name: &str) -> String {
     } else {
         format!("{parent}/{name}")
     }
+}
+
+fn directory_capacity(entries: &[(String, FileStat)]) -> u32 {
+    let base = std::mem::size_of::<DirInfo<0>>() as u64;
+    let mut total = 4096u64;
+    for name in [".", ".."] {
+        total = total.saturating_add(base + name.encode_utf16().count() as u64 * 2 + 8);
+    }
+    for (name, _) in entries {
+        total = total.saturating_add(base + name.encode_utf16().count() as u64 * 2 + 8);
+    }
+    total.min(u32::MAX as u64) as u32
 }
 
 fn is_wildcard(pattern: &str) -> bool {
@@ -652,36 +659,59 @@ where
             let path = context.path();
             let entries = self.list_dir(&path)?;
             let pattern = pattern.map(|p| p.to_string_lossy().to_string());
-            let lock = context.dir_buffer.acquire(true, None)?;
-            // Windows directory listings include the dot entries.
-            for name in [".", ".."] {
-                let mut info = DirInfo::<255>::new();
-                info.set_name(OsStr::new(name))?;
-                *info.file_info_mut() = FileInfo {
-                    file_attributes: FILE_ATTRIBUTE_DIRECTORY,
-                    ..FileInfo::default()
-                };
-                let _ = lock.write(&mut info);
-            }
-            for (name, stat) in entries {
-                if let Some(ref pattern) = pattern
-                    && !matches_wildcard(pattern, &name)
-                {
-                    continue;
+            // The WinFsp directory buffer is pre-sized from this hint. A
+            // directory listing is returned once from this buffer and then
+            // paginated by WinFsp using markers, so the buffer must hold the
+            // whole directory. Compute the exact-ish size of all entries and
+            // double on overflow (in case the driver's per-entry overhead is
+            // larger than our estimate).
+            let mut capacity = directory_capacity(&entries);
+            loop {
+                let lock = context.dir_buffer.acquire(true, Some(capacity))?;
+                let mut overflow = false;
+                // Windows directory listings include the dot entries.
+                for name in [".", ".."] {
+                    let mut info = DirInfo::<255>::new();
+                    info.set_name(OsStr::new(name))?;
+                    *info.file_info_mut() = FileInfo {
+                        file_attributes: FILE_ATTRIBUTE_DIRECTORY,
+                        ..FileInfo::default()
+                    };
+                    if lock.write(&mut info).is_err() {
+                        overflow = true;
+                        break;
+                    }
                 }
-                let mut info = DirInfo::<255>::new();
-                if info.set_name(OsStr::new(&name)).is_err() {
-                    continue;
+                if !overflow {
+                    for (name, stat) in &entries {
+                        if let Some(ref pattern) = pattern
+                            && !matches_wildcard(pattern, name)
+                        {
+                            continue;
+                        }
+                        let mut info = DirInfo::<255>::new();
+                        if info.set_name(OsStr::new(name)).is_err() {
+                            continue;
+                        }
+                        *info.file_info_mut() = file_info_from_stat(stat);
+                        if lock.write(&mut info).is_err() {
+                            overflow = true;
+                            break;
+                        }
+                    }
                 }
-                *info.file_info_mut() = file_info_from_stat(&stat);
-                // A full buffer simply ends this batch; the marker lets the
-                // next call resume from the last entry written.
-                if lock.write(&mut info).is_err() {
+                drop(lock);
+                if !overflow {
                     break;
                 }
+                if capacity >= 512 * 1024 * 1024 {
+                    return Err(FspError::NTSTATUS(STATUS_BUFFER_OVERFLOW as i32));
+                }
+                capacity = capacity.saturating_mul(2).max(64 * 1024);
             }
         }
-        Ok(context.dir_buffer.read(marker, buffer))
+        let read = context.dir_buffer.read(marker, buffer);
+        Ok(read)
     }
 
     fn rename(
@@ -858,11 +888,7 @@ where
         .directory_marker_as_next_offset(false)
         .sectors_per_allocation_unit(1)
         .sector_size(4096)
-        .max_component_length(255)
-        .file_info_timeout(env_u32("BREWFS_WINFSP_FILE_INFO_TIMEOUT_MS", 5_000))
-        .dir_info_timeout(env_u32("BREWFS_WINFSP_DIR_INFO_TIMEOUT_MS", 1_000))
-        .volume_info_timeout(env_u32("BREWFS_WINFSP_VOLUME_INFO_TIMEOUT_MS", 10_000))
-        .security_timeout(env_u32("BREWFS_WINFSP_SECURITY_TIMEOUT_MS", 10_000));
+        .max_component_length(255);
 
     let context = WinFs::new(filesystem, Handle::current());
     let mut host: FileSystemHost<WinFs<S>, FineGuard> = FileSystemHost::new(volume, context)
