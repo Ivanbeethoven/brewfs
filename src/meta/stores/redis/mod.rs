@@ -6525,3 +6525,5 @@ fn redis_err(err: redis::RedisError) -> MetaError {
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, unix))]
+mod trash_gc_tests;
