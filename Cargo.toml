@@ -350,6 +350,7 @@ dav-server = { workspace = true, optional = true }
 axum-server = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 winfsp = { version = "0.13.2", optional = true }
+winfsp-sys = { version = "0.12.1", optional = true }
 
 [features]
 observability = []
@@ -360,7 +361,7 @@ fuse = ["dep:asyncfuse"]
 fuse-io-uring-runtime = ["fuse", "asyncfuse/io-uring-runtime"]
 fuse-tokio-runtime = ["fuse", "asyncfuse/tokio-runtime"]
 # Windows native mount through WinFsp. Independent of the Linux FUSE stack.
-winfsp = ["dep:winfsp"]
+winfsp = ["dep:winfsp", "dep:winfsp-sys"]
 gateway-s3 = ["dep:s3s", "dep:tower"]
 gateway-webdav = ["dep:dav-server", "dep:axum-server", "dep:rustls"]
 hdfs-sdk = []

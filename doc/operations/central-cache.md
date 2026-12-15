@@ -132,9 +132,15 @@ brewfs-winfsp.exe mount Z: `
 因此：
 
 - "对象不可变"只在**一个卷的生命周期内**成立，不代表跨卷/卷删除重建后 key 仍然唯一；
-- 删除/重建卷时，必须同时清理对应中央 S3 缓存和所有客户端的本地缓存；生产环境最好给每个卷独立
-  bucket/prefix，或在缓存 key 中加入卷 ID/代次（volume generation）；
-- 客户端本地缓存（`cache.root`）同理，需要按卷隔离或在卷重建时清理。
+- 删除/重建卷时必须让旧缓存不可达。当前实现提供三种做法：
+  1. **每卷独立 S3 凭证（推荐，自动）**：nginx 从 SigV4 `Authorization` 头提取 access key id
+     并加入 cache key；卷重建时轮换为该卷新生成的 access key，旧缓存条目不会再被命中；
+  2. **每卷唯一 bucket/prefix**：重建卷时不复用 bucket 名（如 `brewfs-<uuid>`），
+     URI 不同即天然隔离；
+  3. **手动清缓存**：使用 `deploy/s3-cache/purge.sh`（停止 nginx → 清缓存目录 → 重启），
+     适用于无法轮换凭证/复用 bucket 的场景；
+- 客户端本地缓存（`cache.root`）无法由中央缓存失效，需要按卷隔离或在卷重建时清理；
+  建议把 `cache.root` 配成包含卷名/租户名的独立目录。
 
 ## 3. 实测验证（2026-12-14，本机 WSL + Windows WinFsp）
 

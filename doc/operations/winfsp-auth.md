@@ -18,27 +18,61 @@
 - **权限管理**：POSIX mode / owner / group 由管理员通过现有 BrewFS 工具（例如 Linux FUSE 客户端
   的 `chmod/chown`）维护；Windows 侧实时按权限执行。Windows 的只读属性会映射到属主写位
   （`FILE_ATTRIBUTE_READONLY` ↔ 去掉/恢复 `0o222` 的属主写权限）。
+- **角色（RBAC）**：users 文件可选 `roles` 段，把角色名映射到能力集合
+  （`read` / `write` / `create` / `delete` / `rename`，`admin` 代表全部），每个用户通过
+  `role` 字段绑定一个角色。适配器在 WinFsp 回调层按角色能力做粗粒度拦截（例如 viewer 不能
+  create/write/delete/rename），BrewFS VFS 仍继续做文件级 POSIX 权限检查。`admin` 角色只是
+  **绕过能力门禁**，并不会绕过 POSIX 文件权限；需要平台管理员时把该用户映射到 `uid: 0`。
 - **回退**：不配置 `BREWFS_WINFSP_USERS_FILE` 时保持历史行为（所有请求按 `uid=0/gid=0` root 执行），
-  用于兼容旧测试；生产多用户部署应始终配置 users 文件。
+  用于兼容旧测试；生产多用户部署应始终配置 users 文件。若 users 文件**没有** `roles` 段，
+  所有映射用户默认拥有全部能力（兼容第一版 users 文件）；一旦定义了 `roles`，每个用户必须
+  指定一个已定义的角色，否则挂载失败。
 
-## 2. 用户映射文件
+## 2. 用户映射与角色文件
 
 示例：`deploy/winfsp/users.yaml.example`
 
 ```yaml
+roles:
+  viewer:
+    permissions: [read]
+  editor:
+    permissions: [read, write, create, rename]
+  maintainer:
+    permissions: [read, write, create, rename, delete]
+  admin:
+    permissions: [admin]          # 等价于 read+write+create+delete+rename
+
 users:
-  alice:                      # 对应 Windows 用户名（大小写不敏感；可写 DOMAIN\alice）
+  alice:                          # 对应 Windows 用户名（大小写不敏感；可写 DOMAIN\alice）
     uid: 1001
     gid: 1001
     groups: [1001, 100, 200]
-    token: "alice-token"      # 可选；设置后必须提供 BREWFS_WINFSP_TOKEN
+    role: editor
+    token: "alice-token"          # 可选；设置后必须提供 BREWFS_WINFSP_TOKEN
   bob:
     uid: 1002
     gid: 1002
     groups: [1002, 100]
+    role: viewer
     token: "bob-token"
 ```
 
+- **能力语义**：
+
+| 能力 | 允许的操作 |
+|---|---|
+| `read` | 读取文件、列目录、打开句柄（所有角色都应有） |
+| `write` | 写/截断/覆盖已有文件、修改属性与时间 |
+| `create` | 创建文件/目录 |
+| `delete` | 删除文件/目录 |
+| `rename` | 重命名/移动 |
+| `admin` / `all` / `*` | 以上全部 |
+
+- 能力在 WinFsp 回调入口检查（`open/read_directory/read` 需 `read`，`create` 需 `create`，
+  `write/set_file_size/overwrite/set_basic_info` 需 `write`，`rename` 需 `rename`，
+  `set_delete`/cleanup 删除需 `delete`）；拒绝时返回 `STATUS_ACCESS_DENIED`。
+- 角色同时受 POSIX 权限约束：例如 editor 角色用户在 mode `0644` 的 root 文件上仍不能写。
 - Windows 用户解析顺序：`BREWFS_WINFSP_USER` → `USERDOMAIN\USERNAME` / `USERNAME`；
   匹配时同时接受完整 `DOMAIN\user` 与短用户名，大小写不敏感。
 - `groups` 自动补齐主 `gid`；若未写 `groups`，则至少包含主 `gid`。
@@ -46,14 +80,14 @@ users:
   - 通过 Windows ACL 限制 users 文件只对管理员/服务账户可读；
   - 或用更安全的凭据来源（Windows 凭据管理器、Hashicorp Vault、Azure Key Vault 等）替换
     环境变量 token。
-- 管理员也可用环境变量直接指定身份（用于调试、自动化测试）：
+- 管理员也可用环境变量直接指定身份（用于调试、自动化测试），此时能力为全部：
 
 | 环境变量 | 说明 |
 |---|---|
-| `BREWFS_WINFSP_USERS_FILE` | YAML 用户映射文件路径；未设置则使用 legacy root |
+| `BREWFS_WINFSP_USERS_FILE` | YAML 用户/角色映射文件路径；未设置则使用 legacy root |
 | `BREWFS_WINFSP_USER` | 覆盖当前 Windows 用户名解析（测试用） |
 | `BREWFS_WINFSP_TOKEN` | 当用户条目配置了 `token` 时必须匹配 |
-| `BREWFS_WINFSP_UID` / `BREWFS_WINFSP_GID` / `BREWFS_WINFSP_GROUPS` | 直接指定 POSIX 身份（优先于 users 文件；逗号分隔 groups） |
+| `BREWFS_WINFSP_UID` / `BREWFS_WINFSP_GID` / `BREWFS_WINFSP_GROUPS` | 直接指定 POSIX 身份（优先于 users 文件；逗号分隔 groups），能力为全部 |
 
 ## 3. 使用
 
@@ -124,6 +158,19 @@ Error: authentication failed for Windows user 'bob': invalid or missing BREWFS_W
 
 使用 Linux FUSE 挂载同一卷检查属主，`ls -lan` 结果确认 `alice-new.txt` 为 `1001:1001`、
 `bob-new.txt` 为 `1002:1002`，权限位均由 BrewFS 元数据保存。
+
+### 4.1 角色能力层（已实现，Windows 端联调待补）
+
+角色能力层已加入 WinFsp 适配器并通过 Windows release 构建；但当前测试会话在 Windows 休眠/恢复后
+失去了管理员令牌，WinFsp 挂载返回 `0xD0000022`（不挂载任何卷），因此角色能力的端到端挂载测试
+尚未在本次会话重跑。待以管理员身份重新执行挂载后，按以下矩阵补测：
+
+| 角色 | 期望 |
+|---|---|
+| viewer（read） | 可列目录/读；创建、写入、删除、改名返回 Access denied |
+| editor（read+write+create+rename） | 可创建/写入/改名；删除返回 Access denied |
+| maintainer（read+write+create+rename+delete） | 可创建/写入/改名/删除 |
+| admin（全部） | 同 maintainer（要绕过 POSIX mode 还需映射 uid 0） |
 
 ## 5. 局限与后续
 

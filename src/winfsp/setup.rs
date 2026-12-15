@@ -206,6 +206,11 @@ where
 struct UsersFile {
     #[serde(default)]
     users: BTreeMap<String, UserEntry>,
+    /// Optional role definitions. If this map is absent/empty, every mapped
+    /// user gets all capabilities (backward compatible with the first version
+    /// of the users file). When roles are defined, each user must reference one.
+    #[serde(default)]
+    roles: BTreeMap<String, RoleEntry>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -218,6 +223,35 @@ struct UserEntry {
     /// same value in `BREWFS_WINFSP_TOKEN`.
     #[serde(default)]
     token: Option<String>,
+    /// Optional role name (key in `roles`).
+    #[serde(default)]
+    role: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct RoleEntry {
+    /// Capability names: read, write, create, delete, rename (or admin/all).
+    #[serde(default)]
+    permissions: Vec<String>,
+}
+
+fn parse_role_permissions(names: &[String]) -> anyhow::Result<u32> {
+    use crate::winfsp::permission;
+    let mut mask = 0u32;
+    for name in names {
+        mask |= match name.trim().to_ascii_lowercase().as_str() {
+            "read" | "list" => permission::READ,
+            "write" => permission::WRITE,
+            "create" => permission::CREATE,
+            "delete" | "unlink" => permission::DELETE,
+            "rename" | "move" => permission::RENAME,
+            "admin" | "all" | "*" => permission::ALL,
+            other => anyhow::bail!(
+                "unknown role permission '{other}' (expected read, write, create, delete, rename, or admin)"
+            ),
+        };
+    }
+    Ok(mask)
 }
 
 fn parse_env_groups(value: &str) -> anyhow::Result<Vec<u32>> {
@@ -255,7 +289,8 @@ fn current_windows_user() -> Option<String> {
 /// users file maps Windows accounts to POSIX `(uid, gid, groups)` identities
 /// and may require a shared token. If no users file is configured, the adapter
 /// falls back to the historical root identity for backward compatibility.
-fn resolve_identity() -> anyhow::Result<CallerIdentity> {
+fn resolve_identity() -> anyhow::Result<(CallerIdentity, u32)> {
+    use crate::winfsp::permission;
     if let Ok(uid_value) = std::env::var("BREWFS_WINFSP_UID") {
         let uid: u32 = uid_value
             .parse()
@@ -276,7 +311,7 @@ fn resolve_identity() -> anyhow::Result<CallerIdentity> {
         eprintln!(
             "[brewfs-winfsp] identity override: uid={uid} gid={gid} groups={groups:?}"
         );
-        return Ok(CallerIdentity::new(uid, gid, groups));
+        return Ok((CallerIdentity::new(uid, gid, groups), permission::ALL));
     }
 
     let Some(users_path) = std::env::var("BREWFS_WINFSP_USERS_FILE")
@@ -287,7 +322,7 @@ fn resolve_identity() -> anyhow::Result<CallerIdentity> {
             "[brewfs-winfsp] BREWFS_WINFSP_USERS_FILE is not set; using legacy root identity (uid=0). \
              Set it to enable per-user authorization and POSIX permission enforcement."
         );
-        return Ok(CallerIdentity::root());
+        return Ok((CallerIdentity::root(), permission::ALL));
     };
 
     let content = std::fs::read_to_string(&users_path)
@@ -324,16 +359,39 @@ fn resolve_identity() -> anyhow::Result<CallerIdentity> {
         }
     }
 
+    // Role-based capabilities. With no `roles` section the file retains the
+    // old full-access behaviour; once roles exist, every user must have a
+    // defined role.
+    let permissions = if file.roles.is_empty() {
+        permission::ALL
+    } else {
+        let role_name = entry.role.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Windows user '{account}' has no role assigned in '{users_path}' (roles are defined, so a role is required)"
+            )
+        })?;
+        let role = file
+            .roles
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(role_name))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "role '{role_name}' for Windows user '{account}' is not defined in '{users_path}'"
+                )
+            })?;
+        parse_role_permissions(&role.1.permissions)?
+    };
+
     let mut groups = entry.groups.clone();
     if !groups.contains(&entry.gid) {
         groups.push(entry.gid);
     }
     eprintln!(
         "[brewfs-winfsp] Windows user '{account}' mapped to users.yaml entry '{name}': \
-         uid={} gid={} groups={groups:?}",
+         uid={} gid={} groups={groups:?} permissions=0x{permissions:x}",
         entry.uid, entry.gid
     );
-    Ok(CallerIdentity::new(entry.uid, entry.gid, groups))
+    Ok((CallerIdentity::new(entry.uid, entry.gid, groups), permissions))
 }
 
 async fn mount_with_store<S>(
@@ -354,11 +412,12 @@ where
         args.cache.clone(),
     )
     .map_err(anyhow::Error::from)?;
+    let (identity, permissions) = resolve_identity()?;
     let config = FileSystemConfig::default()
         .with_permissions(true)
-        .with_caller(resolve_identity()?);
+        .with_caller(identity);
     let filesystem = FileSystem::from_vfs(vfs, config);
-    crate::winfsp::mount(filesystem, mount_point, args.fuse_workers as u32).await
+    crate::winfsp::mount(filesystem, mount_point, args.fuse_workers as u32, permissions).await
 }
 
 /// Build the volume described by `args` and mount it with WinFsp. Blocks until

@@ -68,6 +68,13 @@ const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
 const FILETIME_UNIX_EPOCH_OFFSET: i64 = 116_444_736_000_000_000;
 
 
+fn env_u32(name: &str, default_value: u32) -> u32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(default_value)
+}
+
 fn fsp_from_io(error: io::Error) -> FspError {
     match error.kind() {
         ErrorKind::NotFound => FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND as i32),
@@ -238,6 +245,20 @@ where
     }
 }
 
+/// Capability bits granted by a role in the users file.
+///
+/// The WinFsp process runs as one Windows user, so these capabilities apply to
+/// every request handled by this mount. They are enforced in addition to the
+/// normal POSIX permission checks in the BrewFS VFS.
+pub mod permission {
+    pub const READ: u32 = 1 << 0;
+    pub const WRITE: u32 = 1 << 1;
+    pub const CREATE: u32 = 1 << 2;
+    pub const DELETE: u32 = 1 << 3;
+    pub const RENAME: u32 = 1 << 4;
+    pub const ALL: u32 = READ | WRITE | CREATE | DELETE | RENAME;
+}
+
 /// WinFsp file system context backed by a BrewFS volume.
 pub struct WinFs<S>
 where
@@ -245,16 +266,30 @@ where
 {
     fs: Arc<FileSystem<S, dyn MetaStore>>,
     runtime: Handle,
+    permissions: u32,
 }
 
 impl<S> WinFs<S>
 where
     S: BlockStore + Send + Sync + 'static,
 {
-    pub fn new(fs: FileSystem<S, dyn MetaStore>, runtime: Handle) -> Self {
+    pub fn new(
+        fs: FileSystem<S, dyn MetaStore>,
+        runtime: Handle,
+        permissions: u32,
+    ) -> Self {
         Self {
             fs: Arc::new(fs),
             runtime,
+            permissions,
+        }
+    }
+
+    fn require(&self, permission: u32) -> winfsp::Result<()> {
+        if self.permissions & permission == permission {
+            Ok(())
+        } else {
+            Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED as i32))
         }
     }
 
@@ -436,6 +471,7 @@ where
         granted_access: u32,
         file_info: &mut OpenFileInfo,
     ) -> winfsp::Result<Self::FileContext> {
+        self.require(permission::READ)?;
         let path = vfs_path(file_name);
         let (read, write) = requested_access(granted_access);
         let flags = OpenFlags {
@@ -491,6 +527,7 @@ where
         _extra_buffer_is_reparse_point: bool,
         file_info: &mut OpenFileInfo,
     ) -> winfsp::Result<Self::FileContext> {
+        self.require(permission::CREATE)?;
         let path = vfs_path(file_name);
         let wants_directory = create_options & FILE_DIRECTORY_FILE != 0;
         if wants_directory {
@@ -560,8 +597,15 @@ where
     }
 
     fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
-        let should_delete = flags & FSP_CLEANUP_DELETE != 0
+        let requested_delete = flags & FSP_CLEANUP_DELETE != 0
             || context.delete_on_close.load(Ordering::Acquire);
+        let should_delete = requested_delete && self.require(permission::DELETE).is_ok();
+        if requested_delete && !should_delete {
+            tracing::warn!(
+                path = %context.path(),
+                "winfsp cleanup delete denied by role"
+            );
+        }
         if should_delete {
             if let Some(mut file) = context.handle.lock().expect("handle lock").take() {
                 let _ = self.block(file.flush());
@@ -638,6 +682,7 @@ where
         _extra_buffer: Option<&[u8]>,
         file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
+        self.require(permission::WRITE)?;
         let path = context.path();
         self.block(self.fs.truncate(&path, 0)).map_err(fsp_from_io)?;
         let stat = self.stat(&path)?;
@@ -652,6 +697,7 @@ where
         marker: DirMarker<'_>,
         buffer: &mut [u8],
     ) -> winfsp::Result<u32> {
+        self.require(permission::READ)?;
         if !context.is_dir {
             return Err(FspError::NTSTATUS(STATUS_NOT_A_DIRECTORY as i32));
         }
@@ -721,6 +767,7 @@ where
         new_file_name: &U16CStr,
         replace_if_exists: bool,
     ) -> winfsp::Result<()> {
+        self.require(permission::RENAME)?;
         let old_path = context.path();
         let new_path = vfs_path(new_file_name);
         if !replace_if_exists && self.lstat(&new_path).is_ok() {
@@ -742,6 +789,7 @@ where
         _last_change_time: u64,
         file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
+        self.require(permission::WRITE)?;
         let path = context.path();
         let current = self.stat(&path)?;
         let mut request = SetAttrRequest::default();
@@ -776,6 +824,9 @@ where
         _file_name: &U16CStr,
         delete_file: bool,
     ) -> winfsp::Result<()> {
+        if delete_file {
+            self.require(permission::DELETE)?;
+        }
         context
             .delete_on_close
             .store(delete_file, Ordering::Release);
@@ -789,6 +840,7 @@ where
         _set_allocation_size: bool,
         file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
+        self.require(permission::WRITE)?;
         let path = context.path();
         {
             let mut guard = context.handle.lock().expect("handle lock");
@@ -810,6 +862,7 @@ where
         buffer: &mut [u8],
         offset: u64,
     ) -> winfsp::Result<u32> {
+        self.require(permission::READ)?;
         let guard = context.handle.lock().expect("handle lock");
         let Some(file) = guard.as_ref() else {
             return Ok(0);
@@ -827,6 +880,7 @@ where
         _constrained_io: bool,
         file_info: &mut FileInfo,
     ) -> winfsp::Result<u32> {
+        self.require(permission::WRITE)?;
         let guard = context.handle.lock().expect("handle lock");
         let Some(file) = guard.as_ref() else {
             return Err(FspError::NTSTATUS(STATUS_INVALID_PARAMETER as i32));
@@ -866,6 +920,7 @@ pub async fn mount<S>(
     filesystem: FileSystem<S, dyn MetaStore>,
     mount_point: &str,
     threads: u32,
+    permissions: u32,
 ) -> anyhow::Result<()>
 where
     S: BlockStore + Send + Sync + 'static,
@@ -890,12 +945,68 @@ where
         .sector_size(4096)
         .max_component_length(255);
 
-    let context = WinFs::new(filesystem, Handle::current());
+    // WinFsp kernel metadata cache. The Rust `VolumeParams` wrapper does not
+    // expose the timeout-validity bits, and it leaves VolumeParams.Version at
+    // 0 (the legacy layout where DirInfoTimeout is forced to FileInfoTimeout).
+    // Set the current layout and control the timeouts explicitly. In
+    // particular, keep DirInfoTimeout at 0 by default: with a non-zero value
+    // the WinFsp kernel directory cache truncated large directory listings
+    // with the current adapter, while file-info caching is safe.
+    let file_info_ms = env_u32("BREWFS_WINFSP_FILE_INFO_TIMEOUT_MS", 5_000);
+    let dir_info_ms = env_u32("BREWFS_WINFSP_DIR_INFO_TIMEOUT_MS", 0);
+    let volume_info_ms = env_u32("BREWFS_WINFSP_VOLUME_INFO_TIMEOUT_MS", 10_000);
+    let security_ms = env_u32("BREWFS_WINFSP_SECURITY_TIMEOUT_MS", 10_000);
+    volume.file_info_timeout(file_info_ms);
+    // WinFsp's Rust wrapper does not expose the timeout-validity bits and
+    // leaves `VolumeParams.Version` at 0. With Version=0 the WinFsp kernel uses
+    // the legacy layout and forces DirInfoTimeout to FileInfoTimeout. The
+    // `BREWFS_WINFSP_VPARAMS` switch selects how much of the newer layout we
+    // enable (used to isolate driver behaviour while bringing the cache up):
+    //   off     - legacy layout (no kernel cache unless timeouts are 0)
+    //   version - current VolumeParams.Version only
+    //   full    - current Version + explicit timeout validity bits
+    let vparams_mode =
+        std::env::var("BREWFS_WINFSP_VPARAMS").unwrap_or_else(|_| "full".to_string());
+    // SAFETY: `VolumeParams` is `#[repr(transparent)]` over
+    // `FSP_FSCTL_VOLUME_PARAMS`; the wrapper only lacks accessors for these
+    // raw fields. The pointer is valid for the duration of this function and
+    // `volume` is not moved while the pointer is in use.
+    unsafe {
+        let raw = &mut *(&mut volume as *mut VolumeParams
+            as *mut winfsp_sys::FSP_FSCTL_VOLUME_PARAMS);
+        match vparams_mode.as_str() {
+            "version" => {
+                raw.Version = std::mem::size_of::<winfsp_sys::FSP_FSCTL_VOLUME_PARAMS>() as u16;
+            }
+            "full" => {
+                raw.Version = std::mem::size_of::<winfsp_sys::FSP_FSCTL_VOLUME_PARAMS>() as u16;
+                raw.set_DirInfoTimeoutValid(1);
+                raw.DirInfoTimeout = dir_info_ms;
+                raw.set_VolumeInfoTimeoutValid(1);
+                raw.VolumeInfoTimeout = volume_info_ms;
+                raw.set_SecurityTimeoutValid(1);
+                raw.SecurityTimeout = security_ms;
+            }
+            _ => {}
+        }
+    }
+    eprintln!(
+        "[brewfs-winfsp] WinFsp kernel cache mode={vparams_mode}: FileInfoTimeout={file_info_ms}ms \
+         DirInfoTimeout={dir_info_ms}ms VolumeInfoTimeout={volume_info_ms}ms \
+         SecurityTimeout={security_ms}ms"
+    );
+
+    let context = WinFs::new(filesystem, Handle::current(), permissions);
     let mut host: FileSystemHost<WinFs<S>, FineGuard> = FileSystemHost::new(volume, context)
         .map_err(|error| anyhow::anyhow!("create WinFsp file system host: {error}"))?;
 
     host.mount(mount_point.to_string())
-        .map_err(|error| anyhow::anyhow!("mount {mount_point}: {error}"))?;
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "mount {mount_point}: {error} (WinFsp mounting may require an elevated/administrator session; \
+                 on 0xD0000022/STATUS_ACCESS_DENIED run the adapter from an elevated prompt)"
+            )
+        })?;
     host.start_with_threads(threads)
         .map_err(|error| anyhow::anyhow!("start WinFsp dispatcher: {error}"))?;
 
@@ -914,19 +1025,25 @@ pub fn is_drive_letter(mount_point: &str) -> bool {
     bytes.len() == 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic()
 }
 
-/// Ensure a directory mount point exists. Drive-letter mount points are left
-/// untouched.
+/// Validate a directory mount point. WinFsp creates directory mount points
+/// itself (with FILE_CREATE), so the target directory must not exist yet; its
+/// parent is created if needed. Drive-letter mount points are left untouched.
 pub fn ensure_mount_point(mount_point: &OsStr) -> anyhow::Result<()> {
     let text = mount_point.to_string_lossy();
     if is_drive_letter(&text) {
         return Ok(());
     }
     let path = std::path::Path::new(mount_point);
-    if !path.exists() {
-        std::fs::create_dir_all(path)?;
+    if path.exists() {
+        anyhow::bail!(
+            "WinFsp directory mount point '{}' already exists; WinFsp creates the mount directory itself, so pass a new/non-existent path",
+            path.display()
+        );
     }
-    if !path.is_dir() {
-        anyhow::bail!("mount point must be a directory");
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
     }
     Ok(())
 }

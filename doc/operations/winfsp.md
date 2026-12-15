@@ -137,12 +137,16 @@ open/close、属性查询、robocopy 的 CreateFile/SetInformation 流程）以�
 - `get_stream_info` 返回空；命名流/重解析点/硬链接未实现（与 WinFsp 卷参数一致关闭）；
 - Windows 客户端控制平面（Unix socket）未实现，Windows 侧的 `brewfs gc/info` 管理命令暂不可用；
 - 未做 Windows 与 Linux 同时挂载同一卷的并发锁/缓存一致性专项测试；
-- **WinFsp 内核文件/目录属性缓存保持关闭**（`FileInfoTimeout`/`DirInfoTimeout` 为 0）：
-  实测设为非零后，大目录（>385 项）枚举会被截断（WinFsp 缓存路径与当前 `read_directory`
-  适配器不兼容）。元数据层 TTL 已另行放宽（`BREWFS_META_CACHE_TTL_MS` 默认 5 s、
-  `BREWFS_OPEN_FILE_CACHE_TTL_MS` 默认 30 s）；目录枚举已改为按完整目录大小预分配 DirBuffer；
-- 多用户鉴权/权限：Windows 登录身份 + users.yaml 映射到 POSIX uid/gid/groups（可选 token），
-  VFS 强制执行 POSIX 权限；详见 `doc/operations/winfsp-auth.md`。身份为进程级，每用户需独立挂载；
+- **WinFsp 内核属性缓存**：已实现（默认 `FileInfoTimeout=5s`、`VolumeInfoTimeout=10s`、
+  `SecurityTimeout=10s`，`DirInfoTimeout=0`；可用 `BREWFS_WINFSP_*_TIMEOUT_MS` /
+  `BREWFS_WINFSP_VPARAMS` 调整）。目录缓存（DirInfoTimeout ≠ 0）仍会触发大目录截断，默认关闭；
+  元数据层 TTL 已另行放宽（`BREWFS_META_CACHE_TTL_MS` 默认 5 s、
+  `BREWFS_OPEN_FILE_CACHE_TTL_MS` 默认 30 s）；目录枚举已改为按完整目录大小预分配 DirBuffer。
+  **注意**：本轮自动化会话在 Windows 恢复后失去管理员令牌，WinFsp 挂载（包括 rclone 的 WinFsp
+  挂载）都返回 `0xD0000022`，因此内核缓存的 Windows 端到端验证需在管理员环境中重新运行；
+- 多用户鉴权/权限：Windows 登录身份 + users.yaml 映射到 POSIX uid/gid/groups + 可选角色（RBAC
+  能力）+ 可选 token，VFS 强制执行 POSIX 权限；详见 `doc/operations/winfsp-auth.md` 与
+  `doc/operations/multitenancy.md`。身份为进程级，每用户需独立挂载；
 - 中央 S3 读缓存与长 TTL 架构、部署与实测数据见 `doc/operations/central-cache.md` 与
   `deploy/s3-cache/`；
 - 发布版二进制包含完整 debuginfo（约 59 MB），可后续 strip。

@@ -77,13 +77,31 @@ du -sh /var/cache/brewfs-s3
 Expected: the first client read of an object/range is `cache=MISS`, subsequent
 reads by any client are `cache=HIT`.
 
-## 5. Notes / limits
+## 5. Cache invalidation / volume reset
 
-- **Purge the cache when a volume is deleted/recreated.** Object keys are only
-  unique within a volume's lifetime; a recreated volume may reuse the same
-  `chunks-v2/...` keys and then hit stale cache entries. Also clear each
-  client's local cache root (`cache.root`) when resetting a volume. For
-  isolation, give each volume its own bucket/prefix.
+Object keys are only unique within a volume's lifetime; a recreated volume may
+reuse the same `chunks-v2/...` keys, so stale central cache entries must not be
+reachable. Choose one of:
+
+1. **Per-volume credentials (recommended, automatic):** give each volume/tenant
+   its own S3 access key. The nginx config extracts the SigV4 access key id from
+   the `Authorization` header and includes it in the cache key. When a volume is
+   deleted and recreated, issue a new access key; old entries can no longer be
+   hit. Client configs only carry the credentials, no cache code changes.
+2. **Unique bucket per volume:** never reuse a bucket name for a recreated
+   volume (e.g. `brewfs-<uuid>`). The bucket is part of the URI/cache key.
+3. **Manual purge:** `sudo ./purge.sh` stops nginx, removes the cache directory,
+   and restarts nginx. Use it if credentials and bucket are reused.
+
+Also clear every client's local cache root (`cache.root`) when resetting a
+volume, or give each mount/volume a distinct local cache root. The central
+cache cannot invalidate local client caches.
+
+## 6. Notes / limits
+
+- **The cache key includes the access key id from Authorization**; if clients
+  use the same S3 access key for different volumes on the same endpoint, the
+  keys are not isolated (but the bucket paths still differ if buckets differ).
 - The cache key includes the `Range` header (BrewFS reads blocks with Range
   GET). Random access patterns can create several entries per object; a future
   version should cache whole objects and slice locally.

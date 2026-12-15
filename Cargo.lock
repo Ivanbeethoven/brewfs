@@ -1287,6 +1287,7 @@ dependencies = [
  "url",
  "uuid",
  "winfsp",
+ "winfsp-sys",
  "zstd",
 ]
 
