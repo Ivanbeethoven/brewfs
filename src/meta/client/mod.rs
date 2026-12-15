@@ -3,6 +3,8 @@ mod path_trie;
 pub mod session;
 
 use crate::chunk::SliceDesc;
+#[cfg(not(unix))]
+use crate::control::compat::{ControlHandler, ControlServer, InstanceRecord, RuntimeRegistry};
 use crate::control::job::{GcJobResult, JobManager};
 use crate::control::protocol::{
     CONTROL_ACL_XATTR_NAME, ControlAclEntry, ControlDirectoryEntry, ControlFileKind,
@@ -12,8 +14,6 @@ use crate::control::protocol::{
 use crate::control::runtime::{InstanceRecord, RuntimeRegistry};
 #[cfg(unix)]
 use crate::control::server::{ControlHandler, ControlServer};
-#[cfg(not(unix))]
-use crate::control::compat::{ControlHandler, ControlServer, InstanceRecord, RuntimeRegistry};
 use crate::meta::config::{CacheCapacity, CacheTtl};
 use crate::meta::file_lock::{FileLockInfo, FileLockQuery, FileLockRange, FileLockType};
 use crate::meta::layer::MetaLayer;

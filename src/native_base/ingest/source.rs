@@ -331,16 +331,15 @@ impl LocalDirSource {
                     None,
                 )
             } else if file_type.is_file() {
-                let group = source_hardlink_key(&metadata).map(|key| {
-                    match inode_groups.get(&key) {
+                let group =
+                    source_hardlink_key(&metadata).map(|key| match inode_groups.get(&key) {
                         Some(group) => *group,
                         None => {
                             let group = inode_groups.len() as u64 + 1;
                             inode_groups.insert(key, group);
                             group
                         }
-                    }
-                });
+                    });
                 (
                     EntryKind::File {
                         size: metadata.len(),

@@ -67,7 +67,6 @@ const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
 /// epoch.
 const FILETIME_UNIX_EPOCH_OFFSET: i64 = 116_444_736_000_000_000;
 
-
 fn env_u32(name: &str, default_value: u32) -> u32 {
     std::env::var(name)
         .ok()
@@ -273,11 +272,7 @@ impl<S> WinFs<S>
 where
     S: BlockStore + Send + Sync + 'static,
 {
-    pub fn new(
-        fs: FileSystem<S, dyn MetaStore>,
-        runtime: Handle,
-        permissions: u32,
-    ) -> Self {
+    pub fn new(fs: FileSystem<S, dyn MetaStore>, runtime: Handle, permissions: u32) -> Self {
         Self {
             fs: Arc::new(fs),
             runtime,
@@ -343,7 +338,10 @@ where
             let child = join_vfs_path(path, &entry.name);
             match self.block(self.fs.lstat(&child)) {
                 Ok(stat) => out.push((entry.name, stat)),
-                Err(_) => out.push((entry.name.clone(), self.synthetic_entry(&entry.name, entry.ino, entry.kind))),
+                Err(_) => out.push((
+                    entry.name.clone(),
+                    self.synthetic_entry(&entry.name, entry.ino, entry.kind),
+                )),
             }
         }
         Ok(out)
@@ -367,7 +365,10 @@ where
                 exclusive: false,
                 mode: 0,
             };
-            file = Some(self.block(self.fs.open(&path, flags)).map_err(fsp_from_io)?);
+            file = Some(
+                self.block(self.fs.open(&path, flags))
+                    .map_err(fsp_from_io)?,
+            );
         }
         Ok(WinFile {
             path: StdMutex::new(path),
@@ -406,7 +407,9 @@ where
             exclusive: false,
             mode: 0o644,
         };
-        let file = self.block(self.fs.open(&path, flags)).map_err(fsp_from_io)?;
+        let file = self
+            .block(self.fs.open(&path, flags))
+            .map_err(fsp_from_io)?;
         Ok(WinFile {
             path: StdMutex::new(path),
             ino: stat.inode(),
@@ -420,11 +423,7 @@ where
 
 fn requested_access(granted_access: u32) -> (bool, bool) {
     let read = granted_access
-        & (FILE_READ_DATA
-            | FILE_READ_EA
-            | FILE_READ_ATTRIBUTES
-            | GENERIC_READ
-            | GENERIC_ALL)
+        & (FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES | GENERIC_READ | GENERIC_ALL)
         != 0;
     let write = granted_access
         & (FILE_WRITE_DATA
@@ -558,7 +557,9 @@ where
                     exclusive: false,
                     mode: 0,
                 };
-                let file = self.block(self.fs.open(&path, flags)).map_err(fsp_from_io)?;
+                let file = self
+                    .block(self.fs.open(&path, flags))
+                    .map_err(fsp_from_io)?;
                 let stat = file.info().clone();
                 fill_open_file_info(file_info, &stat);
                 return Ok(WinFile {
@@ -583,7 +584,9 @@ where
             exclusive: true,
             mode: 0,
         };
-        let file = self.block(self.fs.open(&path, flags)).map_err(fsp_from_io)?;
+        let file = self
+            .block(self.fs.open(&path, flags))
+            .map_err(fsp_from_io)?;
         let stat = file.info().clone();
         fill_open_file_info(file_info, &stat);
         Ok(WinFile {
@@ -597,8 +600,8 @@ where
     }
 
     fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
-        let requested_delete = flags & FSP_CLEANUP_DELETE != 0
-            || context.delete_on_close.load(Ordering::Acquire);
+        let requested_delete =
+            flags & FSP_CLEANUP_DELETE != 0 || context.delete_on_close.load(Ordering::Acquire);
         let should_delete = requested_delete && self.require(permission::DELETE).is_ok();
         if requested_delete && !should_delete {
             tracing::warn!(
@@ -684,7 +687,8 @@ where
     ) -> winfsp::Result<()> {
         self.require(permission::WRITE)?;
         let path = context.path();
-        self.block(self.fs.truncate(&path, 0)).map_err(fsp_from_io)?;
+        self.block(self.fs.truncate(&path, 0))
+            .map_err(fsp_from_io)?;
         let stat = self.stat(&path)?;
         *file_info = file_info_from_stat(&stat);
         Ok(())
@@ -867,7 +871,9 @@ where
         let Some(file) = guard.as_ref() else {
             return Ok(0);
         };
-        let read = self.block(file.read_at(buffer, offset)).map_err(fsp_from_io)?;
+        let read = self
+            .block(file.read_at(buffer, offset))
+            .map_err(fsp_from_io)?;
         Ok(read as u32)
     }
 
@@ -972,8 +978,8 @@ where
     // raw fields. The pointer is valid for the duration of this function and
     // `volume` is not moved while the pointer is in use.
     unsafe {
-        let raw = &mut *(&mut volume as *mut VolumeParams
-            as *mut winfsp_sys::FSP_FSCTL_VOLUME_PARAMS);
+        let raw =
+            &mut *(&mut volume as *mut VolumeParams as *mut winfsp_sys::FSP_FSCTL_VOLUME_PARAMS);
         match vparams_mode.as_str() {
             "version" => {
                 raw.Version = std::mem::size_of::<winfsp_sys::FSP_FSCTL_VOLUME_PARAMS>() as u16;

@@ -532,8 +532,7 @@ where
     fn new(
         config: Arc<VFSConfig>,
         backend: Arc<Backend<S, M>>,
-        #[cfg(feature = "fuse")]
-        fuse_read_cancel: crate::vfs::fuse_read_cancel::ReadRegistry,
+        #[cfg(feature = "fuse")] fuse_read_cancel: crate::vfs::fuse_read_cancel::ReadRegistry,
         #[cfg(feature = "workspace")] packed_mutation_gate: Arc<PackedMutationGate>,
     ) -> Result<Self, VfsError> {
         let stats = Arc::new(crate::vfs::stats::FsStats::new());

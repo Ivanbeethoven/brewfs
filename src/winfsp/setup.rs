@@ -19,8 +19,8 @@ use crate::fs::{CallerIdentity, FileSystem, FileSystemConfig};
 use crate::meta::MetaStore;
 use crate::meta::client::MetaClient;
 use crate::meta::config::{
-    CacheConfig as MetaCacheConfig, ClientOptions, Config, DatabaseConfig, DatabaseType,
-    CacheTtl, MetaClientConfig,
+    CacheConfig as MetaCacheConfig, CacheTtl, ClientOptions, Config, DatabaseConfig, DatabaseType,
+    MetaClientConfig,
 };
 use crate::meta::stores::{DatabaseMetaStore, EtcdMetaStore, RedisMetaStore, TiKvMetaStore};
 use crate::vfs::cache::config::{CacheConfig as VfsCacheConfig, WriteBackMode};
@@ -308,9 +308,7 @@ fn resolve_identity() -> anyhow::Result<(CallerIdentity, u32)> {
         if !groups.contains(&gid) {
             groups.push(gid);
         }
-        eprintln!(
-            "[brewfs-winfsp] identity override: uid={uid} gid={gid} groups={groups:?}"
-        );
+        eprintln!("[brewfs-winfsp] identity override: uid={uid} gid={gid} groups={groups:?}");
         return Ok((CallerIdentity::new(uid, gid, groups), permission::ALL));
     }
 
@@ -340,9 +338,7 @@ fn resolve_identity() -> anyhow::Result<(CallerIdentity, u32)> {
     let (name, entry) = file
         .users
         .iter()
-        .find(|(name, _)| {
-            name.eq_ignore_ascii_case(&account) || name.eq_ignore_ascii_case(short)
-        })
+        .find(|(name, _)| name.eq_ignore_ascii_case(&account) || name.eq_ignore_ascii_case(short))
         .map(|(name, entry)| (name.clone(), entry.clone()))
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -391,7 +387,10 @@ fn resolve_identity() -> anyhow::Result<(CallerIdentity, u32)> {
          uid={} gid={} groups={groups:?} permissions=0x{permissions:x}",
         entry.uid, entry.gid
     );
-    Ok((CallerIdentity::new(entry.uid, entry.gid, groups), permissions))
+    Ok((
+        CallerIdentity::new(entry.uid, entry.gid, groups),
+        permissions,
+    ))
 }
 
 async fn mount_with_store<S>(
@@ -417,7 +416,13 @@ where
         .with_permissions(true)
         .with_caller(identity);
     let filesystem = FileSystem::from_vfs(vfs, config);
-    crate::winfsp::mount(filesystem, mount_point, args.fuse_workers as u32, permissions).await
+    crate::winfsp::mount(
+        filesystem,
+        mount_point,
+        args.fuse_workers as u32,
+        permissions,
+    )
+    .await
 }
 
 /// Build the volume described by `args` and mount it with WinFsp. Blocks until
