@@ -117,7 +117,7 @@ Windows 侧编译 `winfsp` crate 需要：
 |---|---|---|---|---|
 | Linux FUSE `cp -r`（基线） | 37.1 s | 49.6 MB/s | 476 文件/s | 1.00× |
 | **Windows WinFsp 适配器（本次，开启元数据长 TTL）** | **62.2 s** | **28.8 MB/s** | **284 文件/s** | **1.68×** |
-| Windows WinFsp + RustFS/nginx 中央缓存（2026-12-15 新测） | 89.9 s | 19.9 MB/s | 197 文件/s | 2.42× |
+| Windows WinFsp + RustFS/nginx 中央缓存（2026-12-15 新测，最终二进制） | 67.3 s | 26.6 MB/s | 263 文件/s | 1.81× |
 | Windows rclone mount（WebDAV） | 181.2 s | 9.9 MB/s | 98 文件/s | 4.88× |
 | Windows rclone copy（WebDAV 直传） | 732.7 s | 2.4 MB/s | 24 文件/s | 19.75× |
 
@@ -133,8 +133,10 @@ open/close、属性查询、robocopy 的 CreateFile/SetInformation 流程）以�
 
 - 管理员会话中 WinFsp 挂载正常，日志确认 `WinFsp kernel cache mode=full`：
   `FileInfoTimeout=5000ms`、`DirInfoTimeout=0ms`、`VolumeInfoTimeout=10000ms`、`SecurityTimeout=10000ms`。
-- WinFsp + RustFS/nginx 单客户端复制完整数据集：89.9 s、19.9 MB/s、197 files/s，目标 17,683 文件 /
-  1,876,687,108 字节一致；大目录 QY70 3,168 条完整列出。
+- WinFsp + RustFS/nginx 单客户端复制完整数据集：最终二进制 67.3 s、26.6 MB/s、263 files/s
+  （另一轮源页缓存较冷时为 89.9 s、19.9 MB/s、197 files/s），目标 17,683 文件 /
+  1,876,687,108 字节一致；大目录 QY70 3,168 条完整列出。源文件页缓存冷热会造成明显波动，
+  引用时需注明条件。
 - 3 个独立 WinFsp 客户端并发写（完整数据集分片）：wall 30.64 s，聚合 58.4 MB/s，577 files/s，
   三个分片树哈希与源一致；4 个客户端并发读同一 5,894 文件 / 625.6 MB 目录：wall 33.61 s，
   聚合 71.0 MB/s，701 files/s，nginx 47,152 次 GET 中 75.0% HIT。
