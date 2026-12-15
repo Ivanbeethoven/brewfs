@@ -1,7 +1,6 @@
-# BrewFS 中央缓存架构设计
+# BrewFS S3 代理与缓存实验
 
-> 日期：2026-12-14　分支：`feature/winfsp`
-> 目标：多个 Windows WinFsp 客户端共享 Linux 侧的中央缓存，降低重复的元数据/对象访问，支持更长的缓存 TTL。
+> 当前部署模板逐请求转发给对象存储验签，关闭共享响应缓存。第 3 节记录旧实验配置的性能数据。
 
 ## 1. 现状与问题
 
@@ -19,7 +18,7 @@ BrewFS 的共享状态在 Linux 侧：元数据后端（Redis/PG/etcd/TiKV）与
 - 默认元数据 TTL 很短（Redis 500ms），而很多场景是读多写少，可以放宽。
 
 ## 2. 目标架构：客户端 L1 + 服务端 L2 中央缓存
-
+## 2. 客户端本地缓存与服务端 S3 代理
 ```
 ┌───────────────────────────── Windows ─────────────────────────────┐
 │  brewfs-winfsp.exe（每个客户端一个进程）                              │
@@ -30,10 +29,7 @@ BrewFS 的共享状态在 Linux 侧：元数据后端（Redis/PG/etcd/TiKV）与
                                                                 │ HTTP (S3)
 ┌───────────────────────────── Linux ───────────────────────────▼────┐
 │ 中央 S3 读缓存（nginx proxy_cache / 后续自研 cache gateway）           │
-│   ├─ NVMe 缓存盘（例如 1–4 TB）                                      │
-│   ├─ GET/HEAD 读穿缓存，PUT/DELETE 透传                               │
-│   └─ 可横向扩展多缓存节点（按 bucket/key 分片 / LVS 哈希）              │
-│                              │                                     │
+│ nginx 代理（可选）→ 上游校验每次请求，保留 Host、Range 和 HEAD       │
 │ 对象存储（RustFS / MinIO / S3）─── 元数据（Redis 主）                 │
 └────────────────────────────────────────────────────────────────────┘
 ```
@@ -44,11 +40,10 @@ BrewFS 的共享状态在 Linux 侧：元数据后端（Redis/PG/etcd/TiKV）与
 |---|---|---|
 | 纯客户端本地缓存（现状） | 实现简单，命中时最快 | 每个客户端冷启动都要回源；多客户端重复读 S3；磁盘碎片化 |
 | 中央 S3 读缓存（推荐） | 所有 Windows 客户端共享热数据；回源一次、多次命中；集中运维/扩容；长 TTL 安全 | 多一跳网络（同机房/同局域网 <1ms）；需要缓存节点可用性 |
-| 把 S3 桶本身当缓存 | 无需额外组件 | 没有意义：仍然走 S3 网络，且多一次复制/存储成本 |
+| 共享读缓存（历史实验） | 重复读取可减少回源 | 命中前必须逐请求验签、鉴权并处理对象失效 |
 
 结论：**需要缓存，但不是"用 S3 当缓存"，而是在 S3 前面放一个 NVMe 读穿缓存层**。
-S3 桶只做持久层；中央缓存节点做热数据层（L2）。
-
+当前可直连对象存储，或使用下述透传代理统一入口。
 ### 2.2 元数据：中央 Redis + 客户端长 TTL
 
 - 元数据主库：Redis（内存型，天然是中央缓存/主存储）；SQL 类后端建议用 Redis 做元数据层，或至少把 TTL 调长；
@@ -67,57 +62,13 @@ S3 桶只做持久层；中央缓存节点做热数据层（L2）。
   - 关键写后读场景：通过配置降低 TTL 或避免多个写客户端。
 
 ### 2.3 数据：中央 S3 读穿缓存（推荐 nginx proxy_cache）
+### 2.3 数据请求与签名
 
-BrewFS 的对象块按 slice/block 唯一 key 写入，正常写入/覆盖不会复用旧 key（**需与存储实现确认**：
-若某对象 key 会被原地覆盖，则必须缩短 TTL 或做失效通知）。在这个前提下读缓存不需要
-失效通知，TTL 可以设得很长（如 1 小时到 24 小时，按磁盘容量和回源压力调）。
+[nginx 模板](../../deploy/s3-cache/nginx.conf) 显式关闭共享缓存。Access key ID
+只能标识签名者，不能验证当前请求的签名、时效及权限。GET、HEAD、Range GET、PUT
+和 DELETE 都转发给对象存储。响应头 `X-Cache-Status` 固定为 `BYPASS`。
 
-```nginx
-map $http_authorization $brewfs_s3_access_key {
-    ~*Credential=([^/]+)/ $1;
-    default "";
-}
-proxy_cache_path /var/cache/brewfs-s3 levels=1:2 keys_zone=brewfs_s3:64m
-                 max_size=2t inactive=12h use_temp_path=off;
-
-server {
-    listen 0.0.0.0:9002;
-    client_max_body_size 0;           # 让 BrewFS 决定对象大小，不设 nginx 上限
-    error_page 418 = @head_passthrough;
-    location / {
-        if ($request_method = HEAD) { return 418; }  # nginx 缓存会把 HEAD 改 GET，绕过
-        proxy_pass http://rustfs:9000;
-        proxy_http_version 1.1;
-        proxy_request_buffering off;   # 大对象直传，不落 nginx 临时盘
-        proxy_read_timeout 3600s;
-        proxy_send_timeout 3600s;
-        proxy_set_header Host $http_host;
-        proxy_set_header Connection "";
-        proxy_set_header Range $http_range;          # 缓存 MISS 时 nginx 默认会丢 Range
-        proxy_cache brewfs_s3;
-        proxy_cache_methods GET;       # 写请求透传，不缓存
-        # 注意：BrewFS 读块使用 Range GET；把 Range 与 access key 都计入 key
-        proxy_cache_key "$request_method $scheme://$host$request_uri $http_range $brewfs_s3_access_key";
-        proxy_cache_valid 200 206 1h;
-        proxy_cache_lock on;           # 防止并发回源同一个对象
-        proxy_cache_lock_timeout 60s;
-        proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
-        proxy_ignore_headers Cache-Control Expires Set-Cookie;
-        add_header X-Cache-Status $upstream_cache_status always;
-    }
-    location @head_passthrough {
-        proxy_pass http://rustfs:9000;
-        proxy_http_version 1.1;
-        proxy_set_header Host $http_host;
-        proxy_set_header Connection "";
-        proxy_read_timeout 3600s;
-        proxy_send_timeout 3600s;
-    }
-}
-```
-
-客户端只需把 S3 endpoint 指向缓存节点：
-
+客户端可把 S3 endpoint 指向代理节点。
 ```powershell
 brewfs-winfsp.exe mount Z: `
   --data-backend s3 --s3-bucket brewfs-data `
@@ -128,20 +79,7 @@ brewfs-winfsp.exe mount Z: `
 ```
 
 注意：
-
-- `proxy_cache_valid 200 206 1h` + `proxy_cache_key` 包含 `$http_range` 是当前实现的关键
-  （BrewFS 的块读取使用 Range GET；不带 Range 的 key 会把不同范围混在一起）。
-  更优的后续方案是让缓存层"按完整对象缓存、本地切片返回"，减少 Range 变体的缓存碎片；
-- **SigV4 兼容（已用 RustFS 1.0.7 验证）**：nginx 的 proxy cache 会 (1) 把 HEAD 请求以 GET
-  发往上游、(2) 在 Range 请求缓存 MISS 时丢掉 Range 头；两者都会让 RustFS 报
-  `SignatureDoesNotMatch` / `missing signed header: range`。当前配置用 `error_page 418` +
-  `@head_passthrough` 让 HEAD 跳过缓存，并用 `proxy_set_header Range $http_range` 强制转发
-  Range；`proxy_cache_methods` 只需 GET；
-- 客户端 S3 凭据通过环境变量提供（`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`），
-  在非 EC2 环境建议同时 `AWS_EC2_METADATA_DISABLED=true`，避免访问 `169.254.169.254` 超时；
-- 缓存节点高可用：单节点先用（同机房延迟低、命中率高）；规模大时用多节点 + 按 key 哈希
-  （或客户端分组），每节点独立 NVMe；不建议多个 nginx 共享同一个 cache 目录；
-- `max_size` 建议为热工作集的 1.5–2 倍；10 TB 卷可按 1–2 TB NVMe 起步。
+部署和验证步骤见 [S3 代理说明](../../deploy/s3-cache/README.md)。
 
 ### 2.4 卷重建与缓存失效（实测发现）
 
@@ -152,16 +90,10 @@ brewfs-winfsp.exe mount Z: `
 因此：
 
 - "对象不可变"只在**一个卷的生命周期内**成立，不代表跨卷/卷删除重建后 key 仍然唯一；
-- 删除/重建卷时必须让旧缓存不可达。当前实现提供三种做法：
-  1. **每卷独立 S3 凭证（推荐，自动）**：nginx 从 SigV4 `Authorization` 头提取 access key id
-     并加入 cache key；卷重建时轮换为该卷新生成的 access key，旧缓存条目不会再被命中；
-  2. **每卷唯一 bucket/prefix**：重建卷时不复用 bucket 名（如 `brewfs-<uuid>`），
-     URI 不同即天然隔离；
-  3. **手动清缓存**：使用 `deploy/s3-cache/purge.sh`（停止 nginx → 清缓存目录 → 重启），
-     适用于无法轮换凭证/复用 bucket 的场景；
-- 客户端本地缓存（`cache.root`）无法由中央缓存失效，需要按卷隔离或在卷重建时清理；
-  建议把 `cache.root` 配成包含卷名/租户名的独立目录。
+- 新卷使用独立 bucket，客户端按卷隔离 `cache.root`。退役旧缓存前先排空未完成的写回。
+- 升级时替换旧配置，确认所有请求都已回源。兼容脚本 `purge.sh` 不会删除旧目录或操作服务。
 
+## 3. 历史测试（旧版共享缓存配置）
 ### 3.1 Windows WinFsp + s3rver（2026-12-14）
 
 环境：WSL Linux 上 `s3rver`（S3 兼容测试服务，9000 端口）+ nginx proxy_cache（9002 端口）；
@@ -230,9 +162,7 @@ RustFS 1.0.7 从源码构建（release，单个数据目录）。nginx 配置加
   读取新文件：第一次读 `MISS`，换一个客户端/本地缓存再读 `HIT`，内容哈希正确。
 - 两个 bucket 写入同一 key、不同内容时，经 nginx 读取均先 `MISS` 后 `HIT` 且内容不串，
   确认 bucket 是 cache key 的一部分；本测试卷使用全新 bucket，旧卷缓存条目不可达。
-- 卷删除/重建继续遵循第 2.4 节：新 bucket 或轮换 per-volume access key；客户端使用独立/清空后的
-  `cache.root`，`purge.sh` 作为手动兜底。flat 卷在复用同一 bucket/access key 且未清理缓存时
-  仍可能复用 slice id，必须避免这种组合。
+- 卷重建时采用新 bucket 和独立的客户端缓存目录。
 
 完整测试方法、原始诊断和缓存策略验证见 `winfsp-upload-scaling.md`。
 
@@ -240,8 +170,7 @@ RustFS 1.0.7 从源码构建（release，单个数据目录）。nginx 配置加
 
 - 上传不经过读缓存；直连 RustFS（不经 nginx）小文件 N=8 的客户端可见吞吐约 66.8 MB/s，
   与经 nginx 的 63.9–64.1 MB/s 基本一致，说明 nginx 缓存不是上传瓶颈。若部署以上传为主且
-  客户端主要读自己刚写入的数据，可以直接连 RustFS，省掉中央缓存及其失效逻辑；多客户端共享冷
-  数据读多时仍建议保留 nginx 读缓存（之前 4 客户端并发读的 GET 命中率约 75%）。
+  客户端主要读自己刚写入的数据，可以直接连 RustFS。旧实验中 4 客户端并发读的 GET 命中率约 75%。
 - 大文件端到端测试发现客户端可能先于远程 PUT 完成而返回：**8 个客户端** × 1 GiB 的 robocopy
   时间 7.57 s，但远程 PUT 持续到 86.04 s 才结束，**该 8 客户端争用 + 排空场景**的端到端持久
   聚合吞吐约 95.2 MB/s（8 个 1 GiB 源文件为测试前刚生成的硬链接，处于页缓存热状态）。不能只按
@@ -265,8 +194,7 @@ RustFS 1.0.7 从源码构建（release，单个数据目录）。nginx 配置加
 
 ## 4. 运维与部署
 
-- 缓存节点：Linux，独立 NVMe，目录 `/var/cache/brewfs-s3`（放 SSD），同机部署 nginx；
-- 缓存配置：见 `deploy/s3-cache/nginx.conf` 与 `deploy/s3-cache/README.md`；
+- 代理节点可选，参见 [部署说明](../../deploy/s3-cache/README.md)。
 - 客户机：只安装 `brewfs-winfsp.exe` + WinFsp 运行时；配置可统一为一份 YAML：
   ```yaml
   data:
@@ -285,19 +213,16 @@ RustFS 1.0.7 从源码构建（release，单个数据目录）。nginx 配置加
     root: C:/ProgramData/brewfs/cache   # 每台机器/每个客户端独立
   ```
 - 监控：
-  - nginx access log 的 `X-Cache-Status`（HIT/MISS/EXPIRED/UPDATING）；
-  - 缓存目录使用率、命中率、回源带宽（S3 出口）；
+  - nginx 日志中的上游状态和回源带宽；
   - Redis 延迟/命令数、WinFsp 客户端 p99 延迟；
 - 安全：
-  - 缓存节点只信任内网；S3 凭据仍由客户端携带（或后续改为在缓存层统一签名/鉴权）；
-  - 生产 S3 endpoint 走 HTTPS 时需要为 nginx 配置 TLS 或放行 HTTP 内网段。
+  - 客户端签名，各次请求均由上游鉴权。生产环境配置 HTTPS。
 
 ## 5. 风险与后续
 
 - **多客户端写一致性**：元数据 TTL 变长会放大跨客户端旧读窗口，写多场景需调短；
   后续可做基于 Redis pub/sub 的客户端缓存失效（BrewFS 目前 `watch_invalidation=false`）；
-- **Range 缓存碎片**：当前 `$http_range` 进 key，随机读会产生多个缓存条目；
-  后续在缓存层改为整对象缓存 + 本地 range 响应；
+- **共享缓存**：若未来引入，必须在每次命中前验证请求并处理 Range 与对象版本；
 - **缓存节点单点**：单缓存节点故障时客户端直连 S3（需 fallback 配置）或部署双节点；
 - **S3 鉴权透传**：当前是客户端直接签名、nginx 透传；若后续缓存层做鉴权/凭证托管，需要重新签名；
 - 完整 17,683 文件并发冷读/暖读与 TTL 对照实验待补（完整数据集写入与 5,894 文件并发读已验证）；

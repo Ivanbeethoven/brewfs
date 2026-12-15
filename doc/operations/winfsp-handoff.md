@@ -71,22 +71,11 @@ Redis（中央元数据，测试端口 16379）
     cargo build --release -p brewfs --bin brewfs-winfsp --no-default-features --features winfsp
     ```
 
-### 2.2 中央 S3 缓存
+### 2.2 中央 S3 代理
 
-- `deploy/s3-cache/nginx.conf`
-  - GET 读缓存；PUT/HEAD 不缓存。
-  - 缓存 key：`method + URI + Range + S3 access key id`。
-  - **HEAD 直通**：nginx proxy_cache 会把 HEAD 改成 GET，破坏 SigV4。
-  - **显式转发 Range**：nginx 在 Range MISS 回源时会丢失 Range，RustFS 报
-    `missing signed header: range`。
-  - access key 从 `Authorization` 提取，用于按卷/凭据隔离缓存。
-- `deploy/s3-cache/purge.sh`：停 nginx → 清缓存目录 → 重启。
-- `deploy/s3-cache/README.md`：部署、验证、缓存失效方法。
-- 缓存失效策略：
-  1. 推荐：卷重建时轮换 S3 access key（cache key 自动隔离）；
-  2. bucket 名不复用；
-  3. 手动 `purge.sh`；
-  4. 客户端 `cache.root` 必须按卷隔离，中央缓存无法清客户端本地缓存。
+- `deploy/s3-cache/nginx.conf` 保留签名请求并转发给对象存储逐次鉴权，关闭共享缓存。
+- `deploy/s3-cache/README.md` 说明部署和旧缓存退役流程。下文 HIT/MISS 仅指历史实验。
+- 卷重建使用独立 bucket 和客户端 `cache.root`。
 
 ### 2.3 多租户身份与 RBAC
 
@@ -347,9 +336,7 @@ brewfs-winfsp.exe mount Y: ...
   路径**（小文件负载特征），不是 CPU、nginx、Redis 或网络。
 - 缓存失效策略：本次测试卷使用全新 bucket `brewfs-scale-20261215`，每个客户端独立 `cache.root`；
   上传期间只有 PUT（N=8 共 17,683 次 PUT，GET=0），上传后新文件首次读取 MISS、换独立客户端再读
-  HIT；两个 bucket 写入同一 key 不串缓存。卷重建使用新 bucket / 轮换 access key，客户端缓存根
-  独立或清空，`purge.sh` 兜底；flat 卷切片 ID 在重建时可能从头开始，不能复用旧 bucket/access key
-  且不清缓存。
+  HIT；两个 bucket 写入同一 key 不串缓存。卷重建时使用新 bucket 和独立的客户端缓存根。
 - 大文件对照（8 个客户端各 1 GiB 随机文件，nginx 路径）：客户端可见 robocopy 仅 7.57 s，但
   远程 PUT 持续 86.04 s（1,709 个 PUT 在客户端返回后完成），**该 8 客户端争用 + 排空场景**的
   端到端持久聚合吞吐为 **95.2 MB/s**（≈95.2 MiB/s；源文件为刚生成的硬链接，处于页缓存热

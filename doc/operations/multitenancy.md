@@ -84,13 +84,13 @@ Windows 适配器还实现了只读属性 ↔ 属主写位的映射；完整 ACL
 |---|---|---|
 | 元数据 | 每租户/卷独立 Redis DB（或表/命名空间） | 清空该 DB；不与其他租户共享 |
 | 对象 | 每租户/卷独立 bucket（或 prefix），bucket 名不复用 | 删除 bucket 并用新名字重建，或清空对象 |
-| 中央 S3 缓存 | nginx cache key 含 S3 access key id + bucket/URI | **轮换 access key**（或换 bucket）后旧条目自动不可达；也可用 `deploy/s3-cache/purge.sh` 手动清 |
+| 中央 S3 代理 | 每次请求由对象存储鉴权，关闭共享缓存 | 更新旧配置后检查每次读取均回源 |
 | 客户端本地缓存 | `cache.root` 按租户/卷/用户隔离 | 删除对应 `cache.root`（中央缓存无法清它） |
 | WinFsp 挂载 | 每 Windows 用户一个进程 | 重新挂载（旧进程退出后 token/角色配置重载） |
 
 推荐生产规则：
 
-1. 每个租户/卷独立 S3 access key；重建卷时生成新 access key（自动缓存失效）。
+1. 每个租户/卷独立 S3 access key，按需轮换凭据。
 2. 每个租户/卷独立 bucket 且不复用 bucket 名（即使凭证未轮换也不会撞 key）。
 3. users.yaml 按主机/租户下发，权限仅管理员可读；token 定期轮换。
 4. 客户端 `cache.root` 增加租户/卷名，避免本地缓存跨卷污染。
