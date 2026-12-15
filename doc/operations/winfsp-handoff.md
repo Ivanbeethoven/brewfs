@@ -129,6 +129,7 @@ Redis（中央元数据，测试端口 16379）
 - `multitenancy.md`：多租户模型、凭据、角色、隔离边界。
 - `central-cache.md`：中央 S3 缓存设计、SigV4 注意点、RustFS 实测、缓存失效。
 - `winfsp-concurrency.md`：Windows 多客户端并发测试细节与结果。
+- `winfsp-upload-scaling.md`：多用户上传扩展（N=1/2/4/8）、性能瓶颈与缓存失效验证。
 - `winfsp-handoff.md`：本文档。
 
 ---
@@ -154,19 +155,28 @@ Redis（中央元数据，测试端口 16379）
 - 测试 bucket / Redis DB：
   - `brewfs-data` + Redis DB5：完整 17,683 文件数据集和两次全量复制目标
   - `brewfs-shared` + Redis DB6：RBAC、认证、并发读写测试数据
+  - `brewfs-scale-20261215` + Redis DB7：8 用户并发上传扩展测试卷（独立新缓存 namespace）
 - 测试服务脚本（未提交到仓库）位于：
   `C:\Users\Lenovo\Documents\deepseek-harness\default-workspace\`
   - `winfsp-redis.sh`
   - `rustfs-cache-start.sh`
   - `clear-central-cache.sh`
   - `setup-shared-volume.sh`
+  - `setup-scale-volume.sh`
   - `inspect-shared-volume.sh`
   - `start-user-mount.ps1`
   - `rbac-windows-test.ps1`
   - `concurrent-write-test.ps1`
   - `concurrent-read-test.ps1`
-  - `read-tree.ps1`
   - `prepare-concurrent-sources.ps1`
+  - `prepare-scale-sources.ps1`
+  - `scale-run.ps1`
+  - `scale-winmon.ps1`
+  - `scale_monitor.py`
+  - `scale_nginx_stats.sh`
+  - `cache-namespace-test.py`
+  - `net_sink.py`
+  - `read-tree.ps1`
   - `run-brewfs-ci.sh`
   - `run-extra-ci.sh`
 
@@ -178,11 +188,13 @@ Redis（中央元数据，测试端口 16379）
 - Windows 源码副本（非 Git）：`C:\Users\Lenovo\Documents\deepseek-harness\default-workspace\brewfs-win`
 - 真正的 Git 仓库：WSL `/home/lenovo/src/brewfs`（`feature/winfsp` 分支）。
 - 数据集：`D:\qy-unpacked\qy-steel-full-delivery-20261127`（17,683 文件 / 1,789.7 MB）。
-- 测试 users 文件：`D:\winfsp-users.yaml`（alice/editor、bob/viewer、carol/maintainer、dave/maintainer；**测试 token 是明文**）。
+- 测试 users 文件：`D:\winfsp-users.yaml`（alice/editor、bob/viewer、carol/maintainer、dave/maintainer；另含并发扩展测试用户 scale1..scale8/editor；**测试 token 是明文**）。
 - 测试缓存/配置/日志：
   - `D:\winfsp-users.yaml`、`D:\winfsp-user-cache\`、`D:\winfsp-user-logs\`
   - 并发测试分片源：`D:\winfsp-concurrent-src\client1..3`
   - 并发测试结果：`D:\concurrent-read-result.txt`、`D:\hash-*.txt`
+  - 8 用户上传测试源：`D:\winfsp-scale-src\client1..8`；源哈希 `D:\scale-hash-src1..8.txt`
+  - 上传测试结果：`D:\winfsp-scale-results\scale-*.json`、`wslmon-*.csv`、`winmon-*.csv`、`robocopy-*.log`
 - 当前状态：所有 Windows 测试挂载已停止；所有盘符已释放。测试数据仍保留在 RustFS/Redis 中。
 
 ### 3.3 构建环境（Windows）
@@ -308,6 +320,23 @@ brewfs-winfsp.exe mount Y: ...
 4. **WinFsp 默认 Version=0 导致所有超时继承 FileInfoTimeout**：已通过当前 VolumeParams 布局 + 有效位显式设置，默认关闭 DirInfoTimeout。
 5. **Windows 测试会话失去管理员令牌导致 WinFsp 挂载 `0xD0000022`**：已确认是环境问题；本轮管理员会话中已解决并重跑。
 
+### 5.6 多用户并发上传扩展与缓存失效（2026-12-15 补充）
+
+- 8 个独立用户（scale1..8，editor）分别挂载 F: 到 M:，把完整 17,683 文件数据集按字节切成 8 份，
+  并发上传到同一个新卷的不同目录；N=1/2/4/8 全部成功，8 个目标子树逐文件 SHA-256 与源一致。
+- 聚合吞吐：23.8（N=1）→ 42.9（N=2）→ 63.8–67.5（N=4）→ 63.9–64.1 MB/s（N=8）；
+  单用户吞吐 N=4 约 16–18 MB/s，N=8 约 8 MB/s。约 4 个用户时达到聚合饱和。
+- 瓶颈：host CPU 约 50%、WSL CPU 约 14.6%、nginx 约 0.17 核、Redis 约 0.28 核；原始
+  Windows↔WSL TCP 约 1.25 GiB/s；RustFS 约 2.27 核。WSL 磁盘 busy-time 高（N=8 平均约 133%）、
+  iowait 约 5.8%；4 KiB 同步写仅约 1,047 IOPS。主要瓶颈定位为**服务端 RustFS 的磁盘小写/同步 I/O
+  路径**（小文件负载特征），不是 CPU、nginx、Redis 或网络。
+- 缓存失效策略：本次测试卷使用全新 bucket `brewfs-scale-20261215`，每个客户端独立 `cache.root`；
+  上传期间只有 PUT（N=8 共 17,683 次 PUT，GET=0），上传后新文件首次读取 MISS、换独立客户端再读
+  HIT；两个 bucket 写入同一 key 不串缓存。卷重建使用新 bucket / 轮换 access key，客户端缓存根
+  独立或清空，`purge.sh` 兜底；flat 卷切片 ID 在重建时可能从头开始，不能复用旧 bucket/access key
+  且不清缓存。
+- 详细方法、资源数据、原始诊断与后续建议见 `doc/operations/winfsp-upload-scaling.md`。
+
 ---
 
 ## 6. CI 与提交记录
@@ -360,6 +389,15 @@ PR：`https://github.com/Ivanbeethoven/brewfs/pull/46`
 4. **Windows + Linux 同时挂载同一卷**
    - 多 Windows 客户端已验证；跨平台同时挂载的缓存一致性/锁行为未测。
 
+**新增：小文件并发上传瓶颈（2026-12-15 扩展测试）**
+
+- 1/2/4/8 个 Windows 用户并发上传（完整数据集按 8 份切分到不同目录）全部成功；聚合吞吐约
+  23.8 → 42.9 → 64–67 → 64 MB/s，约 4 个用户时饱和；N=8 时单用户约 8 MB/s。
+- 主要瓶颈在服务端 RustFS 的小文件写入/磁盘 I/O 路径（磁盘 busy-time 高、iowait 升高；
+  4 KiB 同步写约 1,047 IOPS）。CPU、nginx、Redis、网络均未饱和。
+- 后续优化方向：RustFS 写入/fsync 配置、磁盘与部署方式、大文件对照、N>8 扩展；测试细节和
+  缓存失效验证见 `winfsp-upload-scaling.md`。
+
 ### 中优先级
 
 5. **Range 缓存碎片化**：当前缓存 key 含 Range；随机读会产生多个条目。建议缓存整对象 + 本地切片返回。
@@ -381,7 +419,7 @@ PR：`https://github.com/Ivanbeethoven/brewfs/pull/46`
 
 接手后建议按顺序：
 
-1. 阅读 PR #46 和 `doc/operations/` 下的 5 个文档。
+1. 阅读 PR #46 和 `doc/operations/` 下的相关文档。
 2. 在管理员 Windows 终端确认：
    - WSL 服务是否还在运行（9000 RustFS、9002 nginx、16379 Redis）；
    - 若无，运行工作区中的 `winfsp-redis.sh`、`rustfs-cache-start.sh`（注意这两个脚本会重置测试数据，运行前确认目标）。
@@ -393,8 +431,10 @@ PR：`https://github.com/Ivanbeethoven/brewfs/pull/46`
    ```
 4. 如需重新构建 Windows 客户端，设置第 3.3 节构建环境后执行构建命令；构建前确保没有正在运行的 `brewfs-winfsp.exe` 占用 exe。
 5. 重新测试建议使用独立 bucket / Redis DB 和独立 `cache.root`，避免历史缓存污染：
-   - 当前测试卷为 `brewfs-data`（DB5）与 `brewfs-shared`（DB6）；
+   - 当前测试卷为 `brewfs-data`（DB5）、`brewfs-shared`（DB6）与 `brewfs-scale-20261215`（DB7）；
    - 测试前可清空 nginx 缓存（`clear-central-cache.sh`），并清空每个客户端的 `cache.root`。
+   - 卷重建/复用 bucket 时遵守 `winfsp-upload-scaling.md` 第 7 节；不要在同一 bucket/access key 上
+     直接重建 flat 卷而不清缓存。
 6. 不要直接修改/重启 RustFS 测试服务后仍使用旧 Redis DB/bucket 的缓存而不清缓存；这会导致读旧数据（已发现并记录在 `central-cache.md`）。
 7. 任何新提交继续在 `feature/winfsp` 上，先跑 CI（`run-brewfs-ci.sh` + `run-extra-ci.sh`），再推送并更新 PR。
 8. 如需合并，由需求方决定；当前 PR 处于打开状态，尚未合并 `main`。
@@ -416,6 +456,8 @@ PR：`https://github.com/Ivanbeethoven/brewfs/pull/46`
 - 分支：`feature/winfsp`
 - 代码入口：`src/winfsp/mod.rs`、`src/winfsp/setup.rs`、`src/winfsp/permission.rs`
 - 部署配置：`deploy/s3-cache/`、`deploy/winfsp/`
-- 设计/测试文档：`doc/operations/winfsp*.md`、`doc/operations/central-cache.md`、`doc/operations/multitenancy.md`
+- 设计/测试文档：`doc/operations/winfsp*.md`、`doc/operations/central-cache.md`、`doc/operations/multitenancy.md`（新增 `winfsp-upload-scaling.md`）
 
-如果后续需要继续推进，优先考虑解决 `DirInfoTimeout` 大目录截断和补全 17,683 文件并发读/冲突测试；生产部署前务必替换测试凭据、增加缓存节点高可用和 Windows 服务化。
+如果后续需要继续推进，优先考虑解决 `DirInfoTimeout` 大目录截断、优化小文件并发上传的磁盘 I/O
+瓶颈，并补全 17,683 文件并发读/冲突测试；生产部署前务必替换测试凭据、增加缓存节点高可用和
+Windows 服务化。

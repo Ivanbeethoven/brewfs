@@ -55,10 +55,10 @@ S3 桶只做持久层；中央缓存节点做热数据层（L2）。
 - 客户端 L1 元数据 TTL 默认提高：
   - `BREWFS_META_CACHE_TTL_MS`（默认 `5000`）：inode/path 属性缓存 5 秒（原来是 Redis 后端默认 500ms）；
   - `BREWFS_OPEN_FILE_CACHE_TTL_MS`（默认 `30000`，容量 `65536`）：已打开文件的只读属性缓存 30 秒；
-  - Windows WinFsp 内核属性/目录缓存：当前**保持 WinFsp 默认 0**（关闭）。实测把 WinFsp 的
-    `FileInfoTimeout` / `DirInfoTimeout` 设为非零后，大目录枚举会出现截断（WinFsp 缓存路径与当前
-    `read_directory` 适配器不兼容）；因此只启用 BrewFS 元数据层 TTL，不在 WinFsp 内核层做缓存。
-    后续需要修复 WinFsp 大目录分页/缓存兼容后再启用；
+  - Windows WinFsp 内核缓存：当前已启用**文件属性缓存**（`FileInfoTimeout=5s`、
+    `VolumeInfoTimeout=10s`、`SecurityTimeout=10s`；通过当前 `FSP_FSCTL_VOLUME_PARAMS` 布局和
+    有效位设置），`DirInfoTimeout` 仍保持 0。实测 `DirInfoTimeout` 非零时大目录枚举会截断
+    （WinFsp 缓存路径与当前 `read_directory` 适配器不兼容），详见 `winfsp.md`；
   - 与 Linux FUSE 的 `BREWFS_CACHE_TTL_MS` 保持同一套思路：读多写少可更长，协作编辑场景调短。
 - **一致性权衡**：多个客户端并发写同一文件时，其他客户端最多可能看到
   `TTL` 时间内的旧属性/旧目录项（BrewFS 当前 `watch_invalidation=false`）。建议：
@@ -207,8 +207,37 @@ RustFS 1.0.7 从源码构建（release，单个数据目录）。nginx 配置加
 此前被映射成 POSIX 数据写打开，导致 robocopy 在 0444 文件上改属性失败（Error 5）。现在属性访问
 与数据读写访问分开映射，详见 `doc/operations/winfsp-concurrency.md`。
 
+### 3.4 多用户并发上传扩展与缓存失效验证（2026-12-15）
+
+在 Windows 上以 8 个独立用户/独立 `cache.root` 的 WinFsp 客户端，将完整 17,683 文件 /
+1,789.7 MB 数据集按字节切成 8 份，分别上传到同一新卷（新 bucket
+`brewfs-scale-20261215`、Redis DB7）的不同目录：
+
+| 指标 | N=1 | N=2 | N=4 | N=8 |
+|---|---:|---:|---:|---:|
+| 聚合吞吐 | 23.8 MB/s | 42.9 MB/s | 63.8–67.5 MB/s | 63.9–64.1 MB/s |
+| 单用户吞吐 | 23.8 MB/s | 21.4 MB/s | 16–18 MB/s | 8.0–8.4 MB/s |
+| host CPU | 25.8% | 35.5% | 46–47% | 49.5–50.0% |
+| WSL CPU | 4.8% | 8.2% | 13–14% | 14.5–14.6% |
+| RustFS CPU | 0.60 核 | 1.12 核 | 2.09–2.24 核 | 2.24–2.29 核 |
+| nginx CPU | 0.06 核 | 0.10 核 | 0.16–0.17 核 | 0.17 核 |
+| Redis CPU | 0.10 核 | 0.18 核 | 0.26–0.28 核 | 0.28–0.29 核 |
+
+- 8 个用户并发上传全部成功，目标树逐文件 SHA-256 与源一致；聚合吞吐在约 4 个并发用户时饱和，
+  单用户吞吐随用户数增加被摊薄。主要瓶颈定位在服务端 RustFS 的磁盘小写/同步 I/O 路径
+  （WSL 磁盘 busy-time 高、iowait 升高；原始 TCP 与顺序写带宽充足，但 4 KiB 同步写约 1,047 IOPS）。
+- 上传期间 nginx 仅收到 PUT（N=8 为 17,683 次），GET=0：PUT 不写入读缓存。上传后用全新本地缓存
+  读取新文件：第一次读 `MISS`，换一个客户端/本地缓存再读 `HIT`，内容哈希正确。
+- 两个 bucket 写入同一 key、不同内容时，经 nginx 读取均先 `MISS` 后 `HIT` 且内容不串，
+  确认 bucket 是 cache key 的一部分；本测试卷使用全新 bucket，旧卷缓存条目不可达。
+- 卷删除/重建继续遵循第 2.4 节：新 bucket 或轮换 per-volume access key；客户端使用独立/清空后的
+  `cache.root`，`purge.sh` 作为手动兜底。flat 卷在复用同一 bucket/access key 且未清理缓存时
+  仍可能复用 slice id，必须避免这种组合。
+
+完整测试方法、原始诊断和缓存策略验证见 `winfsp-upload-scaling.md`。
+
 > 限制说明：
-> - 3.1 节是 s3rver 数据，3.2 节是 Linux FUSE+RustFS 数据，3.3 节是 Windows WinFsp+RustFS
+> - 3.1 节是 s3rver 数据，3.2 节是 Linux FUSE+RustFS 数据，3.3/3.4 节是 Windows WinFsp+RustFS
 >   数据；不同场景的吞吐数字不要直接混用；
 > - 完整 17,683 文件的 S3+缓存写入已验证；并发读取压测覆盖 5,894 文件 / 625.6 MB，尚未对
 >   17,683 全量做并发冷读/暖读和长/短 TTL 对照；

@@ -116,11 +116,37 @@ Also clear every client's local cache root (`cache.root`) when resetting a
 volume, or give each mount/volume a distinct local cache root. The central
 cache cannot invalidate local client caches.
 
+### Multi-user upload check (2026-12-15)
+
+Eight Windows WinFsp clients (separate users/drives/local cache roots) uploaded
+the full 17,683-file dataset into different directories of one newly-created
+bucket (`brewfs-scale-20261215`):
+
+- Upload traffic was PUT only (17,683 PUTs, 0 GETs): writes do not populate or
+  invalidate the read cache. New object keys therefore need no cache purge.
+- Reading a freshly uploaded file with one fresh local cache gave GET
+  `MISS`, then reading it from a second client with another fresh local cache
+  gave `HIT`; SHA-256 matched the source.
+- Two buckets with the same object key and different content both returned
+  their own content (`MISS` then `HIT`), confirming the bucket is part of the
+  cache namespace. No cross-bucket hits occurred.
+- Aggregate upload throughput saturated around four clients at about
+  64–67 MB/s; the server-side RustFS disk small-I/O path was the main
+  bottleneck (nginx and Redis used only ~0.17 and ~0.28 CPU cores at eight
+  clients). See `doc/operations/winfsp-upload-scaling.md` for details.
+
+The same reset rules apply as above: use a new bucket or rotated per-volume
+access key for a recreated volume, and clear/isolate every client's local
+cache root. Do not reuse both the old bucket and old S3 access key without
+purging.
+
 ## 6. Notes / limits
 
-- **The cache key includes the access key id from Authorization**; if clients
-  use the same S3 access key for different volumes on the same endpoint, the
-  keys are not isolated (but the bucket paths still differ if buckets differ).
+- **The cache key includes the access key id from Authorization and the bucket
+  in the URI**; two volumes using the same bucket *and* same S3 access key are
+  not isolated. Give each volume a unique bucket or access key (or purge the
+  cache) before recreating a volume. Host header also participates in the key,
+  so use a stable endpoint hostname.
 - The cache key includes the `Range` header (BrewFS reads blocks with Range
   GET). Random access patterns can create several entries per object; a future
   version should cache whole objects and slice locally.

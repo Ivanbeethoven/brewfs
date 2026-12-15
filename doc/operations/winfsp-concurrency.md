@@ -95,3 +95,4 @@
 - 中央缓存键含 Range 与 access key；当前 RustFS 读路径按 Range 请求，存在 Range 变体缓存碎片化，
   后续可改为整对象缓存。
 - 目录内核缓存 `DirInfoTimeout` 仍保持 0（非零会触发大目录截断，另见 `central-cache.md`）。
+- 多用户并发上传扩展（N=1/2/4/8）、瓶颈分析和缓存失效验证见 `winfsp-upload-scaling.md`。

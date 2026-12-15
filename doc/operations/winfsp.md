@@ -147,8 +147,22 @@ open/close、属性查询、robocopy 的 CreateFile/SetInformation 流程）以�
 - 目录缓存（`DirInfoTimeout≠0`）复测仍出现大目录截断（QY70 只列 385 / 总 9,465 条），默认保持 0；
   文件属性内核缓存已验证。
 
-并发测试细节见 `doc/operations/winfsp-concurrency.md`；缓存与 RustFS 测试见
-`doc/operations/central-cache.md`。
+### 5.2 多用户并发上传扩展与缓存失效（2026-12-15）
+
+- 8 个独立用户/独立盘符/独立缓存的 WinFsp 客户端，将完整 17,683 文件按字节分成 8 份，并发上传到同一
+  新卷的不同目录；N=1/2/4/8 全部成功，8 个目标子树逐文件 SHA-256 与源一致。
+- 聚合吞吐在约 4 个用户时饱和：23.8 → 42.9 → 63.8–67.5 → 63.9–64.1 MB/s；N=8 时单用户约
+  8 MB/s（N=4 时约 16–18 MB/s）。可支持至少 8 个并发上传用户；若要求每用户接近单用户速度，
+  则约 1–2 个，要求 16–18 MB/s 则约 4 个。
+- 瓶颈不在 CPU（host 约 50%，WSL 约 14.6%）、nginx（约 0.17 核）、Redis（约 0.28 核）或网络
+  （Windows↔WSL 原始 TCP 约 1.25 GiB/s）；磁盘 busy-time 高、iowait 升高，且 4 KiB 同步写仅约
+  1,047 IOPS，主要瓶颈为服务端 RustFS 的磁盘小写/同步 I/O 路径。
+- 缓存失效策略按新 bucket + 独立 `cache.root` 设置并验证：上传期间只有 PUT；全新缓存首次读取
+  新文件为 MISS、另一客户端再读为 HIT；两个 bucket 写入同一 key 不串缓存。详见
+  `doc/operations/winfsp-upload-scaling.md`。
+
+并发测试细节见 `doc/operations/winfsp-concurrency.md`；上传扩展与缓存失效见
+`doc/operations/winfsp-upload-scaling.md`；缓存与 RustFS 测试见 `doc/operations/central-cache.md`。
 
 ## 6. 已知限制 / 后续改进
 
