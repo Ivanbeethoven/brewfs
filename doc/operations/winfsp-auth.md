@@ -19,7 +19,7 @@
   的 `chmod/chown`）维护；Windows 侧实时按权限执行。Windows 的只读属性会映射到属主写位
   （`FILE_ATTRIBUTE_READONLY` ↔ 去掉/恢复 `0o222` 的属主写权限）。
 - **角色（RBAC）**：users 文件可选 `roles` 段，把角色名映射到能力集合
-  （`read` / `write` / `create` / `delete` / `rename`，`admin` 代表全部），每个用户通过
+  （`read` / `write` / `create` / `delete` / `rename` / `trash`，`admin` 代表全部），每个用户通过
   `role` 字段绑定一个角色。适配器在 WinFsp 回调层按角色能力做粗粒度拦截（例如 viewer 不能
   create/write/delete/rename），BrewFS VFS 仍继续做文件级 POSIX 权限检查。`admin` 角色只是
   **绕过能力门禁**，并不会绕过 POSIX 文件权限；需要平台管理员时把该用户映射到 `uid: 0`。
@@ -41,7 +41,7 @@ roles:
   maintainer:
     permissions: [read, write, create, rename, delete]
   admin:
-    permissions: [admin]          # 等价于 read+write+create+delete+rename
+    permissions: [admin]          # 等价于 read+write+create+delete+rename+trash
 
 users:
   alice:                          # 对应 Windows 用户名（大小写不敏感；可写 DOMAIN\alice）
@@ -65,9 +65,12 @@ users:
 | `read` | 读取文件、列目录、打开句柄（所有角色都应有） |
 | `write` | 写/截断/覆盖已有文件、修改属性与时间 |
 | `create` | 创建文件/目录 |
-| `delete` | 删除文件/目录 |
+| `delete` | 删除文件/目录，取消上传 |
 | `rename` | 重命名/移动 |
+| `trash` | 查看、恢复整个卷的[回收站](trash-gc.md)，仅应授予受信任的管理员 |
 | `admin` / `all` / `*` | 以上全部 |
+
+回收站管理命令按挂载实例的能力授权，不按文件属主过滤。未配置角色时的默认全部权限也包括此能力。
 
 - 能力在 WinFsp 回调入口检查（`open/read_directory/read` 需 `read`，`create` 需 `create`，
   `write/set_file_size/overwrite/set_basic_info` 需 `write`，`rename` 需 `rename`，

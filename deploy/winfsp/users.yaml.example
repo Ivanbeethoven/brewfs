@@ -12,6 +12,7 @@
 #   create  - create files and directories
 #   delete  - delete files and directories
 #   rename  - rename/move files and directories
+#   trash   - list and restore deleted files across this volume (privileged)
 #   admin   - alias for all of the above
 # These are enforced in addition to normal BrewFS/POSIX owner/group/world
 # permissions (which are still driven by uid/gid/groups and file mode).

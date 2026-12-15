@@ -124,6 +124,7 @@ impl PathRegistry {
 pub(crate) trait UploadSource: Send + Sync + 'static {
     async fn snapshots(&self) -> Vec<FileUploadSnapshot>;
     async fn probe_meta(&self) -> Result<(), String>;
+    async fn trash(&self, ino: Option<i64>) -> MonitorResponse;
 
     /// Cancel the upload for `ino`. The WinFsp build implements the full
     /// epoch/token/discard/unlink sequence (see `FileSystem::cancel_upload`).
@@ -142,14 +143,15 @@ where
     S: BlockStore + Send + Sync + 'static,
 {
     fs: Arc<FileSystem<S, dyn MetaStore>>,
+    permissions: u32,
 }
 
 impl<S> FsUploadSource<S>
 where
     S: BlockStore + Send + Sync + 'static,
 {
-    pub(crate) fn new(fs: Arc<FileSystem<S, dyn MetaStore>>) -> Self {
-        Self { fs }
+    pub(crate) fn new(fs: Arc<FileSystem<S, dyn MetaStore>>, permissions: u32) -> Self {
+        Self { fs, permissions }
     }
 }
 
@@ -172,11 +174,37 @@ where
         }
     }
 
+    async fn trash(&self, ino: Option<i64>) -> MonitorResponse {
+        use crate::control::protocol::ControlResponse;
+        if self.permissions & super::permission::TRASH == 0 {
+            return MonitorResponse::error(
+                "permission_denied",
+                "trash management requires the trash capability",
+            );
+        }
+        let meta = self.fs.meta_layer();
+        let result = match ino {
+            None => meta.list_trash_for_control().await,
+            Some(ino) => meta.restore_trash_for_control(&ino.to_string()).await,
+        };
+        match result {
+            ControlResponse::Trash { entries } => MonitorResponse::Trash { entries },
+            ControlResponse::TrashRestored { entry_id } => {
+                MonitorResponse::TrashRestored { entry_id }
+            }
+            ControlResponse::Error { code, message } => MonitorResponse::error(code, message),
+            _ => MonitorResponse::error("unexpected_response", "invalid trash response"),
+        }
+    }
     async fn cancel_upload(
         &self,
         ino: i64,
         path: Option<&str>,
     ) -> anyhow::Result<UploadCancelOutcome> {
+        anyhow::ensure!(
+            self.permissions & super::permission::DELETE != 0,
+            "upload cancellation requires delete permission"
+        );
         self.fs.cancel_upload(ino as u64, path).await
     }
 }
@@ -1201,6 +1229,8 @@ impl ControlHandler for UploadMonitor {
                 let file = self.find_view(ino).await;
                 MonitorResponse::Upload { file, summary }
             }
+            MonitorRequest::ListTrash => self.source.trash(None).await,
+            MonitorRequest::RestoreTrash { ino } => self.source.trash(Some(ino)).await,
             MonitorRequest::CancelUpload { ino, path } => {
                 self.handle_cancel(ino, path.as_deref()).await
             }

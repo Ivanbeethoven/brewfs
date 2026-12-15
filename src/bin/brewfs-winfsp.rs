@@ -6,7 +6,9 @@
 use clap::{Parser, Subcommand};
 
 use brewfs::config::{MountArgs, MountConfig};
-use brewfs::winfsp::control::cli::{CancelArgs, StatusArgs, run_cancel, run_status};
+use brewfs::winfsp::control::cli::{
+    CancelArgs, StatusArgs, TrashArgs, run_cancel, run_status, run_trash,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -29,6 +31,8 @@ enum Command {
     Status(StatusArgs),
     /// Cancel an in-progress upload, removing its unfinished data and metadata.
     Cancel(CancelArgs),
+    /// List or restore retained files from a running mount.
+    Trash(TrashArgs),
 }
 
 fn build_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
@@ -57,5 +61,6 @@ fn main() -> anyhow::Result<()> {
             let runtime = build_runtime()?;
             runtime.block_on(run_cancel(args))
         }
+        Command::Trash(args) => build_runtime()?.block_on(run_trash(args)),
     }
 }

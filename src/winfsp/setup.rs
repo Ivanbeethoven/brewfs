@@ -230,7 +230,7 @@ struct UserEntry {
 
 #[derive(Debug, Deserialize, Clone)]
 struct RoleEntry {
-    /// Capability names: read, write, create, delete, rename (or admin/all).
+    /// Capability names: read, write, create, delete, rename, trash (or admin/all).
     #[serde(default)]
     permissions: Vec<String>,
 }
@@ -245,9 +245,10 @@ fn parse_role_permissions(names: &[String]) -> anyhow::Result<u32> {
             "create" => permission::CREATE,
             "delete" | "unlink" => permission::DELETE,
             "rename" | "move" => permission::RENAME,
+            "trash" => permission::TRASH,
             "admin" | "all" | "*" => permission::ALL,
             other => anyhow::bail!(
-                "unknown role permission '{other}' (expected read, write, create, delete, rename, or admin)"
+                "unknown role permission '{other}' (expected read, write, create, delete, rename, trash, or admin)"
             ),
         };
     }

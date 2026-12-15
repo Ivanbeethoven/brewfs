@@ -73,6 +73,22 @@ fn namespace_script(body: &str) -> redis::Script {
 // retained count, delayed (sid, offset, size) triples, new slice IDs,
 // retained (sid, size) pairs, serialized final slices.
 const CHUNK_COMPACT_LUA: &str = r#"
+    -- A trash job owns a detached inode. Its cursor advances in the same
+    -- script as the chunk-to-delayed-slices transfer, including sparse holes.
+    local trash_ino, trash_next
+    if #KEYS == 8 then
+        trash_next = table.remove(ARGV)
+        local expected_job = table.remove(ARGV)
+        trash_ino = table.remove(ARGV)
+        if redis.call('HGET', KEYS[8], trash_ino) ~= expected_job then return -2 end
+        -- Redis scripts do not roll back earlier writes on command failure.
+        -- Validate every mutation before detaching the chunk.
+        if (trash_next == '' and not redis.acl_check_cmd('HDEL', KEYS[8], trash_ino))
+            or (trash_next ~= '' and not redis.acl_check_cmd('HSET', KEYS[8], trash_ino, trash_next))
+            or not redis.acl_check_cmd('DEL', KEYS[1], KEYS[2]) then
+            return redis.error_reply('trash progress update denied')
+        end
+    end
     local expected = tonumber(ARGV[1])
     local new_ver = tonumber(ARGV[2])
     local prefix = ARGV[3]
@@ -166,6 +182,11 @@ const CHUNK_COMPACT_LUA: &str = r#"
             if key_type(ds_key) ~= 'none' then
                 return redis.error_reply('delayed id collision')
             end
+            if trash_ino and (not redis.acl_check_cmd('HSET', ds_key, 'st', 'pending')
+                or not redis.acl_check_cmd('ZADD', KEYS[4], now, first_id + i)
+                or not redis.acl_check_cmd('HDEL', KEYS[7], ARGV[11 + 3 * i])) then
+                return redis.error_reply('trash slice transfer denied')
+            end
         end
     end
 
@@ -217,6 +238,13 @@ const CHUNK_COMPACT_LUA: &str = r#"
         redis.call('ZREM', KEYS[6], slice_id)
     end
 
+    if trash_ino then
+        if trash_next == '' then
+            redis.call('HDEL', KEYS[8], trash_ino)
+        else
+            redis.call('HSET', KEYS[8], trash_ino, trash_next)
+        end
+    end
     return 1
 "#;
 
@@ -699,8 +727,6 @@ const WRITE_SLICE_LUA: &str = r#"
         redis.call('ZREM', KEYS[5], ARGV[7])
         redis.call('ZREM', KEYS[6], ARGV[7])
     end
-    redis.call('RPUSH', KEYS[1], ARGV[1])
-    redis.call('INCR', KEYS[2])
     local node_json = redis.call('GET', KEYS[3])
     if not node_json then
         return cjson.encode({ok=false, error="node_not_found"})
@@ -709,6 +735,8 @@ const WRITE_SLICE_LUA: &str = r#"
     if not ok or not node or not node.attr or not node.attr.size then
         return cjson.encode({ok=false, error="corrupt_node"})
     end
+    redis.call('RPUSH', KEYS[1], ARGV[1])
+    redis.call('INCR', KEYS[2])
     local new_size = tonumber(ARGV[2])
     local timestamp = tonumber(ARGV[3])
     local allocated_blocks_delta = tonumber(ARGV[4]) or 0
@@ -1030,6 +1058,12 @@ const REMOVE_FILE_METADATA_LUA: &str = r#"
 
     local node_type = key_type(KEYS[1])
     if node_type == 'none' then
+        -- A detached trash job still owns mappings. Only the chunk transfer
+        -- script may remove its cursor, even on repeated metadata cleanup.
+        local marker = redis.call('HGET', KEYS[2], ARGV[1])
+        if marker and string.sub(marker, 1, 3) == 'gc:' then
+            return cjson.encode({ok=true})
+        end
         redis.call('HDEL', KEYS[2], ARGV[1])
         redis.call('DEL', KEYS[3])
         return cjson.encode({ok=true})
@@ -2655,6 +2689,15 @@ impl RedisMetaStore {
         chunk_id: u64,
         cutoff_offset: u64,
     ) -> Result<(), MetaError> {
+        self.rewrite_slices(chunk_id, cutoff_offset, None).await
+    }
+
+    async fn rewrite_slices(
+        &self,
+        chunk_id: u64,
+        cutoff_offset: u64,
+        trash: Option<(i64, &str, &str)>,
+    ) -> Result<(), MetaError> {
         let chunk_key = self.chunk_key(chunk_id);
         let version_key = self.chunk_version_key(chunk_id);
         let script = redis::Script::new(CHUNK_COMPACT_LUA);
@@ -2680,6 +2723,9 @@ impl RedisMetaStore {
             let mut slices = Vec::with_capacity(raw.len());
             for entry in &raw {
                 let desc: SliceDesc = crate::meta::serialization::deserialize_meta(entry)?;
+                if trash.is_some() && desc.chunk_id != chunk_id {
+                    return Err(MetaError::Internal("trash slice owner mismatch".into()));
+                }
                 slices.push(desc);
             }
             let removed: Vec<_> = slices
@@ -2707,10 +2753,15 @@ impl RedisMetaStore {
 
             // Sparse tail chunks have no mapping to invalidate. Do not create
             // a version key for every hole visited by a large truncate.
-            let new_version = current_version + i64::from(!raw.is_empty());
+            let new_version = if trash.is_some() {
+                0
+            } else {
+                current_version + i64::from(!raw.is_empty())
+            };
 
             // Atomic CAS via Lua: replace list iff version still matches.
-            let ok: i32 = script
+            let mut invocation = script.prepare_invoke();
+            invocation
                 .key(&chunk_key)
                 .key(&version_key)
                 .key(DELAYED_COUNTER_KEY)
@@ -2722,7 +2773,11 @@ impl RedisMetaStore {
                 .arg(new_version)
                 .arg(DELAYED_KEY_PREFIX)
                 .arg(chunk_id)
-                .arg(Utc::now().timestamp())
+                .arg(if trash.is_some() {
+                    0
+                } else {
+                    Utc::now().timestamp()
+                })
                 .arg(delayed_args.len() / 3)
                 .arg(UNCOMMITTED_KEY_PREFIX)
                 .arg(0)
@@ -2735,12 +2790,19 @@ impl RedisMetaStore {
                         .iter()
                         .map(crate::meta::serialization::serialize_meta)
                         .collect::<Result<Vec<_>, _>>()?,
-                )
+                );
+            if let Some((ino, expected, next)) = trash {
+                invocation
+                    .key(DELETED_SET_KEY)
+                    .arg(ino)
+                    .arg(expected)
+                    .arg(next);
+            }
+            let ok: i32 = invocation
                 .invoke_async(&mut conn)
                 .await
                 .map_err(redis_err)?;
-
-            if ok == 1 {
+            if ok == 1 || (ok == -2 && trash.is_some()) {
                 return Ok(());
             }
         }
@@ -4441,6 +4503,124 @@ impl MetaStore for RedisMetaStore {
         Ok(inodes)
     }
 
+    async fn trash_gc_page(
+        &self,
+        cursor: u64,
+        limit: usize,
+    ) -> Result<(u64, Vec<(i64, Option<Vec<u8>>)>), MetaError> {
+        let mut conn = self.conn.clone();
+        let (next, page): (u64, Vec<(i64, String)>) = redis::cmd("HSCAN")
+            .arg(DELETED_SET_KEY)
+            .arg(cursor)
+            .arg("COUNT")
+            .arg(limit)
+            .query_async(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        let mut entries = Vec::new();
+        let mut unclaimed = Vec::new();
+        let mut pipe = redis::pipe();
+        for (ino, marker) in page {
+            if marker.starts_with("gc:") {
+                entries.push((ino, None));
+            } else if marker == "1" {
+                unclaimed.push(ino);
+                pipe.hget(self.xattr_key(ino), CONTROL_TRASH_XATTR_NAME);
+            }
+        }
+        if !unclaimed.is_empty() {
+            let records: Vec<Option<Vec<u8>>> =
+                pipe.query_async(&mut conn).await.map_err(redis_err)?;
+            entries.extend(
+                unclaimed
+                    .into_iter()
+                    .zip(records)
+                    .filter(|(_, raw)| raw.is_some()),
+            );
+        }
+        Ok((next, entries))
+    }
+
+    async fn claim_trash(&self, ino: i64, record: &[u8]) -> Result<bool, MetaError> {
+        // Restore requires both the node and the deletion index entry. Atomically
+        // exchange the node for a durable cursor so even an older restore client
+        // cannot resurrect a file after any block has been queued for deletion.
+        let mut conn = self.conn.clone();
+        let Some(raw): Option<Vec<u8>> = conn.get(self.node_key(ino)).await.map_err(redis_err)?
+        else {
+            return Ok(false);
+        };
+        let node: StoredNode = serde_json::from_slice(&raw)
+            .map_err(|e| MetaError::Internal(format!("trash node: {e}")))?;
+        if node.ino != ino || !node.deleted || node.attr.nlink != 0 {
+            return Ok(false);
+        }
+        let claimed: i32 = namespace_script(
+            r#"
+            if redis.call('GET', KEYS[1]) ~= ARGV[1]
+                or redis.call('HGET', KEYS[2], ARGV[2]) ~= '1'
+                or redis.call('HGET', KEYS[3], ARGV[3]) ~= ARGV[4] then return 0 end
+            stage('HSET', KEYS[2], ARGV[2], ARGV[5])
+            stage('DEL', KEYS[1], KEYS[3])
+            commit_staged()
+            return 1
+        "#,
+        )
+        .key(self.node_key(ino))
+        .key(DELETED_SET_KEY)
+        .key(self.xattr_key(ino))
+        .arg(raw)
+        .arg(ino)
+        .arg(CONTROL_TRASH_XATTR_NAME)
+        .arg(record)
+        .arg(format!("gc:{}:0", node.attr.size))
+        .invoke_async(&mut conn)
+        .await
+        .map_err(redis_err)?;
+        if claimed == 1 {
+            self.invalidate_nodes(&[ino]).await;
+        }
+        Ok(claimed == 1)
+    }
+
+    async fn drain_claimed_trash(&self, ino: i64, chunk_size: u64) -> Result<(), MetaError> {
+        let Some(job): Option<String> = self
+            .conn
+            .clone()
+            .hget(DELETED_SET_KEY, ino)
+            .await
+            .map_err(redis_err)?
+        else {
+            return Ok(());
+        };
+        let Some((bytes, cursor)) = job.strip_prefix("gc:").and_then(|v| v.split_once(':')) else {
+            return Ok(());
+        };
+        let invalid = || MetaError::Internal("invalid trash cursor".into());
+        let size = bytes.parse::<u64>().map_err(|_| invalid())?;
+        let start = cursor.parse::<u64>().map_err(|_| invalid())?;
+        if chunk_size == 0 {
+            return Err(invalid());
+        }
+        let total = size.div_ceil(chunk_size).max(1);
+        if total > CHUNK_ID_BASE || start >= total {
+            return Err(invalid());
+        }
+        // Bound each visit even for a large sparse file. Another GC worker
+        // can safely race this page because each transition checks its cursor.
+        for idx in start..total.min(start + 128) {
+            let chunk_id = crate::vfs::chunk_id_for(ino, idx)?;
+            let expected = format!("gc:{size}:{idx}");
+            let next = if idx + 1 == total {
+                String::new()
+            } else {
+                format!("gc:{size}:{}", idx + 1)
+            };
+            self.rewrite_slices(chunk_id, 0, Some((ino, &expected, &next)))
+                .await?;
+        }
+        Ok(())
+    }
     #[tracing::instrument(level = "trace", skip(self), fields(batch_size, max_age_secs))]
     // GC Phase 1: find aged delayed slices, delete their chunk meta, and mark them for block deletion.
     async fn process_delayed_slices(

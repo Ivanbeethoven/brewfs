@@ -40,7 +40,13 @@ pub enum MonitorRequest {
         include_completed: bool,
     },
     /// Snapshot for one inode.
-    GetUpload { ino: i64 },
+    GetUpload {
+        ino: i64,
+    },
+    ListTrash,
+    RestoreTrash {
+        ino: i64,
+    },
     /// Asynchronously cancel the upload for one inode (or path).
     CancelUpload {
         #[serde(default)]
@@ -66,6 +72,12 @@ pub enum MonitorResponse {
     Upload {
         file: Option<UploadView>,
         summary: UploadsSummary,
+    },
+    Trash {
+        entries: Vec<crate::control::protocol::ControlTrashEntry>,
+    },
+    TrashRestored {
+        entry_id: String,
     },
     Cancel {
         result: CancelResult,
@@ -292,6 +304,8 @@ mod tests {
     fn request_roundtrip_preserves_variants() {
         let requests = [
             MonitorRequest::Ping,
+            MonitorRequest::ListTrash,
+            MonitorRequest::RestoreTrash { ino: 42 },
             MonitorRequest::GetStatus,
             MonitorRequest::ListUploads {
                 include_completed: true,
@@ -328,6 +342,17 @@ mod tests {
             MonitorResponse::Pong {
                 pid: 1,
                 version: "0.1.2".to_string(),
+            },
+            MonitorResponse::Trash {
+                entries: vec![crate::control::protocol::ControlTrashEntry {
+                    id: "42".to_string(),
+                    original_path: "/test".to_string(),
+                    size: Some(12),
+                    deleted_at: Some("2026-12-15T00:00:00Z".to_string()),
+                }],
+            },
+            MonitorResponse::TrashRestored {
+                entry_id: "42".to_string(),
             },
             MonitorResponse::error("not_found", "no such upload"),
             MonitorResponse::Cancel {

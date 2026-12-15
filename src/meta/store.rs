@@ -1007,6 +1007,28 @@ pub trait MetaStore: Send + Sync {
     /// Returns all file inodes marked for deletion (for garbage collection)
     async fn get_deleted_files(&self) -> Result<Vec<i64>, MetaError>;
 
+    /// Page of trash xattrs. None is reserved for already claimed cleanup jobs.
+    /// Stores without durable trash timestamps opt out by returning no entries.
+    async fn trash_gc_page(
+        &self,
+        _cursor: u64,
+        _limit: usize,
+    ) -> Result<(u64, Vec<(i64, Option<Vec<u8>>)>), MetaError> {
+        Ok((0, Vec::new()))
+    }
+
+    /// Retire only this exact deletion, atomically excluding concurrent restore.
+    /// Success must leave durable work for every physical slice.
+    async fn claim_trash(&self, _ino: i64, _record: &[u8]) -> Result<bool, MetaError> {
+        Err(MetaError::NotSupported("trash reclamation".into()))
+    }
+
+    /// Move claimed data into delayed deletion. A transactional store may
+    /// already have completed this step inside claim_trash.
+    async fn drain_claimed_trash(&self, _ino: i64, _chunk_size: u64) -> Result<(), MetaError> {
+        Ok(())
+    }
+
     async fn remove_file_metadata(&self, ino: i64) -> Result<(), MetaError>;
 
     /// Best-effort removal of committed chunk slice lists for a cancelled inode.

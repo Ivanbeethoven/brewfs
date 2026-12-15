@@ -687,20 +687,30 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
         }
     }
 
-    async fn list_trash_for_control(&self) -> ControlResponse {
+    pub(crate) async fn list_trash_for_control(&self) -> ControlResponse {
         let deleted_files = match self.store.get_deleted_files().await {
             Ok(inodes) => inodes,
             Err(err) => return control_meta_error(err),
         };
 
+        // Large trash directories should not require two sequential round
+        // trips per inode on the control channel. Bound concurrent lookups.
+        use futures::stream::StreamExt;
         let mut entries = Vec::with_capacity(deleted_files.len());
-        for ino in deleted_files {
-            let attr = match self.store.stat(ino).await {
-                Ok(Some(attr)) => attr,
-                Ok(None) => continue,
+        let mut lookups = stream::iter(deleted_files)
+            .map(|ino| async move {
+                let attr = self.store.stat(ino).await?;
+                let metadata = self.store.get_xattr(ino, CONTROL_TRASH_XATTR_NAME).await;
+                Ok::<_, MetaError>((ino, attr, metadata))
+            })
+            .buffer_unordered(32);
+        while let Some(result) = lookups.next().await {
+            let (ino, attr, raw) = match result {
+                Ok((ino, Some(attr), raw)) => (ino, attr, raw),
+                Ok((_, None, _)) => continue,
                 Err(err) => return control_meta_error(err),
             };
-            let metadata = match self.store.get_xattr(ino, CONTROL_TRASH_XATTR_NAME).await {
+            let metadata = match raw {
                 Ok(Some(raw)) => match serde_json::from_slice::<ControlTrashMetadata>(&raw) {
                     Ok(metadata) => Some(metadata),
                     Err(err) => {
@@ -727,7 +737,7 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
         ControlResponse::Trash { entries }
     }
 
-    async fn restore_trash_for_control(&self, entry_id: &str) -> ControlResponse {
+    pub(crate) async fn restore_trash_for_control(&self, entry_id: &str) -> ControlResponse {
         if let Err(err) = self.ensure_writable() {
             return control_meta_error(err);
         }
@@ -783,19 +793,21 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
         if let Err(err) = self.ensure_trash_inode_for_control(ino).await {
             return control_meta_error(err);
         }
-        match self.load_trash_metadata(ino).await {
-            Ok(Some(_)) => {}
-            Ok(None) => return control_meta_error(MetaError::NotFound(ino)),
+        let raw = match self.store.get_xattr(ino, CONTROL_TRASH_XATTR_NAME).await {
+            Ok(Some(raw)) if serde_json::from_slice::<ControlTrashMetadata>(&raw).is_ok() => raw,
+            Ok(_) => return control_meta_error(MetaError::NotFound(ino)),
             Err(err) => return control_meta_error(err),
-        }
+        };
 
-        match self.remove_file_metadata(ino).await {
-            Ok(()) => {
+        match self.store.claim_trash(ino, &raw).await {
+            Ok(true) => {
                 self.inode_cache.invalidate_inode(ino).await;
+                self.invalidate_open_file_cache_inode(ino).await;
                 ControlResponse::TrashDeleted {
                     entry_id: entry_id.to_string(),
                 }
             }
+            Ok(false) => control_meta_error(MetaError::NotFound(ino)),
             Err(err) => control_meta_error(err),
         }
     }
@@ -4774,6 +4786,7 @@ mod tests {
         let forged_metadata = ControlTrashMetadata {
             original_path: "/docs/report.txt".to_string(),
             deleted_at: Utc::now().to_rfc3339(),
+            gc_version: 0,
         };
         let raw = serde_json::to_vec(&forged_metadata).unwrap();
         client

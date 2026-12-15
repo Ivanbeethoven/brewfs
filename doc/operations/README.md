@@ -1,6 +1,7 @@
 # Operations Documents
 
 This directory contains deployment, runtime, observability, and operator-facing
+- [trash-gc.md](trash-gc.md): deleted-file retention, WinFsp restore and migration policy.
 guidance. Keep user-facing operational behavior here instead of mixing it into
 architecture or performance notes.
 

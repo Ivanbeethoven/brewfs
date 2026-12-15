@@ -551,7 +551,7 @@ where
         }
     }
 
-    fn meta_layer(&self) -> &MetaClient<M> {
+    pub(crate) fn meta_layer(&self) -> &MetaClient<M> {
         self.vfs.meta_layer()
     }
 
@@ -2345,6 +2345,51 @@ mod tests {
         let n = file.read_at(&mut buf, 200).await.unwrap();
         assert_eq!(n, 5);
         assert_eq!(&buf, b"WORLD");
+    }
+
+    #[tokio::test]
+    async fn trash_restore_roundtrip_preserves_file_bytes_and_reopens_for_writes() {
+        use crate::chunk::store::InMemoryBlockStore;
+        use crate::control::protocol::ControlResponse;
+
+        let store: Arc<dyn MetaStore> = create_meta_store_from_url("sqlite::memory:")
+            .await
+            .unwrap()
+            .store();
+        let meta = MetaClient::new(store, Default::default(), Default::default());
+        let fs = FileSystem::from_components(
+            ChunkLayout::default(),
+            Arc::new(InMemoryBlockStore::new()),
+            meta.clone(),
+            FileSystemConfig::default().with_caller(CallerIdentity::root()),
+        )
+        .unwrap();
+        let mut file = fs.create("/recover").await.unwrap();
+        let ino = file.inode();
+        file.write(b"original").await.unwrap();
+        file.flush().await.unwrap();
+        file.close().await.unwrap();
+        fs.unlink("/recover").await.unwrap();
+        assert!(!fs.exists("/recover").await);
+        let ControlResponse::Trash { entries } = meta.list_trash_for_control().await else {
+            panic!("trash unavailable");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, ino.to_string());
+        assert_eq!(entries[0].original_path, "/recover");
+        assert!(matches!(
+            meta.restore_trash_for_control(&entries[0].id).await,
+            ControlResponse::TrashRestored { .. }
+        ));
+        let mut reopened = fs.open("/recover", OpenFlags::read_write()).await.unwrap();
+        assert_eq!(reopened.inode(), ino);
+        let mut buf = [0; 8];
+        assert_eq!(reopened.read_at(&mut buf, 0).await.unwrap(), 8);
+        assert_eq!(&buf, b"original");
+        reopened.write_at(b"!", 8).await.unwrap();
+        reopened.flush().await.unwrap();
+        assert_eq!(reopened.size().await.unwrap(), 9);
+        reopened.close().await.unwrap();
     }
 
     #[tokio::test]

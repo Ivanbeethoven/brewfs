@@ -4,5 +4,8 @@ pub(crate) const CONTROL_TRASH_XATTR_NAME: &str = "system.brewfs.trash";
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ControlTrashMetadata {
     pub original_path: String,
+    /// Absent on pre-upgrade entries. Those need explicit opt-in for expiry.
+    #[serde(default)]
+    pub gc_version: u8,
     pub deleted_at: String,
 }

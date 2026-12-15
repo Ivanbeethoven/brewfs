@@ -1267,15 +1267,14 @@ where
     ) -> Result<Self, VfsError> {
         let enabled = !meta_layer.options().no_background_jobs;
         let bg_config = VfsBackgroundConfig::from_compact_config(&layout, compact_config, enabled);
-        let background_tasks =
-            Self::start_background_tasks(&meta_layer, Arc::clone(&store), layout, bg_config);
-
-        Self::from_components_with_background(
+        let mut vfs = Self::from_components_with_background(
             VFSConfig::new_with_cache_config(layout, cache_config),
-            store,
-            meta_layer,
-            background_tasks,
-        )
+            Arc::clone(&store),
+            Arc::clone(&meta_layer),
+            None,
+        )?;
+        vfs.background_tasks = vfs.start_background_tasks(&meta_layer, store, layout, bg_config);
+        Ok(vfs)
     }
 
     pub(crate) fn with_meta_layer_with_default_background(
@@ -1293,6 +1292,7 @@ where
 
     /// Start background compaction and gc tasks
     fn start_background_tasks(
+        &self,
         meta_client: &Arc<MetaClient<R>>,
         block_store: Arc<S>,
         layout: ChunkLayout,
@@ -1312,6 +1312,14 @@ where
             config.compact_config.lock_ttl.clone(),
         );
 
+        // An unlinked inode can still have open readers or a writer draining
+        // on this mount. Avoid retaining the mount from its own GC task.
+        let state = Arc::downgrade(&self.state);
+        worker = worker.with_trash_guard(Arc::new(move |ino| {
+            state.upgrade().is_some_and(|state| {
+                state.handles.has_no_handle(ino) && state.writer.writer_for(ino as u64).is_none()
+            })
+        }));
         let client = Arc::clone(meta_client);
         worker = worker.with_compaction_hook(Arc::new(move |chunk_id| {
             let client = Arc::clone(&client);

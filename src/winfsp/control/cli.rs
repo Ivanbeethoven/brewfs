@@ -57,6 +57,45 @@ pub struct CancelArgs {
     pub mount: Option<String>,
 }
 
+#[derive(clap::Args, Debug)]
+pub struct TrashArgs {
+    #[arg(long, global = true)]
+    pub pid: Option<u32>,
+    #[arg(long, global = true)]
+    pub mount: Option<String>,
+    #[command(subcommand)]
+    action: TrashAction,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum TrashAction {
+    /// Print recoverable entries as JSON.
+    List,
+    /// Restore an entry to its original path, without replacing a live file.
+    Restore {
+        #[arg(long)]
+        ino: i64,
+    },
+}
+
+pub async fn run_trash(args: TrashArgs) -> Result<()> {
+    let record = registry::select_instance(args.pid, args.mount.as_deref())?;
+    let request = match args.action {
+        TrashAction::List => MonitorRequest::ListTrash,
+        TrashAction::Restore { ino } => MonitorRequest::RestoreTrash { ino },
+    };
+    match send_request_with_timeout(&record.pipe_name, &request, DEFAULT_CLIENT_TIMEOUT).await? {
+        MonitorResponse::Trash { entries } => {
+            println!("{}", serde_json::to_string_pretty(&entries)?)
+        }
+        MonitorResponse::TrashRestored { entry_id } => println!("restored inode {entry_id}"),
+        MonitorResponse::Error { code, message } => {
+            anyhow::bail!("control error [{code}]: {message}")
+        }
+        other => anyhow::bail!("unexpected control response: {other:?}"),
+    }
+    Ok(())
+}
 fn require_target(ino: Option<i64>, path: Option<&str>) -> Result<()> {
     if ino.is_none() && path.is_none() {
         anyhow::bail!("pass --ino or --path");
@@ -556,6 +595,27 @@ mod tests {
             completed_at_ms: None,
             finished_at_ms: None,
         }
+    }
+
+    #[test]
+    fn trash_args_select_mount_and_entry() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Command {
+            #[command(flatten)]
+            trash: TrashArgs,
+        }
+        let list = Command::try_parse_from(["trash", "list", "--mount", "Z:"])
+            .unwrap()
+            .trash;
+        assert_eq!(list.mount.as_deref(), Some("Z:"));
+        assert!(matches!(list.action, TrashAction::List));
+        let restore = Command::try_parse_from(["trash", "restore", "--pid", "50", "--ino", "42"])
+            .unwrap()
+            .trash;
+        assert_eq!(restore.pid, Some(50));
+        assert!(matches!(restore.action, TrashAction::Restore { ino: 42 }));
+        assert!(Command::try_parse_from(["trash", "restore"]).is_err());
     }
 
     #[test]

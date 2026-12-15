@@ -9,7 +9,7 @@
 租户 Tenant
  ├── 卷 Volume × N          （独立 S3 bucket/prefix + 独立 Redis DB/命名空间）
  │    ├── 用户 User × N     （Windows 账户 -> POSIX uid/gid/groups）
- │    │    └── 角色 Role    （能力集合：read/write/create/delete/rename + POSIX mode）
+ │    │    └── 角色 Role    （能力集合：read/write/create/delete/rename/trash + POSIX mode）
  │    └── 适配器进程 × N    （每个 Windows 用户/会话一个 brewfs-winfsp.exe）
  └── 权限策略 users.yaml    （每租户/每主机一份，受 Windows ACL 保护）
 ```
@@ -42,7 +42,7 @@ roles:
   viewer:      { permissions: [read] }
   editor:      { permissions: [read, write, create, rename] }
   maintainer:  { permissions: [read, write, create, rename, delete] }
-  admin:       { permissions: [admin] }   # admin = read+write+create+delete+rename
+  admin:       { permissions: [admin] }   # admin = read+write+create+delete+rename+trash
 users:
   alice: { uid: 1001, gid: 1001, groups: [1001,100], role: editor, token: "..." }
   bob:   { uid: 1002, gid: 1002, groups: [1002,100], role: viewer, token: "..." }
@@ -53,8 +53,9 @@ users:
 | `read` | open（读句柄/目录）、read、read_directory |
 | `write` | write、set_file_size、overwrite、set_basic_info |
 | `create` | create（文件/目录） |
-| `delete` | set_delete、cleanup 删除 |
+| `delete` | set_delete、cleanup 删除、cancel 取消上传 |
 | `rename` | rename |
+| `trash` | 以挂载实例权限列出和恢复全卷的[回收站](trash-gc.md)，仅授予管理员 |
 | `admin`/`all`/`*` | 以上全部 |
 
 - 能力检查在 WinFsp 回调入口进行，失败返回 `STATUS_ACCESS_DENIED`。

@@ -144,7 +144,9 @@ async fn serve_connection(mut server: NamedPipeServer, handler: Arc<dyn ControlH
         Ok(Ok(bytes)) => match serde_json::from_slice::<MonitorRequest>(&bytes) {
             Ok(request) => {
                 let handler_timeout = match &request {
-                    MonitorRequest::CancelUpload { .. } => WINFSP_CONTROL_LONG_REQUEST_TIMEOUT,
+                    MonitorRequest::CancelUpload { .. }
+                    | MonitorRequest::ListTrash
+                    | MonitorRequest::RestoreTrash { .. } => WINFSP_CONTROL_LONG_REQUEST_TIMEOUT,
                     _ => WINFSP_CONTROL_IO_TIMEOUT,
                 };
                 match timeout(handler_timeout, handler.handle(request)).await {

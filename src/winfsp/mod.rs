@@ -260,7 +260,8 @@ pub mod permission {
     pub const CREATE: u32 = 1 << 2;
     pub const DELETE: u32 = 1 << 3;
     pub const RENAME: u32 = 1 << 4;
-    pub const ALL: u32 = READ | WRITE | CREATE | DELETE | RENAME;
+    pub const TRASH: u32 = 1 << 5;
+    pub const ALL: u32 = READ | WRITE | CREATE | DELETE | RENAME | TRASH;
 }
 
 /// WinFsp file system context backed by a BrewFS volume.
@@ -1113,7 +1114,7 @@ where
         runtime_info.data_backend,
         runtime_info.meta_backend,
     );
-    let source = Arc::new(FsUploadSource::new(Arc::clone(&filesystem)));
+    let source = Arc::new(FsUploadSource::new(Arc::clone(&filesystem), permissions));
     let monitor = UploadMonitor::new(source, Arc::clone(&paths), info.clone());
     filesystem.set_upload_event_sink(monitor.event_sink());
     monitor.start();
