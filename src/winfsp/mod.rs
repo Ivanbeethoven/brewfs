@@ -41,8 +41,6 @@ const FILE_WRITE_DATA: u32 = 0x0000_0002;
 const FILE_APPEND_DATA: u32 = 0x0000_0004;
 const FILE_READ_EA: u32 = 0x0000_0008;
 const FILE_WRITE_EA: u32 = 0x0000_0010;
-const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
-const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
 const GENERIC_ALL: u32 = 0x1000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const GENERIC_READ: u32 = 0x8000_0000;
@@ -422,18 +420,17 @@ where
 }
 
 fn requested_access(granted_access: u32) -> (bool, bool) {
-    let read = granted_access
-        & (FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES | GENERIC_READ | GENERIC_ALL)
-        != 0;
+    // Only data/EA rights require POSIX read/write access on the VFS handle.
+    // Attribute-only opens (SetFileAttributes / SetFileInformation on a
+    // read-only file) must still get a handle so the adapter can call
+    // FileSystem::set_attr, which enforces ownership itself. Requiring data
+    // write access here made robocopy fail to clear the read-only attribute.
+    let read = granted_access & (FILE_READ_DATA | FILE_READ_EA | GENERIC_READ | GENERIC_ALL) != 0;
     let write = granted_access
-        & (FILE_WRITE_DATA
-            | FILE_APPEND_DATA
-            | FILE_WRITE_EA
-            | FILE_WRITE_ATTRIBUTES
-            | GENERIC_WRITE
-            | GENERIC_ALL)
+        & (FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | GENERIC_WRITE | GENERIC_ALL)
         != 0;
-    // Attribute-only opens still need a usable handle for reads in practice.
+    // Preserve the historical "write-only handles are also readable" behavior
+    // for callers that open with GENERIC_WRITE and then read through the handle.
     (read || !write, write)
 }
 
