@@ -4,8 +4,8 @@
 仓库：`https://github.com/Ivanbeethoven/brewfs`  
 分支：`feature/winfsp`（不要合并到 `main`，除非需求方明确要求）  
 PR：[Ivanbeethoven/brewfs#46](https://github.com/Ivanbeethoven/brewfs/pull/46)（当前状态以 GitHub 为准，尚未合并）  
-代码状态：本地工作树已完成 G1–G4（上传监控/异步取消/常驻服务/文档修正）与 G5 复现压测；本轮提交与推送待 lead 确认，以 `git log --oneline -3` 为准。
-CI 状态：交接前门禁通过（见第 6 节）；本轮改动的最终 CI/提交状态以 lead 记录为准。
+代码状态：已完成 G1–G4（上传监控/异步取消/常驻服务/文档修正）与 G5 复现压测；代码提交 `46baea7`、文档提交 `fe87e43`（含本次状态回填，见 `git log --oneline -5`）；已推送 `feature/winfsp`，PR #46 已更新（未合并 `main`）。
+CI 状态：本轮最终门禁通过（fmt / diff-check / cargo check / build / test / fuse runtime checks / clippy，compose shell 检查；见第 6 节）。
 
 ---
 
@@ -400,9 +400,16 @@ cargo clippy --workspace                   exit=0
 
 另外按 `AGENTS.md` 执行了 compose 脚本语法/Shell 测试，全部 `rc=0`；当前 `rfuse3` 不是 workspace 成员，因此跳过 rfuse3 feature 检查。
 
-> 以上为交接前门禁记录；本轮（监控/取消/服务化 + 文档）的最终 CI、提交与推送状态由 lead 补录，以 `git log --oneline -3` 与 PR #46 为准。
+> 本轮（监控/取消/服务化 + 文档）最终门禁：`run-brewfs-ci.sh` 全绿（fmt、diff-check、check、build、test --workspace --lib --bins、fuse-tokio-runtime、fuse-io-uring-runtime、clippy 均 exit=0；FAIL=0），`run-extra-ci.sh` compose shell 检查 rc=0。代码提交 `46baea7`、文档提交 `fe87e43`（含状态回填）；已推送 `feature/winfsp`，PR #46 已更新（未合并 `main`）。
 
-交接前关键提交（本轮新增提交待补录）：
+本轮新增提交（其后为交接前提交）：
+
+```
+fe87e43 docs(winfsp): upload monitor/cancel/service runbooks and single-client throughput correction
+46baea7 feat(winfsp): upload monitor, async cancel, and resident service mode
+```
+
+交接前关键提交：
 
 ```
 fbfa0fc docs: clarify WinFsp+RustFS single-client benchmark variance
