@@ -58,10 +58,9 @@ $env:BREWFS_META_CACHE_TTL_MS="5000"           # inode/path cache, default 5 s
 $env:BREWFS_OPEN_FILE_CACHE_TTL_MS="30000"     # open-file attribute cache, default 30 s
 ```
 
-WinFsp kernel-level attribute/directory caching (FileInfoTimeout/DirInfoTimeout)
-is intentionally left at 0: non-zero values caused truncated large-directory
-listings with the current adapter and should not be enabled until that path is
-fixed.
+WinFsp kernel-level attribute caching is enabled by the current client
+(FileInfoTimeout=5s, VolumeInfo/Security=10s), while DirInfoTimeout remains 0
+(non-zero caused truncated large-directory listings with the current adapter).
 
 ## 4. Verify
 
@@ -76,6 +75,26 @@ du -sh /var/cache/brewfs-s3
 
 Expected: the first client read of an object/range is `cache=MISS`, subsequent
 reads by any client are `cache=HIT`.
+
+### SigV4 pitfalls (validated with RustFS 1.0.7)
+
+Nginx's proxy cache changes signed requests in two ways:
+
+- It converts a cached **HEAD** into **GET** upstream → RustFS returns
+  `SignatureDoesNotMatch`. This config routes HEAD through the uncached
+  `@head_passthrough` location.
+- On a cache miss for a **Range** GET it can drop the Range header → RustFS
+  reports `missing signed header: range`. This config explicitly forwards
+  `proxy_set_header Range $http_range;` and includes the Range in the cache key.
+
+Validated with RustFS 1.0.7 built from source:
+
+- boto3 → nginx → RustFS: PUT 200; GET `MISS` then `HIT`; HEAD 200 (passthrough);
+  Range GET 206 `MISS` then `HIT`.
+- BrewFS Linux FUSE S3 backend through the cache (client B cold local cache,
+  client C separate warm local cache, 64 MiB + 50 files, 117 GETs):
+  - B: 117 `MISS`, 0.265 s, SHA-256 match.
+  - C: 117 `HIT`, 0.150 s, SHA-256 match.
 
 ## 5. Cache invalidation / volume reset
 

@@ -73,13 +73,19 @@ BrewFS 的对象块按 slice/block 唯一 key 写入，正常写入/覆盖不会
 失效通知，TTL 可以设得很长（如 1 小时到 24 小时，按磁盘容量和回源压力调）。
 
 ```nginx
+map $http_authorization $brewfs_s3_access_key {
+    ~*Credential=([^/]+)/ $1;
+    default "";
+}
 proxy_cache_path /var/cache/brewfs-s3 levels=1:2 keys_zone=brewfs_s3:64m
                  max_size=2t inactive=12h use_temp_path=off;
 
 server {
     listen 0.0.0.0:9002;
     client_max_body_size 0;           # 让 BrewFS 决定对象大小，不设 nginx 上限
+    error_page 418 = @head_passthrough;
     location / {
+        if ($request_method = HEAD) { return 418; }  # nginx 缓存会把 HEAD 改 GET，绕过
         proxy_pass http://rustfs:9000;
         proxy_http_version 1.1;
         proxy_request_buffering off;   # 大对象直传，不落 nginx 临时盘
@@ -87,16 +93,25 @@ server {
         proxy_send_timeout 3600s;
         proxy_set_header Host $http_host;
         proxy_set_header Connection "";
+        proxy_set_header Range $http_range;          # 缓存 MISS 时 nginx 默认会丢 Range
         proxy_cache brewfs_s3;
-        proxy_cache_methods GET HEAD;  # 写请求透传，不缓存
-        # 注意：BrewFS 读块使用 Range GET；把 Range 计入 key，保证不串范围
-        proxy_cache_key "$request_method $scheme://$host$request_uri $http_range";
+        proxy_cache_methods GET;       # 写请求透传，不缓存
+        # 注意：BrewFS 读块使用 Range GET；把 Range 与 access key 都计入 key
+        proxy_cache_key "$request_method $scheme://$host$request_uri $http_range $brewfs_s3_access_key";
         proxy_cache_valid 200 206 1h;
         proxy_cache_lock on;           # 防止并发回源同一个对象
         proxy_cache_lock_timeout 60s;
         proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
         proxy_ignore_headers Cache-Control Expires Set-Cookie;
         add_header X-Cache-Status $upstream_cache_status always;
+    }
+    location @head_passthrough {
+        proxy_pass http://rustfs:9000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Connection "";
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
     }
 }
 ```
@@ -114,9 +129,14 @@ brewfs-winfsp.exe mount Z: `
 
 注意：
 
-- `proxy_cache_valid 206 1h` + `proxy_cache_key` 包含 `$http_range` 是当前实现的关键
+- `proxy_cache_valid 200 206 1h` + `proxy_cache_key` 包含 `$http_range` 是当前实现的关键
   （BrewFS 的块读取使用 Range GET；不带 Range 的 key 会把不同范围混在一起）。
   更优的后续方案是让缓存层"按完整对象缓存、本地切片返回"，减少 Range 变体的缓存碎片；
+- **SigV4 兼容（已用 RustFS 1.0.7 验证）**：nginx 的 proxy cache 会 (1) 把 HEAD 请求以 GET
+  发往上游、(2) 在 Range 请求缓存 MISS 时丢掉 Range 头；两者都会让 RustFS 报
+  `SignatureDoesNotMatch` / `missing signed header: range`。当前配置用 `error_page 418` +
+  `@head_passthrough` 让 HEAD 跳过缓存，并用 `proxy_set_header Range $http_range` 强制转发
+  Range；`proxy_cache_methods` 只需 GET；
 - 客户端 S3 凭据通过环境变量提供（`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`），
   在非 EC2 环境建议同时 `AWS_EC2_METADATA_DISABLED=true`，避免访问 `169.254.169.254` 超时；
 - 缓存节点高可用：单节点先用（同机房延迟低、命中率高）；规模大时用多节点 + 按 key 哈希
@@ -142,7 +162,7 @@ brewfs-winfsp.exe mount Z: `
 - 客户端本地缓存（`cache.root`）无法由中央缓存失效，需要按卷隔离或在卷重建时清理；
   建议把 `cache.root` 配成包含卷名/租户名的独立目录。
 
-## 3. 实测验证（2026-12-14，本机 WSL + Windows WinFsp）
+### 3.1 Windows WinFsp + s3rver（2026-12-14）
 
 环境：WSL Linux 上 `s3rver`（S3 兼容测试服务，9000 端口）+ nginx proxy_cache（9002 端口）；
 Windows 客户端 `brewfs-winfsp`，Redis 元数据（`172.30.252.28:16379`）。
@@ -159,8 +179,25 @@ Windows 客户端 `brewfs-winfsp`，Redis 元数据（`172.30.252.28:16379`）�
 多个**不同 Windows 客户端进程**（不同本地缓存目录）在冷读后共享了同一个中央缓存，
 第二次读取无需再回源 s3rver。
 
+### 3.2 RustFS 1.0.7 验证（2026-12-15，Linux FUSE 客户端）
+
+RustFS 1.0.7 从源码构建（release，单个数据目录）。nginx 配置加入 HEAD 直通与
+`proxy_set_header Range $http_range` 后，通过缓存访问 RustFS 验证：
+
+| 步骤 | 结果 |
+|---|---|
+| boto3 PUT → GET×2 → HEAD → Range GET×3，通过 nginx→RustFS | PUT 200；GET 200 `MISS`→`HIT`；HEAD 200（直通）；Range 206 `MISS`→`HIT`（修复前 GET Range 返回 403 / `missing signed header: range`） |
+| Linux FUSE 客户端 B（冷本地缓存）读 64 MiB + 50 文件 | nginx **117 次 GET 全部 `MISS`**；0.265 s；SHA-256 一致 |
+| Linux FUSE 客户端 C（另一独立冷本地缓存）读同一批 | nginx **117 次 GET 全部 `HIT`**；0.150 s；SHA-256 一致 |
+
+> 说明：Windows WinFsp 与 RustFS 的组合测试因本自动化会话失去管理员令牌（WinFsp 挂载返回
+> `0xD0000022`，rclone 的 WinFsp 挂载也一样）尚未重跑；上表用 Linux FUSE 客户端验证了
+> BrewFS S3 后端 → nginx 缓存 → RustFS 的正确性。Windows WinFsp 侧的同一组数字（3.1 节）
+> 是在 s3rver 上测得的。
+
 > 限制说明：
-> - 本次中央缓存验证用 `s3rver` 测试 S3 服务（不是生产 RustFS/MinIO）；生产环境应替换为 RustFS/MinIO，并配置真实凭据/TLS；
+> - Windows WinFsp + RustFS 的生产组合需在管理员环境重跑；3.1 节是 s3rver 数据，3.2 节是
+>   RustFS 数据，二者不要混用；
 > - 受时间限制，尚未在 S3 + 中央缓存路径上重跑完整的 17,683 文件压测；现有完整数据集基线为：
 >   Linux FUSE 37.1 s / 49.6 MB/s，Windows WinFsp(local-fs，开启元数据长 TTL) 62.2 s / 28.8 MB/s，
 >   Windows WebDAV(rclone mount) 181.2 s / 9.9 MB/s；
