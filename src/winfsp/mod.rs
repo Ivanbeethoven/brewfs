@@ -7,6 +7,9 @@
 //! The feature is additive: enabling `winfsp` on Linux does not change the
 //! default (FUSE) build, and the code below is only compiled for Windows.
 
+pub mod control;
+pub(crate) mod monitor;
+pub mod service;
 pub mod setup;
 
 use std::ffi::{OsStr, c_void};
@@ -27,6 +30,9 @@ use crate::chunk::store::BlockStore;
 use crate::fs::{FileStat, FileSystem, OpenFlags};
 use crate::meta::MetaStore;
 use crate::meta::store::{FileAttr, FileType, SetAttrFlags, SetAttrRequest};
+use crate::winfsp::control::protocol::default_pipe_name;
+use crate::winfsp::control::server::ControlHandler;
+use crate::winfsp::monitor::{FsUploadSource, InstanceInfo, PathRegistry, UploadMonitor};
 
 // Windows file attribute flags (winnt.h).
 const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
@@ -57,6 +63,7 @@ const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
 const STATUS_FILE_IS_A_DIRECTORY: u32 = 0xC000_00BA;
 const STATUS_NOT_A_DIRECTORY: u32 = 0xC000_0103;
 const STATUS_DIRECTORY_NOT_EMPTY: u32 = 0xC000_0101;
+const STATUS_CANCELLED: u32 = 0xC000_0120;
 const STATUS_DISK_FULL: u32 = 0xC000_007F;
 const STATUS_END_OF_FILE: u32 = 0xC000_0011;
 const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
@@ -264,18 +271,30 @@ where
     fs: Arc<FileSystem<S, dyn MetaStore>>,
     runtime: Handle,
     permissions: u32,
+    /// Best-effort inode -> VFS path map for the upload monitor.
+    paths: Arc<PathRegistry>,
 }
 
 impl<S> WinFs<S>
 where
     S: BlockStore + Send + Sync + 'static,
 {
-    pub fn new(fs: FileSystem<S, dyn MetaStore>, runtime: Handle, permissions: u32) -> Self {
+    pub(crate) fn new(
+        fs: Arc<FileSystem<S, dyn MetaStore>>,
+        runtime: Handle,
+        permissions: u32,
+        paths: Arc<PathRegistry>,
+    ) -> Self {
         Self {
-            fs: Arc::new(fs),
+            fs,
             runtime,
             permissions,
+            paths,
         }
+    }
+
+    fn remember_path(&self, ino: i64, path: &str) {
+        self.paths.insert(ino, path);
     }
 
     fn require(&self, permission: u32) -> winfsp::Result<()> {
@@ -367,6 +386,7 @@ where
                 self.block(self.fs.open(&path, flags))
                     .map_err(fsp_from_io)?,
             );
+            self.remember_path(stat.inode(), &path);
         }
         Ok(WinFile {
             path: StdMutex::new(path),
@@ -408,6 +428,7 @@ where
         let file = self
             .block(self.fs.open(&path, flags))
             .map_err(fsp_from_io)?;
+        self.remember_path(stat.inode(), &path);
         Ok(WinFile {
             path: StdMutex::new(path),
             ino: stat.inode(),
@@ -483,6 +504,7 @@ where
             Ok(file) => {
                 let stat = file.info().clone();
                 fill_open_file_info(file_info, &stat);
+                self.remember_path(stat.inode(), &path);
                 Ok(WinFile {
                     path: StdMutex::new(path),
                     ino: stat.inode(),
@@ -559,6 +581,7 @@ where
                     .map_err(fsp_from_io)?;
                 let stat = file.info().clone();
                 fill_open_file_info(file_info, &stat);
+                self.remember_path(stat.inode(), &path);
                 return Ok(WinFile {
                     path: StdMutex::new(path),
                     ino: stat.inode(),
@@ -586,6 +609,7 @@ where
             .map_err(fsp_from_io)?;
         let stat = file.info().clone();
         fill_open_file_info(file_info, &stat);
+        self.remember_path(stat.inode(), &path);
         Ok(WinFile {
             path: StdMutex::new(path),
             ino: stat.inode(),
@@ -638,6 +662,11 @@ where
         let Some(context) = context else {
             return Ok(());
         };
+        // A cancelled upload has no dirty data left to flush; succeed so the
+        // copy tool's close path finishes promptly.
+        if self.fs.upload_cancelled(context.ino) {
+            return Ok(());
+        }
         if let Some(file) = context.handle.lock().expect("handle lock").as_ref() {
             self.block(file.flush()).map_err(fsp_from_io)?;
         }
@@ -776,6 +805,7 @@ where
         }
         self.block(self.fs.rename(&old_path, &new_path))
             .map_err(fsp_from_io)?;
+        self.paths.rename_prefix(&old_path, &new_path);
         context.set_path(new_path);
         Ok(())
     }
@@ -884,6 +914,9 @@ where
         file_info: &mut FileInfo,
     ) -> winfsp::Result<u32> {
         self.require(permission::WRITE)?;
+        if self.fs.upload_cancelled(context.ino) {
+            return Err(FspError::NTSTATUS(STATUS_CANCELLED as i32));
+        }
         let guard = context.handle.lock().expect("handle lock");
         let Some(file) = guard.as_ref() else {
             return Err(FspError::NTSTATUS(STATUS_INVALID_PARAMETER as i32));
@@ -917,14 +950,82 @@ where
     }
 }
 
-/// Mount a BrewFS volume as a Windows drive (or directory) and block until the
-/// user presses Ctrl-C.
-pub async fn mount<S>(
+/// Static mount metadata reported by `brewfs-winfsp status`.
+#[derive(Debug, Clone, Default)]
+pub struct MountRuntimeInfo {
+    pub cache_root: Option<String>,
+    pub data_backend: String,
+    pub meta_backend: String,
+}
+
+/// A mounted WinFsp volume that can be stopped by the service wrapper.
+pub(crate) trait MountedVolume: Send {
+    fn stop(&mut self);
+}
+
+/// Owns everything created by [`start_mount`] so foreground and service modes
+/// share the same mount/unmount lifecycle.
+pub(crate) struct MountedWinFs<S>
+where
+    S: BlockStore + Send + Sync + 'static,
+{
+    mount_point: String,
+    host: FileSystemHost<WinFs<S>, FineGuard>,
+    monitor: Arc<UploadMonitor>,
+    control: Option<crate::winfsp::control::server::ControlServerHandle>,
+    record: crate::winfsp::control::registry::InstanceRecord,
+    runtime: Handle,
+    pid: u32,
+}
+
+impl<S> MountedWinFs<S>
+where
+    S: BlockStore + Send + Sync + 'static,
+{
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Tear down the mount: stop the control channel, remove the instance
+    /// record, stop the monitor, then unmount the WinFsp host.
+    pub(crate) async fn shutdown(&mut self) {
+        if let Some(control) = self.control.take() {
+            drop(control);
+        }
+        self.record.remove();
+        self.monitor.shutdown().await;
+        self.host.stop();
+        self.host.unmount();
+        // eprintln is safe in service mode where stdout may not exist.
+        eprintln!("[brewfs-winfsp] unmounted {}", self.mount_point);
+    }
+
+    fn stop_blocking(&mut self) {
+        let runtime = self.runtime.clone();
+        runtime.block_on(async {
+            self.shutdown().await;
+        });
+    }
+}
+
+impl<S> MountedVolume for MountedWinFs<S>
+where
+    S: BlockStore + Send + Sync + 'static,
+{
+    fn stop(&mut self) {
+        self.stop_blocking();
+    }
+}
+
+/// Build and mount the WinFsp host, start the upload monitor and control
+/// channel, and return a handle that tears everything down.
+pub(crate) async fn start_mount<S>(
     filesystem: FileSystem<S, dyn MetaStore>,
     mount_point: &str,
     threads: u32,
     permissions: u32,
-) -> anyhow::Result<()>
+    runtime_info: MountRuntimeInfo,
+) -> anyhow::Result<MountedWinFs<S>>
 where
     S: BlockStore + Send + Sync + 'static,
 {
@@ -999,26 +1100,130 @@ where
          SecurityTimeout={security_ms}ms"
     );
 
-    let context = WinFs::new(filesystem, Handle::current(), permissions);
-    let mut host: FileSystemHost<WinFs<S>, FineGuard> = FileSystemHost::new(volume, context)
-        .map_err(|error| anyhow::anyhow!("create WinFsp file system host: {error}"))?;
+    let filesystem = Arc::new(filesystem);
+    let paths = PathRegistry::new();
+    let pid = std::process::id();
+    let pipe_name = default_pipe_name(pid);
+    let info = InstanceInfo::new(
+        pid,
+        env!("CARGO_PKG_VERSION"),
+        mount_point,
+        pipe_name.clone(),
+        runtime_info.cache_root,
+        runtime_info.data_backend,
+        runtime_info.meta_backend,
+    );
+    let source = Arc::new(FsUploadSource::new(Arc::clone(&filesystem)));
+    let monitor = UploadMonitor::new(source, Arc::clone(&paths), info.clone());
+    filesystem.set_upload_event_sink(monitor.event_sink());
+    monitor.start();
 
-    host.mount(mount_point.to_string())
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "mount {mount_point}: {error} (WinFsp mounting may require an elevated/administrator session; \
-                 on 0xD0000022/STATUS_ACCESS_DENIED run the adapter from an elevated prompt)"
-            )
-        })?;
-    host.start_with_threads(threads)
-        .map_err(|error| anyhow::anyhow!("start WinFsp dispatcher: {error}"))?;
+    let context = WinFs::new(
+        Arc::clone(&filesystem),
+        Handle::current(),
+        permissions,
+        Arc::clone(&paths),
+    );
+    let mut host: FileSystemHost<WinFs<S>, FineGuard> = match FileSystemHost::new(volume, context) {
+        Ok(host) => host,
+        Err(error) => {
+            monitor.shutdown().await;
+            return Err(anyhow::anyhow!("create WinFsp file system host: {error}"));
+        }
+    };
 
+    if let Err(error) = host.mount(mount_point.to_string()) {
+        monitor.shutdown().await;
+        return Err(anyhow::anyhow!(
+            "mount {mount_point}: {error} (WinFsp mounting may require an elevated/administrator session; \
+             on 0xD0000022/STATUS_ACCESS_DENIED run the adapter from an elevated prompt)"
+        ));
+    }
+    if let Err(error) = host.start_with_threads(threads) {
+        let _ = host.unmount();
+        monitor.shutdown().await;
+        return Err(anyhow::anyhow!("start WinFsp dispatcher: {error}"));
+    }
+
+    let record = info.record();
+    let handler: Arc<dyn ControlHandler> = monitor.clone();
+    let control =
+        match crate::winfsp::control::server::spawn_server(pipe_name.clone(), handler).await {
+            Ok(server) => match record.write() {
+                Ok(()) => Some(server),
+                Err(error) => {
+                    eprintln!("[brewfs-winfsp] failed to write instance record: {error}");
+                    None
+                }
+            },
+            Err(error) => {
+                eprintln!("[brewfs-winfsp] upload control channel unavailable: {error}");
+                None
+            }
+        };
+    if control.is_some() {
+        eprintln!(
+            "[brewfs-winfsp] upload monitor ready: `brewfs-winfsp status --pid {pid}` (control pipe {pipe_name})"
+        );
+    }
+
+    Ok(MountedWinFs {
+        mount_point: mount_point.to_string(),
+        host,
+        monitor,
+        control,
+        record,
+        runtime: Handle::current(),
+        pid,
+    })
+}
+
+/// Mount a BrewFS volume as a Windows drive (or directory) and block until the
+/// user presses Ctrl-C.
+pub async fn mount<S>(
+    filesystem: FileSystem<S, dyn MetaStore>,
+    mount_point: &str,
+    threads: u32,
+    permissions: u32,
+    runtime_info: MountRuntimeInfo,
+) -> anyhow::Result<()>
+where
+    S: BlockStore + Send + Sync + 'static,
+{
+    let mut mounted =
+        start_mount(filesystem, mount_point, threads, permissions, runtime_info).await?;
     println!("BrewFS mounted at {mount_point} (WinFsp). Press Ctrl-C to unmount.");
     tokio::signal::ctrl_c().await?;
     println!("unmounting {mount_point} ...");
-    host.stop();
-    host.unmount();
+    mounted.shutdown().await;
     Ok(())
+}
+
+/// Remove a leftover directory mount point left by a crashed/stopped service
+/// instance. Only empty directories and WinFsp reparse points are removed; a
+/// non-empty plain directory is never deleted.
+pub fn cleanup_stale_mount_point(mount_point: &OsStr) -> anyhow::Result<()> {
+    let text = mount_point.to_string_lossy();
+    if is_drive_letter(&text) {
+        return Ok(());
+    }
+    let path = std::path::Path::new(mount_point);
+    if !path.exists() {
+        return Ok(());
+    }
+    match std::fs::remove_dir(path) {
+        Ok(()) => {
+            eprintln!(
+                "[brewfs-winfsp] removed stale mount point {}",
+                path.display()
+            );
+            Ok(())
+        }
+        Err(error) => anyhow::bail!(
+            "stale mount point '{}' exists and could not be removed as an empty directory or WinFsp junction: {error}",
+            path.display()
+        ),
+    }
 }
 
 /// Whether the given mount point names a drive letter (`Z:`) rather than a

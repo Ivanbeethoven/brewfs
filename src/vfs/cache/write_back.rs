@@ -105,6 +105,32 @@ impl FsWriteBackCache {
         !self.inventory_complete.load(Ordering::Acquire) || !self.recoverable_keys.is_empty()
     }
 
+    /// Remove every recoverable writeback record owned by `ino` (cancelled
+    /// uploads must not resurrect on crash recovery). Returns the number of
+    /// records removed.
+    pub(crate) async fn remove_for_inode(&self, ino: i64) -> anyhow::Result<usize> {
+        let keys: Vec<DirtySliceKey> = self
+            .recoverable_keys
+            .iter()
+            .filter(|key| key.ino == ino)
+            .map(|key| *key)
+            .collect();
+        let mut removed = 0usize;
+        for key in keys {
+            match self.remove(&key).await {
+                Ok(()) => removed += 1,
+                Err(error) => {
+                    tracing::warn!(
+                        ino,
+                        error = %error,
+                        "remove writeback record failed during upload cancel"
+                    );
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     fn finish_recovery_inventory(&self, records: &[DirtySliceRecord]) {
         for record in records {
             self.recoverable_keys.insert(record.key);

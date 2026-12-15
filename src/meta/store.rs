@@ -1009,6 +1009,12 @@ pub trait MetaStore: Send + Sync {
 
     async fn remove_file_metadata(&self, ino: i64) -> Result<(), MetaError>;
 
+    /// Best-effort removal of committed chunk slice lists for a cancelled inode.
+    /// Backends without chunk lists may keep the default no-op.
+    async fn remove_inode_chunks(&self, _ino: i64, _chunk_ids: &[u64]) -> Result<(), MetaError> {
+        Ok(())
+    }
+
     /// Restore a tombstone and consume its trash record atomically. Callers
     /// must not remove the record afterwards: another deletion may own it.
     async fn restore_deleted_file(

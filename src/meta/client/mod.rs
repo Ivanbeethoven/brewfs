@@ -3138,6 +3138,18 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
 
     #[tracing::instrument(
         level = "trace",
+        skip(self, chunk_ids),
+        fields(ino, chunks = chunk_ids.len())
+    )]
+    async fn remove_inode_chunks(&self, ino: i64, chunk_ids: &[u64]) -> Result<(), MetaError> {
+        self.ensure_writable()?;
+        self.invalidate_open_file_cache_checked(ino).await;
+        let _metadata_rpc = self.metadata_rpc_timer();
+        self.store.remove_inode_chunks(ino, chunk_ids).await
+    }
+
+    #[tracing::instrument(
+        level = "trace",
         skip(self),
         fields(chunk_id, cache_hit = tracing::field::Empty, slice_count = tracing::field::Empty)
     )]

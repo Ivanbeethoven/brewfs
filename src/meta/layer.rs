@@ -624,6 +624,11 @@ pub trait MetaLayer: Send + Sync {
 
     async fn remove_file_metadata(&self, ino: i64) -> Result<(), MetaError>;
 
+    /// Best-effort removal of committed chunk slice lists for a cancelled inode.
+    async fn remove_inode_chunks(&self, _ino: i64, _chunk_ids: &[u64]) -> Result<(), MetaError> {
+        Ok(())
+    }
+
     async fn get_slices(&self, chunk_id: u64) -> Result<Vec<SliceDesc>, MetaError>;
 
     async fn invalidate_chunk_slices(&self, _ino: i64, _chunk_index: u64) -> Result<(), MetaError> {

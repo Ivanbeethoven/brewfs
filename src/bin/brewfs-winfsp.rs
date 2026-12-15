@@ -6,6 +6,7 @@
 use clap::{Parser, Subcommand};
 
 use brewfs::config::{MountArgs, MountConfig};
+use brewfs::winfsp::control::cli::{CancelArgs, StatusArgs, run_cancel, run_status};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -22,6 +23,18 @@ struct Cli {
 enum Command {
     /// Mount a BrewFS volume (drive letter such as `Z:` or a directory).
     Mount(MountArgs),
+    /// Run as a WinFsp service worker (started by `launchctl start brewfs <instance>`).
+    Service(MountArgs),
+    /// Show the upload monitor state of a running mount.
+    Status(StatusArgs),
+    /// Cancel an in-progress upload, removing its unfinished data and metadata.
+    Cancel(CancelArgs),
+}
+
+fn build_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -29,10 +42,20 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Mount(args) => {
             let config = MountConfig::from_sources(args)?;
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
+            let runtime = build_runtime()?;
             runtime.block_on(brewfs::winfsp::setup::mount_from_config(config))
+        }
+        Command::Service(args) => {
+            let config = MountConfig::from_sources(args)?;
+            brewfs::winfsp::service::run_service(config)
+        }
+        Command::Status(args) => {
+            let runtime = build_runtime()?;
+            runtime.block_on(run_status(args))
+        }
+        Command::Cancel(args) => {
+            let runtime = build_runtime()?;
+            runtime.block_on(run_cancel(args))
         }
     }
 }

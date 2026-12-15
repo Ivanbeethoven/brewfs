@@ -17,8 +17,10 @@ mod native_groups;
 mod native_integration_tests;
 mod native_upload;
 mod packed_publication_drain;
+mod upload_status;
 use cached_write_watermarks::CachedWriteWatermarks;
 use packed_publication_drain::{PackedWriterTasks, spawn_writer_owned};
+pub(crate) use upload_status::{FileUploadSnapshot, UploadSliceCounts, UploadState};
 
 use super::reader::DataReader;
 use crate::chunk::upload_diagnostic::SliceDiagnostic;
@@ -39,6 +41,7 @@ use crate::vfs::chunk_id_for;
 use crate::vfs::config::WriteConfig;
 use crate::vfs::extract_ino_and_chunk_index;
 use crate::vfs::io::split_chunk_spans;
+use crate::vfs::io::upload_events::{UploadEventSink, WriterRemovalReason, WriterRemovedEvent};
 use crate::vfs::memory::{MemoryBudget, MemoryConsumer, MemoryUsageGuard, PressureLevel};
 use crate::vfs::stats::{RequestObservation, RequestSegment};
 use anyhow::Context;
@@ -1240,6 +1243,12 @@ where
     /// ones), we only commit if this slice is at the front of the chunk's
     /// deque — i.e. all preceding slices have already been popped.
     async fn try_commit(&self) {
+        if self.shared.is_cancelled() {
+            // Cancellation: never publish metadata for a cancelled file. Marking
+            // the slice committed lets flush waiters observe completion and exit.
+            self.mark_committed();
+            return;
+        }
         if !self.runtime_snapshot().can_commit() {
             return;
         }
@@ -1828,6 +1837,13 @@ struct Shared<B, M> {
     /// needed until committed slices finish uploading and age out.
     released: AtomicBool,
     publication_freezing: AtomicBool,
+    /// Set when the WinFsp upload monitor cancels this file's upload. Write,
+    /// flush, upload and commit paths observe it and stop publishing data.
+    cancel_requested: AtomicBool,
+    cancel_notify: Notify,
+    /// Number of live upload/commit tasks owned by this writer.
+    active_tasks: AtomicU64,
+    tasks_idle: Notify,
     /// Optional request observer installed by the mount. Test-only writers
     /// leave this unset, preserving their existing allocation profile.
     request_observation: OnceLock<Arc<RequestObservation>>,
@@ -2435,6 +2451,10 @@ where
             upload_limit: Arc::new(Semaphore::new(upload_concurrency)),
             released: AtomicBool::new(false),
             publication_freezing: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_notify: Notify::new(),
+            active_tasks: AtomicU64::new(0),
+            tasks_idle: Notify::new(),
             request_observation: OnceLock::new(),
         }
     }
@@ -2479,6 +2499,82 @@ where
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1)
     }
+
+    /// Fence this writer: no new metadata may be published and upload tasks
+    /// must stop. Idempotent.
+    fn cancel(&self) {
+        self.cancel_requested.store(true, Ordering::Release);
+        self.publication_freezing.store(true, Ordering::Release);
+        self.cancel_notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel_requested.load(Ordering::Acquire)
+    }
+}
+
+/// Tracks one live upload/commit task so cancellation can wait for it.
+struct WriterTaskGuard<B, M>
+where
+    B: BlockStore,
+    M: MetaLayer,
+{
+    shared: Arc<Shared<B, M>>,
+}
+
+impl<B, M> WriterTaskGuard<B, M>
+where
+    B: BlockStore,
+    M: MetaLayer,
+{
+    fn new(shared: Arc<Shared<B, M>>) -> Self {
+        shared.active_tasks.fetch_add(1, Ordering::AcqRel);
+        Self { shared }
+    }
+}
+
+impl<B, M> Drop for WriterTaskGuard<B, M>
+where
+    B: BlockStore,
+    M: MetaLayer,
+{
+    fn drop(&mut self) {
+        if self.shared.active_tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.shared.tasks_idle.notify_waiters();
+        }
+    }
+}
+
+/// Wait until either the writer is cancelled or `notify` fires. Registers the
+/// notification future before checking the flag to avoid a lost wake-up.
+async fn wait_for_cancel<B, M>(shared: &Arc<Shared<B, M>>)
+where
+    B: BlockStore,
+    M: MetaLayer,
+{
+    loop {
+        let notified = shared.cancel_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if shared.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// Slice captured from a writer while cancelling its upload, before the
+/// writer's slice data is released.
+#[derive(Debug, Clone)]
+pub(crate) struct CancelSlice {
+    pub chunk_id: u64,
+    pub slice_id: Option<u64>,
+    pub offset: u64,
+    pub length: u64,
+    pub block_size: u64,
+    pub uploaded: u64,
+    pub committed: bool,
+    pub coalesced: bool,
 }
 
 type NativeWriteGroups = native_groups::Groups<(u64, u64), Arc<ParkingMutex<SliceState>>>;
@@ -3013,6 +3109,9 @@ where
         buf: &[u8],
         creation_unique: u64,
     ) -> anyhow::Result<usize> {
+        if self.shared.is_cancelled() {
+            anyhow::bail!("upload cancelled");
+        }
         let debug_probe = debug_cached_write_offset();
         if let Some(probe) = debug_probe
             && let Some(index) = cached_write_probe_index(offset, buf.len(), probe)
@@ -3237,6 +3336,9 @@ where
         origin: WriteOrigin,
         request_unique: u64,
     ) -> anyhow::Result<usize> {
+        if self.shared.is_cancelled() {
+            anyhow::bail!("upload cancelled");
+        }
         self.shared.writeback_result()?;
         let observation = self.request_observation();
         let flush_wait = observation
@@ -4110,6 +4212,9 @@ where
         deadline: Duration,
         chase_new_writes: bool,
     ) -> anyhow::Result<()> {
+        if self.shared.is_cancelled() {
+            return Err(anyhow::anyhow!("upload cancelled"));
+        }
         self.shared.writeback_result()?;
         {
             let mut guard = self.shared.inner.lock().await;
@@ -4202,6 +4307,9 @@ where
                     // Capture broadcasts that occur between checking the slice
                     // states and polling the waiter.
                     let changed = self.shared.flush_notify.notified();
+                    if self.shared.is_cancelled() {
+                        break Err(anyhow::anyhow!("upload cancelled"));
+                    }
                     if let Some(err) = self.shared.writeback_error() {
                         break Err(anyhow::anyhow!("writeback failed: {err}"));
                     }
@@ -4373,6 +4481,72 @@ where
             && !self.has_overlay_state().await
     }
 
+    /// Fence this file's writes and background upload/commit work for
+    /// cancellation. Returns immediately; callers then wait for tasks to stop
+    /// and collect the slice plan via [`Self::cancel_slices`].
+    pub(crate) fn begin_cancel(&self) {
+        self.shared.cancel();
+        self.shared.inode.bump_data_epoch();
+        // Wake flush/write waiters so they observe the cancellation instead of
+        // blocking on gates held by aborted work.
+        self.shared.flush_notify.notify_waiters();
+        self.shared.write_notify.notify_waiters();
+        self.shared.recent_pending_upload.notify.notify_waiters();
+    }
+
+    /// Snapshot all slices still owned by this writer (including recently
+    /// committed ones). Must be called after in-flight tasks stopped so the
+    /// plan is complete; slice data may be cleared afterwards.
+    pub(crate) async fn cancel_slices(&self) -> Vec<CancelSlice> {
+        let guard = self.shared.inner.lock().await;
+        let mut out = Vec::new();
+        for chunk in guard.chunks.values() {
+            for slice in chunk.slices.iter().chain(chunk.recently_committed.iter()) {
+                let state = slice.lock();
+                let length = state.data.len();
+                if length == 0 && state.slice_id.is_none() {
+                    continue;
+                }
+                let coalesced = state.coalesced_object
+                    || state
+                        .slice_id
+                        .is_some_and(|id| crate::chunk::store::coalesce::decode_id(id).is_some());
+                out.push(CancelSlice {
+                    chunk_id: state.chunk_id,
+                    slice_id: state.slice_id,
+                    offset: state.offset,
+                    length,
+                    block_size: state.data.block_size() as u64,
+                    uploaded: state.uploaded.min(length),
+                    committed: matches!(state.state, SliceStatus::Committed),
+                    coalesced,
+                });
+            }
+        }
+        out
+    }
+
+    /// Wait until every tracked upload/commit task of this writer has exited.
+    pub(crate) async fn wait_cancel_idle(&self, deadline: Duration) -> bool {
+        let start = Instant::now();
+        loop {
+            if self.shared.active_tasks.load(Ordering::Acquire) == 0 {
+                return true;
+            }
+            let remaining = deadline.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return false;
+            }
+            let notified = self.shared.tasks_idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.shared.active_tasks.load(Ordering::Acquire) == 0 {
+                return true;
+            }
+            let _ = timeout(remaining.min(Duration::from_millis(50)), notified).await;
+        }
+    }
+
     /// Spawn a background task to upload a frozen slice's data.
     /// Metadata commit is handled separately by commit_chunk.
     fn spawn_flush_slice(shared: Arc<Shared<B, M>>, slice: Arc<ParkingMutex<SliceState>>) {
@@ -4421,7 +4595,14 @@ where
     /// previous uploads to finish.
     fn spawn_upload_task(shared: Arc<Shared<B, M>>, slice: Arc<ParkingMutex<SliceState>>) {
         let tasks = shared.recent_pending_upload.packed_tasks.clone();
+        let task_guard = WriterTaskGuard::new(shared.clone());
         spawn_writer_owned(&tasks, async move {
+            let _task_guard = task_guard;
+            if shared.is_cancelled() {
+                slice.lock().upload_task_active = false;
+                shared.flush_notify.notify_waiters();
+                return;
+            }
             slice.lock().diagnostic_state("upload_task_started");
             // Allocate slice_id once, up front, before dispatching any blocks.
             let slice_id =
@@ -4522,8 +4703,21 @@ where
             let mut join_set: JoinSet<UploadResult> = JoinSet::new();
 
             loop {
+                if shared.is_cancelled() {
+                    join_set.abort_all();
+                    let _ = timeout(Duration::from_secs(2), async {
+                        while join_set.join_next().await.is_some() {}
+                    })
+                    .await;
+                    slice.lock().upload_task_active = false;
+                    shared.flush_notify.notify_waiters();
+                    return;
+                }
                 // Dispatch all currently-available blocks.
                 loop {
+                    if shared.is_cancelled() {
+                        break;
+                    }
                     let handle = SliceHandle {
                         slice: &slice,
                         shared: &shared,
@@ -4762,8 +4956,22 @@ where
                     continue;
                 }
 
-                // Wait for at least one upload to complete.
-                match join_set.join_next().await {
+                // Wait for at least one upload to complete, or for cancellation.
+                let joined = tokio::select! {
+                    biased;
+                    _ = wait_for_cancel(&shared) => {
+                        join_set.abort_all();
+                        let _ = timeout(Duration::from_secs(2), async {
+                            while join_set.join_next().await.is_some() {}
+                        })
+                        .await;
+                        slice.lock().upload_task_active = false;
+                        shared.flush_notify.notify_waiters();
+                        return;
+                    }
+                    res = join_set.join_next() => res,
+                };
+                match joined {
                     Some(Ok(Ok((start_idx, end_idx, data_len)))) => {
                         let handle = SliceHandle {
                             slice: &slice,
@@ -5094,6 +5302,10 @@ where
         }
 
         let handle = SliceHandle { slice, shared };
+        if shared.is_cancelled() {
+            handle.mark_committed();
+            return true;
+        }
         let runtime = handle.runtime_snapshot();
         if !runtime.frozen || runtime.upload_done() {
             return false;
@@ -5275,10 +5487,11 @@ where
 
     fn spawn_commit_task(shared: Arc<Shared<B, M>>, chunk_id: u64) {
         let tasks = shared.recent_pending_upload.packed_tasks.clone();
-        spawn_writer_owned(
-            &tasks,
-            async move { Self::commit_chunk(shared, chunk_id).await },
-        );
+        let task_guard = WriterTaskGuard::new(shared.clone());
+        spawn_writer_owned(&tasks, async move {
+            let _task_guard = task_guard;
+            Self::commit_chunk(shared, chunk_id).await
+        });
     }
 
     /// The background thread for committing a chunk.
@@ -5293,6 +5506,9 @@ where
     async fn commit_chunk(shared: Arc<Shared<B, M>>, chunk_id: u64) {
         let mut commit_failures = 0u32;
         loop {
+            if shared.is_cancelled() {
+                return;
+            }
             let slice = {
                 let guard = shared.inner.lock().await;
                 let Some(chunk) = guard.chunks.get(&chunk_id) else {
@@ -6048,6 +6264,9 @@ pub(crate) struct DataWriter<B, M> {
     memory_budget: Option<MemoryBudget>,
     recent_pending_upload: Arc<RecentPendingUploadState>,
     request_observation: Option<Arc<RequestObservation>>,
+    /// Optional observer notified when a writer is evicted/discarded; used by
+    /// the WinFsp upload monitor to record files that finish between samples.
+    upload_events: OnceLock<Arc<dyn UploadEventSink>>,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -6183,6 +6402,28 @@ where
             memory_budget: None,
             recent_pending_upload: Arc::new(RecentPendingUploadState::new()),
             request_observation: None,
+            upload_events: OnceLock::new(),
+        }
+    }
+
+    /// Install the WinFsp upload monitor's writer-removal observer. Idempotent:
+    /// the first installed sink wins.
+    pub(crate) fn set_upload_event_sink(&self, sink: Arc<dyn UploadEventSink>) {
+        let _ = self.upload_events.set(sink);
+    }
+
+    fn notify_writer_removed(
+        &self,
+        ino: i64,
+        snapshot: FileUploadSnapshot,
+        reason: WriterRemovalReason,
+    ) {
+        if let Some(sink) = self.upload_events.get() {
+            sink.on_writer_removed(WriterRemovedEvent {
+                ino,
+                snapshot,
+                reason,
+            });
         }
     }
 
@@ -6929,7 +7170,38 @@ where
     pub(crate) async fn discard(&self, ino: u64) {
         if let Some((_, removed)) = self.files.remove(&ino) {
             removed.shared.inode.bump_data_epoch();
+            let snapshot = removed.upload_snapshot().await;
+            self.notify_writer_removed(ino as i64, snapshot, WriterRemovalReason::Discarded);
             removed.clear().await;
+        }
+    }
+
+    /// Look up the live writer for `ino` without creating one.
+    pub(crate) fn writer_for(&self, ino: u64) -> Option<Arc<FileWriter<B, M>>> {
+        self.files.get(&ino).map(|entry| entry.value().clone())
+    }
+
+    /// Drop every local writeback-stage record owned by `ino` (cancellation
+    /// must not let crash recovery resurrect discarded dirty data).
+    pub(crate) async fn forget_writeback_for_inode(&self, ino: u64) {
+        if let Some(wb) = &self.write_back {
+            match wb.remove_for_inode(ino as i64).await {
+                Ok(removed) if removed > 0 => {
+                    tracing::info!(
+                        ino,
+                        removed,
+                        "removed writeback stage records for cancelled upload"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        ino,
+                        error = %error,
+                        "failed to remove writeback stage records for cancelled upload"
+                    );
+                }
+            }
         }
     }
 
@@ -6963,6 +7235,12 @@ where
                     Arc::ptr_eq(current, &writer) && current.shared.released.load(Ordering::Acquire)
                 })
             {
+                let snapshot = removed.upload_snapshot().await;
+                self.notify_writer_removed(
+                    ino as i64,
+                    snapshot,
+                    WriterRemovalReason::CleanupEvicted,
+                );
                 removed.clear().await;
             }
         }

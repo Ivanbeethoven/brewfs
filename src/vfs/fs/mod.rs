@@ -371,6 +371,9 @@ where
     inodes: DashMap<i64, Arc<Inode>>,
     recently_unlinked: DashMap<i64, (FileAttr, Instant)>,
     recently_unlinked_cleanup_tick: AtomicU64,
+    /// Inodes whose in-flight upload was cancelled through the WinFsp control
+    /// plane. Writes on still-open handles are rejected until the handle closes.
+    cancelled_uploads: DashMap<i64, ()>,
     reader: Arc<DataReader<S, M>>,
     writer: Arc<DataWriter<S, M>>,
     #[cfg(test)]
@@ -789,6 +792,7 @@ where
             inodes: DashMap::new(),
             recently_unlinked: DashMap::new(),
             recently_unlinked_cleanup_tick: AtomicU64::new(0),
+            cancelled_uploads: DashMap::new(),
             reader,
             writer,
             #[cfg(test)]
@@ -1773,6 +1777,281 @@ where
     /// Access the shared statistics counters.
     pub fn stats(&self) -> &Arc<crate::vfs::stats::FsStats> {
         &self.state.stats
+    }
+
+    /// Read-only per-file upload snapshots for the WinFsp upload monitor.
+    #[allow(dead_code)]
+    pub(crate) async fn upload_snapshots(&self) -> Vec<crate::vfs::io::FileUploadSnapshot> {
+        self.state.writer.upload_snapshots().await
+    }
+
+    /// Install the writer-eviction observer used by the WinFsp upload monitor.
+    #[allow(dead_code)]
+    pub(crate) fn set_upload_event_sink(
+        &self,
+        sink: Arc<dyn crate::vfs::io::upload_events::UploadEventSink>,
+    ) {
+        self.state.writer.set_upload_event_sink(sink);
+    }
+
+    /// Cancel an in-progress upload for one inode. Implemented for the WinFsp
+    /// upload monitor; see `doc/operations/winfsp-upload-monitor.md`.
+    #[allow(dead_code)]
+    pub(crate) async fn cancel_upload(
+        &self,
+        ino: u64,
+        path: Option<&str>,
+    ) -> anyhow::Result<crate::vfs::io::upload_events::UploadCancelOutcome> {
+        use crate::vfs::io::upload_events::{UploadCancelOutcome, UploadCancelState};
+
+        let ino_i = ino as i64;
+        // Idempotent: a repeated cancel returns immediately.
+        if self.state.cancelled_uploads.contains_key(&ino_i) {
+            return Ok(UploadCancelOutcome {
+                accepted: true,
+                already_completed: false,
+                state: UploadCancelState::Cancelled,
+                message: "upload already cancelled".to_string(),
+            });
+        }
+        let Some(writer) = self.state.writer.writer_for(ino) else {
+            return Ok(UploadCancelOutcome {
+                accepted: false,
+                already_completed: true,
+                state: UploadCancelState::Done,
+                message: "no in-flight upload for this inode".to_string(),
+            });
+        };
+
+        // A finished file may still have its writer tracked for a few seconds.
+        // Cancelling it must not delete uploads that already completed.
+        let initial = writer.upload_snapshot().await;
+        if matches!(initial.state, crate::vfs::io::UploadState::Done) {
+            return Ok(UploadCancelOutcome {
+                accepted: false,
+                already_completed: true,
+                state: UploadCancelState::Done,
+                message: "upload already completed".to_string(),
+            });
+        }
+        let initial_logical_size = initial.logical_size;
+        let initial_committed_size = initial.committed_size;
+
+        // Resolve the namespace path while the inode is still alive.
+        let mut resolved_path: Option<String> = path.map(str::to_string);
+        if resolved_path.is_none()
+            && let Ok(paths) = self.meta_layer().get_paths(ino_i).await
+        {
+            resolved_path = paths.into_iter().next();
+        }
+
+        // Fence: reject new writes, advance the epoch so any in-flight commit
+        // turns stale, stop auto-flush, and wake upload/commit tasks.
+        self.state.cancelled_uploads.insert(ino_i, ());
+        writer.begin_cancel();
+
+        // Wait (bounded) for upload/commit tasks. Dropping an upload future
+        // aborts the multipart request and releases upload-limit permits.
+        let tasks_idle = writer.wait_cancel_idle(Duration::from_secs(5)).await;
+        if !tasks_idle {
+            tracing::warn!(ino, "cancel: upload tasks still active after 5s");
+        }
+
+        // Capture the plan before local state is released.
+        let cancel_snapshot = writer.upload_snapshot().await;
+        let memory_slices = writer.cancel_slices().await;
+
+        // Remove the namespace entry (the file disappears from the mount now).
+        let mut unlink_error: Option<String> = None;
+        if let Some(path) = resolved_path.as_deref() {
+            match self.unlink(path).await {
+                Ok(()) => {}
+                Err(VfsError::NotFound { .. }) => {}
+                Err(error) => unlink_error = Some(error.to_string()),
+            }
+        }
+
+        // Drop local dirty state, staged records and reader caches. This also
+        // emits the writer-removal event consumed by the upload monitor.
+        self.state.writer.forget_writeback_for_inode(ino).await;
+        self.state.writer.discard(ino).await;
+        self.state.reader.invalidate_all(ino).await;
+
+        // A long upload may already have committed earlier slices/chunks before
+        // the cancellation arrived; collect those from metadata too.
+        let block_size = self.core.layout.block_size as u64;
+        let chunk_size = self.core.layout.chunk_size;
+        let mut max_end = initial_logical_size
+            .max(initial_committed_size)
+            .max(cancel_snapshot.logical_size)
+            .max(cancel_snapshot.committed_size);
+        for slice in &memory_slices {
+            let (_, chunk_index) = crate::vfs::extract_ino_and_chunk_index(slice.chunk_id);
+            max_end = max_end.max(chunk_index * chunk_size + slice.offset + slice.length);
+        }
+        let chunk_count = if max_end == 0 {
+            0
+        } else {
+            max_end.div_ceil(chunk_size)
+        };
+
+        let mut non_coalesced: Vec<(u64, u64)> = Vec::new();
+        let mut coalesced_skipped = 0u64;
+        for slice in &memory_slices {
+            if let Some(slice_id) = slice.slice_id {
+                if slice.coalesced || crate::chunk::store::coalesce::decode_id(slice_id).is_some() {
+                    coalesced_skipped += 1;
+                } else if slice.length > 0 {
+                    non_coalesced.push((slice_id, slice.length.div_ceil(block_size).max(1)));
+                }
+            }
+        }
+        let mut committed_chunk_ids = Vec::with_capacity(chunk_count as usize);
+        let mut errors: Vec<String> = Vec::new();
+        for index in 0..chunk_count {
+            let chunk_id = match crate::vfs::chunk_id_for(ino_i, index) {
+                Ok(chunk_id) => chunk_id,
+                Err(error) => {
+                    errors.push(format!("chunk_id_for({ino_i}, {index}): {error}"));
+                    continue;
+                }
+            };
+            committed_chunk_ids.push(chunk_id);
+            let _ = self
+                .meta_layer()
+                .invalidate_chunk_slices(ino_i, index)
+                .await;
+            match self.meta_layer().get_slices(chunk_id).await {
+                Ok(slices) => {
+                    for desc in slices {
+                        if crate::chunk::store::coalesce::decode_id(desc.slice_id).is_some() {
+                            coalesced_skipped += 1;
+                        } else if desc.length > 0 {
+                            non_coalesced
+                                .push((desc.slice_id, desc.length.div_ceil(block_size).max(1)));
+                        }
+                    }
+                }
+                Err(error) => errors.push(format!("get_slices({chunk_id}): {error}")),
+            }
+        }
+        non_coalesced.sort_unstable();
+        non_coalesced.dedup();
+
+        // Aborting an upload future does not retract a PUT that already reached
+        // the object store; such late PUTs may land just after the first delete
+        // pass. If any slice had in-flight blocks at cancellation, give those
+        // requests a short settle window and repeat the (idempotent) deletion.
+        let had_inflight = memory_slices
+            .iter()
+            .any(|slice| slice.slice_id.is_some() && slice.uploaded < slice.length);
+
+        let mut slices_deleted = 0usize;
+        let mut blocks_deleted = 0u64;
+        let passes = if had_inflight { 2 } else { 1 };
+        for pass in 0..passes {
+            if pass > 0 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            for (slice_id, block_count) in &non_coalesced {
+                match self
+                    .core
+                    .backend
+                    .store()
+                    .delete_range((*slice_id, 0), *block_count)
+                    .await
+                {
+                    Ok(()) => {
+                        if pass == 0 {
+                            slices_deleted += 1;
+                            blocks_deleted = blocks_deleted.saturating_add(*block_count);
+                        }
+                    }
+                    Err(error) => errors.push(format!(
+                        "delete_range(pass={pass}, slice={slice_id}, blocks={block_count}): {error}"
+                    )),
+                }
+            }
+        }
+
+        // Purge metadata: chunk slice lists first, then the deleted inode node.
+        if !committed_chunk_ids.is_empty()
+            && let Err(error) = self
+                .meta_layer()
+                .remove_inode_chunks(ino_i, &committed_chunk_ids)
+                .await
+        {
+            errors.push(format!("remove_inode_chunks: {error}"));
+        }
+        let metadata_removed = if unlink_error.is_none() {
+            match self.meta_layer().remove_file_metadata(ino_i).await {
+                Ok(()) => true,
+                Err(error) => {
+                    errors.push(format!("remove_file_metadata: {error}"));
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        for (index, _) in committed_chunk_ids.iter().enumerate() {
+            let _ = self
+                .meta_layer()
+                .invalidate_chunk_slices(ino_i, index as u64)
+                .await;
+        }
+        // Drop the write fence unless a handle is still open; the final close
+        // retires the inode state and clears the entry.
+        if self.state.handles.has_no_handle(ino_i) {
+            self.state.cancelled_uploads.remove(&ino_i);
+        }
+
+        let mut message = format!(
+            "cancelled ino {ino}: slices_deleted={slices_deleted} blocks_deleted={blocks_deleted} \
+             committed_chunks={} coalesced_skipped={coalesced_skipped} metadata_removed={metadata_removed} \
+             unlink={} tasks_idle={tasks_idle}",
+            committed_chunk_ids.len(),
+            if unlink_error.is_none() {
+                "ok"
+            } else {
+                "failed"
+            },
+        );
+        if let Some(error) = &unlink_error {
+            errors.push(format!("unlink: {error}"));
+        }
+        if !errors.is_empty() {
+            message.push_str(&format!("; warnings={}", errors.join(" | ")));
+            tracing::warn!(
+                ino,
+                warnings = %errors.join(" | "),
+                "cancel_upload completed with warnings"
+            );
+        }
+        tracing::info!(ino, %message, "cancel_upload");
+
+        Ok(UploadCancelOutcome {
+            accepted: true,
+            already_completed: false,
+            state: UploadCancelState::Cancelled,
+            message,
+        })
+    }
+
+    /// Whether an in-flight upload for `ino` was cancelled. Writes on open
+    /// handles must be rejected so cancelled data is not recreated.
+    #[allow(dead_code)]
+    pub(crate) fn upload_cancelled(&self, ino: i64) -> bool {
+        self.state.cancelled_uploads.contains_key(&ino)
+    }
+
+    fn reject_if_upload_cancelled(&self, ino: i64) -> Result<(), VfsError> {
+        if self.upload_cancelled(ino) {
+            return Err(VfsError::Anyhow(anyhow::anyhow!(
+                "upload cancelled for inode {ino}"
+            )));
+        }
+        Ok(())
     }
 
     /// Admit before rendering; bytes and both guards stay owned through the
@@ -5661,6 +5940,7 @@ where
                 path: PathHint::none(),
             });
         }
+        self.reject_if_upload_cancelled(handle.ino)?;
 
         #[cfg(feature = "native-packed-base")]
         if let Some(runtime) = self.native_runtime() {
@@ -6123,6 +6403,7 @@ where
         if data.is_empty() {
             return Ok(0);
         }
+        self.reject_if_upload_cancelled(ino)?;
 
         #[cfg(feature = "native-packed-base")]
         if let Some(runtime) = self.native_runtime() {
@@ -7547,6 +7828,7 @@ where
         }
         self.state.reader.invalidate_all(ino as u64).await;
         self.state.writer.discard(ino as u64).await;
+        self.state.cancelled_uploads.remove(&ino);
     }
 
     fn remember_recently_unlinked_attr(&self, ino: i64, mut attr: FileAttr) {

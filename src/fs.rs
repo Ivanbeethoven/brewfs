@@ -596,6 +596,38 @@ where
         }
     }
 
+    /// Read-only per-file upload snapshots for the WinFsp upload monitor.
+    #[allow(dead_code)]
+    pub(crate) async fn upload_snapshots(&self) -> Vec<crate::vfs::io::FileUploadSnapshot> {
+        self.vfs.upload_snapshots().await
+    }
+
+    /// Install the upload monitor's writer-eviction observer.
+    #[allow(dead_code)]
+    pub(crate) fn set_upload_event_sink(
+        &self,
+        sink: std::sync::Arc<dyn crate::vfs::io::upload_events::UploadEventSink>,
+    ) {
+        self.vfs.set_upload_event_sink(sink);
+    }
+
+    /// Cancel an in-progress upload for one inode (WinFsp control plane).
+    #[allow(dead_code)]
+    pub(crate) async fn cancel_upload(
+        &self,
+        ino: u64,
+        path: Option<&str>,
+    ) -> anyhow::Result<crate::vfs::io::upload_events::UploadCancelOutcome> {
+        self.vfs.cancel_upload(ino, path).await
+    }
+
+    /// Whether an in-flight upload for `ino` was cancelled through the control
+    /// plane (used by the WinFsp adapter to fail writes with STATUS_CANCELLED).
+    #[allow(dead_code)]
+    pub(crate) fn upload_cancelled(&self, ino: i64) -> bool {
+        self.vfs.upload_cancelled(ino)
+    }
+
     /// Get file system statistics.
     pub async fn stat_fs(&self) -> io::Result<StatFs> {
         let snapshot = self

@@ -4655,6 +4655,26 @@ impl MetaStore for RedisMetaStore {
         }
     }
 
+    /// Delete the chunk slice lists/versions of a cancelled inode so compaction
+    /// cannot resurrect or re-read its slices. Idempotent; other backends rely
+    /// on the trait default (no-op) and their own GC.
+    async fn remove_inode_chunks(&self, _ino: i64, chunk_ids: &[u64]) -> Result<(), MetaError> {
+        if chunk_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.clone();
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        for chunk_id in chunk_ids {
+            pipe.cmd("DEL")
+                .arg(self.chunk_key(*chunk_id))
+                .arg(self.chunk_version_key(*chunk_id))
+                .ignore();
+        }
+        let _: () = pipe.query_async(&mut conn).await.map_err(redis_err)?;
+        Ok(())
+    }
+
     #[tracing::instrument(
         level = "trace",
         skip(self),

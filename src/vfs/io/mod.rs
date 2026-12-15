@@ -2,12 +2,15 @@ use crate::chunk::{ChunkLayout, ChunkSpan, ChunkTag};
 
 pub(crate) mod cached_block_assembler;
 pub(crate) mod reader;
+pub(crate) mod upload_events;
 pub(crate) mod writer;
 
 pub(crate) use reader::DataReader;
 pub(crate) use reader::FileReader;
 pub(crate) use writer::DataWriter;
 pub(crate) use writer::FileWriter;
+#[allow(unused_imports)]
+pub(crate) use writer::{FileUploadSnapshot, UploadSliceCounts, UploadState};
 
 pub(crate) fn split_chunk_spans(layout: ChunkLayout, offset: u64, len: usize) -> Vec<ChunkSpan> {
     if len == 0 {

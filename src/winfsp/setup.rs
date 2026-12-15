@@ -393,13 +393,51 @@ fn resolve_identity() -> anyhow::Result<(CallerIdentity, u32)> {
     ))
 }
 
-async fn mount_with_store<S>(
+/// Strip credentials (if any) from a backend URL before exposing it in the
+/// instance record / `brewfs-winfsp status`.
+fn sanitize_url(url: &str) -> String {
+    if let Some(scheme_end) = url.find("://") {
+        let after_scheme = &url[scheme_end + 3..];
+        let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+        if let Some(at) = after_scheme[..authority_end].rfind('@') {
+            return format!("{}://***@{}", &url[..scheme_end], &after_scheme[at + 1..]);
+        }
+    }
+    url.to_string()
+}
+
+fn mount_runtime_info(args: &MountConfig) -> crate::winfsp::MountRuntimeInfo {
+    let cache_root = Some(args.cache.cache_root.to_string_lossy().into_owned());
+    let data_backend = match args.data_backend {
+        DataBackendKind::LocalFs => format!("localfs:{}", args.data_dir.display()),
+        DataBackendKind::S3 => format!(
+            "s3:{}@{}",
+            args.s3_bucket.clone().unwrap_or_default(),
+            args.s3_endpoint
+                .clone()
+                .unwrap_or_else(|| "default".to_string())
+        ),
+    };
+    let meta_kind = match args.meta_backend {
+        MetaBackendKind::Sqlx => "sqlx",
+        MetaBackendKind::Etcd => "etcd",
+        MetaBackendKind::Redis => "redis",
+        MetaBackendKind::TiKv => "tikv",
+    };
+    let meta_backend = format!("{meta_kind}:{}", sanitize_url(&args.meta_url));
+    crate::winfsp::MountRuntimeInfo {
+        cache_root,
+        data_backend,
+        meta_backend,
+    }
+}
+
+async fn build_filesystem<S>(
     layout: ChunkLayout,
     store: S,
     meta_client: Arc<MetaClient<dyn MetaStore>>,
     args: &MountConfig,
-    mount_point: &str,
-) -> anyhow::Result<()>
+) -> anyhow::Result<(FileSystem<S, dyn MetaStore>, u32)>
 where
     S: BlockStore + Send + Sync + 'static,
 {
@@ -415,35 +453,40 @@ where
     let config = FileSystemConfig::default()
         .with_permissions(true)
         .with_caller(identity);
-    let filesystem = FileSystem::from_vfs(vfs, config);
-    crate::winfsp::mount(
-        filesystem,
-        mount_point,
-        args.fuse_workers as u32,
-        permissions,
-    )
-    .await
+    Ok((FileSystem::from_vfs(vfs, config), permissions))
 }
 
-/// Build the volume described by `args` and mount it with WinFsp. Blocks until
-/// Ctrl-C.
-pub async fn mount_from_config(mut args: MountConfig) -> anyhow::Result<()> {
-    validate_volume_format(&args)?;
+struct PreparedMount {
+    layout: ChunkLayout,
+    meta_client: Arc<MetaClient<dyn MetaStore>>,
+    mount_point: String,
+    runtime_info: crate::winfsp::MountRuntimeInfo,
+}
+
+async fn prepare_mount(args: &mut MountConfig, service: bool) -> anyhow::Result<PreparedMount> {
+    validate_volume_format(args)?;
     if args.chunk_size < args.block_size as u64 {
         anyhow::bail!("chunk_size must be >= block_size");
     }
 
     let mount_point = args.mount_point.clone();
-    crate::winfsp::ensure_mount_point(mount_point.as_os_str())?;
+    if service {
+        // Crash recovery: a previous instance may have left an empty directory
+        // or WinFsp junction behind. Remove it before WinFsp creates the mount
+        // point itself (WinFsp requires the directory not to exist).
+        crate::winfsp::cleanup_stale_mount_point(mount_point.as_os_str())?;
+    } else {
+        crate::winfsp::ensure_mount_point(mount_point.as_os_str())?;
+    }
     let mount_point_str = mount_point.to_string_lossy().into_owned();
 
-    namespace_flat_volume_cache(&mut args)?;
+    namespace_flat_volume_cache(args)?;
     let layout = ChunkLayout {
         chunk_size: args.chunk_size,
         block_size: args.block_size,
     };
 
-    let meta_store = create_meta_store(&args)
+    let meta_store = create_meta_store(args)
         .await
         .context("create metadata store")?;
 
@@ -494,16 +537,98 @@ pub async fn mount_from_config(mut args: MountConfig) -> anyhow::Result<()> {
         .map_err(anyhow::Error::from)
         .context("initialize metadata client")?;
 
+    Ok(PreparedMount {
+        layout,
+        meta_client,
+        mount_point: mount_point_str,
+        runtime_info: mount_runtime_info(args),
+    })
+}
+
+/// Build the volume described by `args` and mount it with WinFsp. Blocks until
+/// Ctrl-C.
+pub async fn mount_from_config(mut args: MountConfig) -> anyhow::Result<()> {
+    let prepared = prepare_mount(&mut args, false).await?;
+    let PreparedMount {
+        layout,
+        meta_client,
+        mount_point,
+        runtime_info,
+    } = prepared;
     match args.data_backend {
         DataBackendKind::LocalFs => {
             let client = create_localfs_client(&args)?;
             let store = create_object_store(client, layout, &args.cache, false).await?;
-            mount_with_store(layout, store, meta_client, &args, &mount_point_str).await
+            let (filesystem, permissions) =
+                build_filesystem(layout, store, meta_client, &args).await?;
+            crate::winfsp::mount(
+                filesystem,
+                &mount_point,
+                args.fuse_workers as u32,
+                permissions,
+                runtime_info,
+            )
+            .await
         }
         DataBackendKind::S3 => {
             let client = create_s3_client(&args).await?;
             let store = create_object_store(client, layout, &args.cache, false).await?;
-            mount_with_store(layout, store, meta_client, &args, &mount_point_str).await
+            let (filesystem, permissions) =
+                build_filesystem(layout, store, meta_client, &args).await?;
+            crate::winfsp::mount(
+                filesystem,
+                &mount_point,
+                args.fuse_workers as u32,
+                permissions,
+                runtime_info,
+            )
+            .await
+        }
+    }
+}
+
+/// Build the volume described by `args`, mount it inside the WinFsp service
+/// callback and return the object that stops/unmounts it.
+pub(crate) async fn start_service_from_config(
+    mut args: MountConfig,
+) -> anyhow::Result<Box<dyn crate::winfsp::MountedVolume>> {
+    let prepared = prepare_mount(&mut args, true).await?;
+    let PreparedMount {
+        layout,
+        meta_client,
+        mount_point,
+        runtime_info,
+    } = prepared;
+    match args.data_backend {
+        DataBackendKind::LocalFs => {
+            let client = create_localfs_client(&args)?;
+            let store = create_object_store(client, layout, &args.cache, false).await?;
+            let (filesystem, permissions) =
+                build_filesystem(layout, store, meta_client, &args).await?;
+            let mounted = crate::winfsp::start_mount(
+                filesystem,
+                &mount_point,
+                args.fuse_workers as u32,
+                permissions,
+                runtime_info,
+            )
+            .await?;
+            Ok(Box::new(mounted))
+        }
+        DataBackendKind::S3 => {
+            let client = create_s3_client(&args).await?;
+            let store = create_object_store(client, layout, &args.cache, false).await?;
+            let (filesystem, permissions) =
+                build_filesystem(layout, store, meta_client, &args).await?;
+            let mounted = crate::winfsp::start_mount(
+                filesystem,
+                &mount_point,
+                args.fuse_workers as u32,
+                permissions,
+                runtime_info,
+            )
+            .await?;
+            Ok(Box::new(mounted))
         }
     }
 }
