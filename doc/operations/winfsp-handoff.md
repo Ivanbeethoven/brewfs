@@ -170,10 +170,15 @@ Redis（中央元数据，测试端口 16379）
   - `concurrent-read-test.ps1`
   - `prepare-concurrent-sources.ps1`
   - `prepare-scale-sources.ps1`
+  - `prepare-big-source.ps1`
+  - `prepare-big4-source.ps1`
+  - `prepare-1g-source.ps1`
   - `scale-run.ps1`
   - `scale-winmon.ps1`
   - `scale_monitor.py`
   - `scale_nginx_stats.sh`
+  - `wait-nginx-quiet.sh`
+  - `print-log-range.sh`
   - `cache-namespace-test.py`
   - `net_sink.py`
   - `read-tree.ps1`
@@ -335,6 +340,13 @@ brewfs-winfsp.exe mount Y: ...
   HIT；两个 bucket 写入同一 key 不串缓存。卷重建使用新 bucket / 轮换 access key，客户端缓存根
   独立或清空，`purge.sh` 兜底；flat 卷切片 ID 在重建时可能从头开始，不能复用旧 bucket/access key
   且不清缓存。
+- 大文件对照（8 个客户端各 1 GiB 随机文件，nginx 路径）：客户端可见 robocopy 仅 7.57 s，但
+  远程 PUT 持续 86.04 s（1,709 个 PUT 在客户端返回后完成），端到端持久吞吐 **95.2 MB/s**。
+  客户端可见的 1 GiB/s 级速度主要是写回缓冲，不能作为持久上传能力依据。
+- 直连 RustFS 对照（小文件 N=8，源页缓存已热）：26.78 s / 66.8 MB/s，与经 nginx 的
+  27.92–28.01 s / 63.9–64.1 MB/s 基本一致。**上传路径不需要中央读缓存**；若多客户端共享冷数据
+  读多，再保留 nginx 读缓存。直连可去掉缓存失效复杂度，但仍需按卷使用新 bucket/access key 和
+  独立 `cache.root`。
 - 详细方法、资源数据、原始诊断与后续建议见 `doc/operations/winfsp-upload-scaling.md`。
 
 ---
@@ -395,8 +407,13 @@ PR：`https://github.com/Ivanbeethoven/brewfs/pull/46`
   23.8 → 42.9 → 64–67 → 64 MB/s，约 4 个用户时饱和；N=8 时单用户约 8 MB/s。
 - 主要瓶颈在服务端 RustFS 的小文件写入/磁盘 I/O 路径（磁盘 busy-time 高、iowait 升高；
   4 KiB 同步写约 1,047 IOPS）。CPU、nginx、Redis、网络均未饱和。
-- 后续优化方向：RustFS 写入/fsync 配置、磁盘与部署方式、大文件对照、N>8 扩展；测试细节和
+- 后续优化方向：RustFS 写入/fsync 配置、磁盘与部署方式、N>8 扩展；测试细节和
   缓存失效验证见 `winfsp-upload-scaling.md`。
+- 大文件对照（8 × 1 GiB 随机文件）：客户端可见 robocopy 7.57 s；但远程 PUT 持续 86.04 s，
+  端到端持久吞吐约 95.2 MB/s，1,709 个 PUT 在客户端返回后完成。**大文件客户端可见时间主要
+  来自写回缓冲，不能当作持久上传指标**；需要 fsync/FlushFileBuffers 或等待后台 drain 的语义。
+- 直连 RustFS（不经 nginx）小文件 N=8 源热缓存：26.78 s / 66.8 MB/s，与经 nginx 基本一致。
+  上传不需要中央读缓存，直连是可行简化；读多共享场景再保留 nginx 缓存。
 
 ### 中优先级
 

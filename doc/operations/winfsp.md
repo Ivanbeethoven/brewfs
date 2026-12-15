@@ -160,6 +160,12 @@ open/close、属性查询、robocopy 的 CreateFile/SetInformation 流程）以�
 - 缓存失效策略按新 bucket + 独立 `cache.root` 设置并验证：上传期间只有 PUT；全新缓存首次读取
   新文件为 MISS、另一客户端再读为 HIT；两个 bucket 写入同一 key 不串缓存。详见
   `doc/operations/winfsp-upload-scaling.md`。
+- 大文件对照（8 个客户端各 1 GiB 随机文件，共 8 GiB）：客户端可见 robocopy 仅 7.57 s，但远程
+  PUT 持续 86.04 s，真实的端到端持久上传聚合约 **95.2 MB/s**；1,709 个 PUT 发生在客户端返回
+  之后。客户端可见的大文件吞吐主要来自写回缓冲，不能作为持久容量依据。
+- 直连 RustFS（绕过 nginx）小文件 N=8（源文件页缓存已热）：26.78 s / 66.8 MB/s，与经 nginx 的
+  27.92–28.01 s / 63.9–64.1 MB/s 基本一致。上传路径不需要中央读缓存；读多客户端共享冷数据时
+  nginx 缓存仍有价值。大文件持久吞吐仍受服务端约 100 MB/s 磁盘/I/O 路径限制。
 
 并发测试细节见 `doc/operations/winfsp-concurrency.md`；上传扩展与缓存失效见
 `doc/operations/winfsp-upload-scaling.md`；缓存与 RustFS 测试见 `doc/operations/central-cache.md`。

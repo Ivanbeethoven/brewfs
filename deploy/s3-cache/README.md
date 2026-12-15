@@ -140,6 +140,24 @@ access key for a recreated volume, and clear/isolate every client's local
 cache root. Do not reuse both the old bucket and old S3 access key without
 purging.
 
+### Do we need this cache at all?
+
+The proxy cache only caches GET. PUT/DELETE/HEAD are not cached, so the cache
+does not help upload throughput. A direct-to-RustFS comparison with eight
+Windows WinFsp clients uploading the small-file dataset gave about 66.8 MB/s
+client-visible with warm source caches versus 63.9–64.1 MB/s through nginx
+(nginx CPU only ~0.17 core). Upload-heavy deployments can therefore point
+clients straight at RustFS (`--s3-endpoint http://rustfs:9000`) and drop this
+cache plus its invalidation logic. Keep the cache when many clients read the
+same cold objects (the read-side tests measured ~75% GET hits).
+
+Large-file upload benchmarks need care: with eight clients each writing a
+1 GiB file, robocopy reported completion in 7.57 s but remote PUTs continued
+until 86.04 s, so the durable aggregate was about 95.2 MB/s, not the
+client-visible multi-GB/s. Measure remote completion (or use an explicit
+fsync/FlushFileBuffers barrier) before using upload numbers for capacity
+planning. The server-side disk write path remained the limiting resource.
+
 ## 6. Notes / limits
 
 - **The cache key includes the access key id from Authorization and the bucket
