@@ -117,6 +117,7 @@ Windows 侧编译 `winfsp` crate 需要：
 |---|---|---|---|---|
 | Linux FUSE `cp -r`（基线） | 37.1 s | 49.6 MB/s | 476 文件/s | 1.00× |
 | **Windows WinFsp 适配器（本次，开启元数据长 TTL）** | **62.2 s** | **28.8 MB/s** | **284 文件/s** | **1.68×** |
+| Windows WinFsp + RustFS/nginx 中央缓存（2026-12-15 新测） | 89.9 s | 19.9 MB/s | 197 文件/s | 2.42× |
 | Windows rclone mount（WebDAV） | 181.2 s | 9.9 MB/s | 98 文件/s | 4.88× |
 | Windows rclone copy（WebDAV 直传） | 732.7 s | 2.4 MB/s | 24 文件/s | 19.75× |
 
@@ -128,6 +129,25 @@ open/close、属性查询、robocopy 的 CreateFile/SetInformation 流程）以�
 > 最终数据在修复 WinFsp 大目录枚举问题并开启 BrewFS 元数据长 TTL（5 s / open-file cache 30 s）
 > 后重新测量，17,683 文件 / 1,876,687,108 字节逐字节一致。
 
+### 5.1 管理员权限复测：RustFS、内核缓存、RBAC 与多客户端并发（2026-12-15）
+
+- 管理员会话中 WinFsp 挂载正常，日志确认 `WinFsp kernel cache mode=full`：
+  `FileInfoTimeout=5000ms`、`DirInfoTimeout=0ms`、`VolumeInfoTimeout=10000ms`、`SecurityTimeout=10000ms`。
+- WinFsp + RustFS/nginx 单客户端复制完整数据集：89.9 s、19.9 MB/s、197 files/s，目标 17,683 文件 /
+  1,876,687,108 字节一致；大目录 QY70 3,168 条完整列出。
+- 3 个独立 WinFsp 客户端并发写（完整数据集分片）：wall 30.64 s，聚合 58.4 MB/s，577 files/s，
+  三个分片树哈希与源一致；4 个客户端并发读同一 5,894 文件 / 625.6 MB 目录：wall 33.61 s，
+  聚合 71.0 MB/s，701 files/s，nginx 47,152 次 GET 中 75.0% HIT。
+- 多用户角色端到端测试通过：viewer 不能创建/写/改名/删除；editor 可创建/写/改名但不能删除；
+  maintainer 可全操作；与 POSIX 权限 AND 生效。未授权用户/错误 token 在挂载前失败。
+- 复测中发现并修复：仅属性访问（`FILE_WRITE_ATTRIBUTES`）被误当成数据写打开，导致 robocopy
+  在 0444 文件上改属性失败（Error 5）；修复后 robocopy / 并发写恢复正常。
+- 目录缓存（`DirInfoTimeout≠0`）复测仍出现大目录截断（QY70 只列 385 / 总 9,465 条），默认保持 0；
+  文件属性内核缓存已验证。
+
+并发测试细节见 `doc/operations/winfsp-concurrency.md`；缓存与 RustFS 测试见
+`doc/operations/central-cache.md`。
+
 ## 6. 已知限制 / 后续改进
 
 - 只支持 `volume_format=flat`；workspace/packed 卷暂未在 Windows 暴露；
@@ -136,14 +156,13 @@ open/close、属性查询、robocopy 的 CreateFile/SetInformation 流程）以�
 - `set_basic_info` 仅处理时间与只读属性，ACL/安全描述符返回空描述符；
 - `get_stream_info` 返回空；命名流/重解析点/硬链接未实现（与 WinFsp 卷参数一致关闭）；
 - Windows 客户端控制平面（Unix socket）未实现，Windows 侧的 `brewfs gc/info` 管理命令暂不可用；
-- 未做 Windows 与 Linux 同时挂载同一卷的并发锁/缓存一致性专项测试；
-- **WinFsp 内核属性缓存**：已实现（默认 `FileInfoTimeout=5s`、`VolumeInfoTimeout=10s`、
-  `SecurityTimeout=10s`，`DirInfoTimeout=0`；可用 `BREWFS_WINFSP_*_TIMEOUT_MS` /
-  `BREWFS_WINFSP_VPARAMS` 调整）。目录缓存（DirInfoTimeout ≠ 0）仍会触发大目录截断，默认关闭；
+- Windows 多客户端并发读写已验证（见 5.1 与 `winfsp-concurrency.md`）；Windows 与 Linux 同时挂载同一卷的跨平台并发锁/缓存一致性专项测试未做；
+- **WinFsp 内核属性缓存**：已实现并在 2026-12-15 管理员会话中验证（默认 `FileInfoTimeout=5s`、
+  `VolumeInfoTimeout=10s`、`SecurityTimeout=10s`，`DirInfoTimeout=0`；可用
+  `BREWFS_WINFSP_*_TIMEOUT_MS` / `BREWFS_WINFSP_VPARAMS` 调整）。目录缓存
+  （DirInfoTimeout ≠ 0）仍会触发大目录截断（QY70 只列 385 / 总 9,465 条），默认关闭；
   元数据层 TTL 已另行放宽（`BREWFS_META_CACHE_TTL_MS` 默认 5 s、
-  `BREWFS_OPEN_FILE_CACHE_TTL_MS` 默认 30 s）；目录枚举已改为按完整目录大小预分配 DirBuffer。
-  **注意**：本轮自动化会话在 Windows 恢复后失去管理员令牌，WinFsp 挂载（包括 rclone 的 WinFsp
-  挂载）都返回 `0xD0000022`，因此内核缓存的 Windows 端到端验证需在管理员环境中重新运行；
+  `BREWFS_OPEN_FILE_CACHE_TTL_MS` 默认 30 s）；目录枚举已改为按完整目录大小预分配 DirBuffer；
 - 多用户鉴权/权限：Windows 登录身份 + users.yaml 映射到 POSIX uid/gid/groups + 可选角色（RBAC
   能力）+ 可选 token，VFS 强制执行 POSIX 权限；详见 `doc/operations/winfsp-auth.md` 与
   `doc/operations/multitenancy.md`。身份为进程级，每用户需独立挂载；

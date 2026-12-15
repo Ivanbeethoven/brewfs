@@ -159,18 +159,34 @@ Error: authentication failed for Windows user 'bob': invalid or missing BREWFS_W
 使用 Linux FUSE 挂载同一卷检查属主，`ls -lan` 结果确认 `alice-new.txt` 为 `1001:1001`、
 `bob-new.txt` 为 `1002:1002`，权限位均由 BrewFS 元数据保存。
 
-### 4.1 角色能力层（已实现，Windows 端联调待补）
+### 4.1 角色能力端到端验证（2026-12-15，Windows WinFsp + RustFS）
 
-角色能力层已加入 WinFsp 适配器并通过 Windows release 构建；但当前测试会话在 Windows 休眠/恢复后
-失去了管理员令牌，WinFsp 挂载返回 `0xD0000022`（不挂载任何卷），因此角色能力的端到端挂载测试
-尚未在本次会话重跑。待以管理员身份重新执行挂载后，按以下矩阵补测：
+在管理员权限会话中，以四个独立 Windows 客户端同时挂载同一 RustFS/Redis 共享卷：
+alice(editor, Y:)、bob(viewer, X:)、carol(maintainer, W:)、dave(maintainer, V:)。
+挂载日志确认权限掩码为 alice `0x17`、bob `0x1`、carol `0x1f`、dave `0x1f`。
 
-| 角色 | 期望 |
-|---|---|
-| viewer（read） | 可列目录/读；创建、写入、删除、改名返回 Access denied |
-| editor（read+write+create+rename） | 可创建/写入/改名；删除返回 Access denied |
-| maintainer（read+write+create+rename+delete） | 可创建/写入/改名/删除 |
-| admin（全部） | 同 maintainer（要绕过 POSIX mode 还需映射 uid 0） |
+读取矩阵（CAP_DAC + RBAC 共同生效）：
+
+| 用户/角色 | public.txt | team.txt (1001:100, 0640) | alice-private.txt (1001:1001, 0600) | root-secret.txt (0:0, 0600) |
+|---|---|---|---|---|
+| alice/editor | 可读 | 可读 | 可读 | 拒绝 |
+| bob/viewer | 可读 | 可读（group 100） | 拒绝 | 拒绝 |
+| carol/maintainer | 可读 | 拒绝（非 group 100） | 拒绝 | 拒绝 |
+| dave/maintainer | 可读 | 可读（group 100） | 拒绝 | 拒绝 |
+
+写入/创建/改名/删除矩阵（`world-writable.txt` 为 0666，隔离 POSIX mode；`/shared` 为 0777）：
+
+| 用户/角色 | 写 0666 文件 | 创建文件 | 改名（自己创建的文件） | 删除（自己创建的文件） | 创建目录 |
+|---|---|---|---|---|---|
+| alice/editor | 成功 | 成功 | 成功 | 拒绝（无 DELETE 能力） | 成功 |
+| bob/viewer | 拒绝 | 拒绝 | 拒绝（对 carol 准备的文件） | 拒绝（对 carol 准备的文件） | 拒绝 |
+| carol/maintainer | 成功 | 成功 | 成功 | 成功 | 成功 |
+| dave/maintainer | 成功 | 成功 | 成功 | 成功 | 成功 |
+
+认证失败同样已验证：未在 users.yaml 中的 mallory 挂载失败（`not authorized`），
+alice 使用错误 token 挂载失败（`authentication failed`）。
+以上测试在属性打开访问修复后重新执行，结果不变；RBAC 能力检查与 POSIX 权限仍是独立的两层，
+角色能力不能绕过文件 mode/owner 检查。
 
 ## 5. 局限与后续
 

@@ -109,22 +109,24 @@ Windows 适配器还实现了只读属性 ↔ 属主写位的映射；完整 ACL
 - Windows ACL / SID 与 POSIX mode 尚未双向映射；ACL 继承/拒绝 ACE 不支持。
 - token 为明文；生产应换哈希/短时凭证。
 
-## 6. 角色能力测试矩阵（待管理员环境补测）
+## 6. 角色能力测试矩阵（2026-12-15 已补测）
 
-由于当前自动化会话在 Windows 恢复后失去了管理员令牌，WinFsp 挂载返回 `0xD0000022`
-（与 rclone 的 WinFsp 挂载失败一致，属于环境权限问题，不是角色逻辑）。已完成的验证：
+在管理员权限会话中，以四个独立 Windows WinFsp 客户端同时挂载同一 RustFS/Redis 共享卷：
+alice/editor（Y:）、bob/viewer（X:）、carol/maintainer（W:）、dave/maintainer（V:）。
+挂载日志确认权限掩码为 alice `0x17`、bob `0x1`、carol `0x1f`、dave `0x1f`。
 
-- 配置解析：alice/editor → 0x17、bob/viewer → 0x1、carol/maintainer → 0x1f；
-  未授权用户/错误 token 在挂载前失败。
-- POSIX 权限矩阵：alice/bob 读写拒绝与属主映射在之前的管理员会话中已验证通过。
+| 用户/角色 | 目录列举/读 | 创建文件 | 写已有 0666 文件 | 重命名 | 删除 | 创建目录 |
+|---|---|---|---|---|---|---|
+| bob / viewer | ✅（public/team 可读；private/root-secret 因 POSIX 拒绝） | ❌ | ❌ | ❌（含对他人文件） | ❌ | ❌ |
+| alice / editor | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
+| carol / maintainer | ✅（team.txt 因 group 不匹配被 POSIX 拒绝） | ✅ | ✅ | ✅ | ✅ | ✅ |
+| dave / maintainer | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
-待以管理员身份重新挂载后补测：
+认证失败验证：不在 users.yaml 的 mallory 挂载失败（`not authorized`）；
+alice 使用错误 token 挂载失败（`authentication failed`）。
 
-| 用户/角色 | 目录列举/读 | 创建文件 | 写已有文件 | 重命名 | 删除 |
-|---|---|---|---|---|---|
-| bob / viewer | ✅ | ❌ | ❌ | ❌ | ❌ |
-| alice / editor | ✅ | ✅ | ✅ | ✅ | ❌ |
-| carol / maintainer | ✅ | ✅ | ✅ | ✅ | ✅ |
+说明：角色能力是 WinFsp 适配器层的第二道门，BrewFS POSIX 权限（owner/group/mode）仍独立检查。
+以上测试在修复“打开文件属性访问必须依赖数据写权限”后重新执行，结果不变。
 
 ## 7. 后续扩展
 

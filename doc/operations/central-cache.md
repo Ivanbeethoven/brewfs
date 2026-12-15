@@ -190,19 +190,30 @@ RustFS 1.0.7 从源码构建（release，单个数据目录）。nginx 配置加
 | Linux FUSE 客户端 B（冷本地缓存）读 64 MiB + 50 文件 | nginx **117 次 GET 全部 `MISS`**；0.265 s；SHA-256 一致 |
 | Linux FUSE 客户端 C（另一独立冷本地缓存）读同一批 | nginx **117 次 GET 全部 `HIT`**；0.150 s；SHA-256 一致 |
 
-> 说明：Windows WinFsp 与 RustFS 的组合测试因本自动化会话失去管理员令牌（WinFsp 挂载返回
-> `0xD0000022`，rclone 的 WinFsp 挂载也一样）尚未重跑；上表用 Linux FUSE 客户端验证了
-> BrewFS S3 后端 → nginx 缓存 → RustFS 的正确性。Windows WinFsp 侧的同一组数字（3.1 节）
-> 是在 s3rver 上测得的。
+> 说明：3.2 节是 Linux FUSE 客户端对 RustFS 的验证。Windows WinFsp 与 RustFS 的组合已在
+> 管理员权限会话中补测，见 3.3 节。
+
+### 3.3 Windows WinFsp + RustFS（2026-12-15，管理员会话）
+
+在管理员权限下使用 WinFsp 客户端直连同一 RustFS/nginx 中央缓存/Redis 环境重跑：
+
+| 场景 | 结果 |
+|---|---|
+| 单客户端 WinFsp + RustFS/nginx 复制完整数据集（17,683 文件 / 1,789.7 MB） | 89.91 s，19.9 MB/s，197 files/s；目标 17,683 文件 / 1,876,687,108 字节，完全一致；QY70 大目录 3,168 条全部列出 |
+| 4 个独立 WinFsp 客户端并发读同一 5,894 文件 / 625.6 MB 目录（先清空 nginx 缓存和客户端本地缓存） | 71.0 MB/s 聚合，701 files/s，wall 33.61 s；4 个客户端逐文件 SHA-256 树哈希一致；nginx 47,152 次 GET 中 **35,364 HIT (75.0%)**、11,788 MISS (25.0%) |
+| 3 个独立 WinFsp 客户端（editor/maintainer/maintainer 角色）并发写 17,683 文件（硬链接分片，各约 625 MB） | wall 30.64 s，58.4 MB/s 聚合，577 files/s；三个分片逐文件 SHA-256 树哈希与源一致 |
+
+说明：并发写测试暴露并修复了 WinFsp 适配器的一个问题——`FILE_WRITE_ATTRIBUTES` 等仅属性访问
+此前被映射成 POSIX 数据写打开，导致 robocopy 在 0444 文件上改属性失败（Error 5）。现在属性访问
+与数据读写访问分开映射，详见 `doc/operations/winfsp-concurrency.md`。
 
 > 限制说明：
-> - Windows WinFsp + RustFS 的生产组合需在管理员环境重跑；3.1 节是 s3rver 数据，3.2 节是
->   RustFS 数据，二者不要混用；
-> - 受时间限制，尚未在 S3 + 中央缓存路径上重跑完整的 17,683 文件压测；现有完整数据集基线为：
->   Linux FUSE 37.1 s / 49.6 MB/s，Windows WinFsp(local-fs，开启元数据长 TTL) 62.2 s / 28.8 MB/s，
->   Windows WebDAV(rclone mount) 181.2 s / 9.9 MB/s；
-> - 元数据 TTL 参数（5 s / 30 s）已编译进 Windows 客户端并验证挂载可用；完整数据集压测结果来自
->   长 TTL 开启后的最终版本，但尚未做长 TTL 与短 TTL 的严格对照实验；
+> - 3.1 节是 s3rver 数据，3.2 节是 Linux FUSE+RustFS 数据，3.3 节是 Windows WinFsp+RustFS
+>   数据；不同场景的吞吐数字不要直接混用；
+> - 完整 17,683 文件的 S3+缓存写入已验证；并发读取压测覆盖 5,894 文件 / 625.6 MB，尚未对
+>   17,683 全量做并发冷读/暖读和长/短 TTL 对照；
+> - 元数据 TTL 参数（5 s / 30 s）已编译进 Windows 客户端并验证挂载可用；完整数据集写入结果来自
+>   开启后的最终版本，但尚未做长 TTL 与短 TTL 的严格对照实验；
 > - "对象块不可变"是长 TTL 缓存的前提，需要与 BrewFS slice/block 实现确认 key 不复用；
 >   若存在原地覆盖的对象 key，则应缩短 TTL 或在缓存层做失效。
 
@@ -243,4 +254,4 @@ RustFS 1.0.7 从源码构建（release，单个数据目录）。nginx 配置加
   后续在缓存层改为整对象缓存 + 本地 range 响应；
 - **缓存节点单点**：单缓存节点故障时客户端直连 S3（需 fallback 配置）或部署双节点；
 - **S3 鉴权透传**：当前是客户端直接签名、nginx 透传；若后续缓存层做鉴权/凭证托管，需要重新签名；
-- 完整 17,683 文件压测（写 + 冷读 + 暖读）与 TTL 对照实验待补。
+- 完整 17,683 文件并发冷读/暖读与 TTL 对照实验待补（完整数据集写入与 5,894 文件并发读已验证）；
