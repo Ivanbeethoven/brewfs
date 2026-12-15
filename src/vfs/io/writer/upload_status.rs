@@ -207,8 +207,10 @@ where
 
                 written_bytes = written_bytes.saturating_add(len);
                 uploaded_bytes = uploaded_bytes.saturating_add(uploaded_capped);
-                inflight_bytes =
-                    inflight_bytes.saturating_add(dispatched.saturating_sub(uploaded_capped));
+                if !matches!(status, SliceStatus::Failed) {
+                    inflight_bytes =
+                        inflight_bytes.saturating_add(dispatched.saturating_sub(uploaded_capped));
+                }
                 pending_upload_bytes = pending_upload_bytes.saturating_add(pending);
                 if matches!(status, SliceStatus::Committed) {
                     committed_pending_bytes = committed_pending_bytes.saturating_add(pending);

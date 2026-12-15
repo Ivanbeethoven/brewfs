@@ -95,7 +95,7 @@ where
                     slice: front,
                 };
                 handle.with_mut(|s| s.native_group = None);
-                handle.mark_failed(error);
+                handle.terminal_upload_failure(error).await;
                 return;
             }
         };
@@ -175,7 +175,9 @@ where
                         slice: &member,
                     };
                     handle.with_mut(|s| s.native_group = None);
-                    handle.mark_failed(anyhow::anyhow!("native group: {error:#}"));
+                    handle
+                        .terminal_upload_failure(anyhow::anyhow!("native group: {error:#}"))
+                        .await;
                 }
             }
         }
@@ -238,7 +240,7 @@ where
                 .recent_pending_upload
                 .track_remote_upload_inflight(members.len() as u64 * 4096);
             *object = Some(id);
-            backoff(UPLOAD_MAX_RETRIES, || async {
+            retry_upload(UPLOAD_MAX_RETRIES, || async {
                 uploader
                     .write_at_vectored_with_priority_and_limit(
                         id,
@@ -248,7 +250,6 @@ where
                         None,
                     )
                     .await
-                    .map_err(|_| MetaError::ContinueRetry(RetryReason::VersionConflict))
             })
             .await?;
             Ok::<_, anyhow::Error>(id)

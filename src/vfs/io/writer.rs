@@ -12,6 +12,7 @@
 mod cached_write_watermarks;
 #[cfg(all(test, target_os = "linux"))]
 mod cached_write_watermarks_bench;
+mod failed_upload;
 mod native_groups;
 #[cfg(all(test, feature = "workspace"))]
 mod native_integration_tests;
@@ -26,8 +27,7 @@ use super::reader::DataReader;
 use crate::chunk::upload_diagnostic::SliceDiagnostic;
 use crate::chunk::writer::{DataUploader, UploadPriority};
 use crate::chunk::{BlockStore, SliceDesc};
-use crate::meta::backoff::backoff;
-use crate::meta::store::{MetaError, RetryReason};
+use crate::meta::store::MetaError;
 use crate::meta::{MetaLayer, SLICE_ID_KEY};
 use crate::utils::{NumCastExt, UsageGuard};
 use crate::vfs::Inode;
@@ -102,6 +102,42 @@ impl PendingMetadataPublication {
 /// marking it failed.  Prevents indefinite hangs on stalled S3 connections.
 const COMMIT_UPLOAD_MAX_WAIT: Duration = Duration::from_secs(180);
 const UPLOAD_MAX_RETRIES: u64 = 5;
+
+async fn upload_request<T, E: Into<anyhow::Error>>(
+    ubc: bool,
+    deadline: tokio::time::Instant,
+    request: impl Future<Output = Result<T, E>>,
+) -> anyhow::Result<T> {
+    if ubc {
+        tokio::time::timeout_at(deadline, request)
+            .await
+            .context("upload request timed out")?
+            .map_err(Into::into)
+    } else {
+        request.await.map_err(Into::into)
+    }
+}
+
+/// Object uploads must preserve the backend error chain on exhaustion.
+async fn retry_upload<F, Fut>(attempts: u64, mut put: F) -> anyhow::Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    let mut attempt = 1;
+    loop {
+        match put().await {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt >= attempts => return Err(error),
+            Err(error) => {
+                warn!(attempt, ?error, "retrying object upload");
+                let jitter = rand::rng().next_u64() % 20;
+                tokio::time::sleep(Duration::from_millis(20 + (1 << attempt) + jitter)).await;
+                attempt += 1;
+            }
+        }
+    }
+}
 const COMMIT_RETRY_BASE_MS: u64 = 20;
 const COMMIT_RETRY_MAX_MS: u64 = 2000;
 const COMMIT_META_MAX_RETRIES: u32 = 15;
@@ -443,6 +479,8 @@ pub(crate) struct SliceState {
     /// Metadata completed the existing best-effort stage retirement before
     /// publishing Committed. A late uploader must not repeat that promotion.
     writeback_cleaned_before_commit: bool,
+    /// Failure-only UBC recovery copy. Never published by writeback replay.
+    failed_upload: Option<std::path::PathBuf>,
     data: CacheSlice,
     usage: UsageGuard,
     memory_usage: Option<MemoryUsageGuard>,
@@ -495,6 +533,7 @@ impl SliceState {
         Self {
             state: SliceStatus::Writable,
             slice_id: None,
+            failed_upload: None,
             chunk_id,
             offset,
             uploaded: 0,
@@ -1354,6 +1393,7 @@ where
             drop(metadata_commit);
             match result {
                 Ok(()) => {
+                    self.remove_committed_backup().await;
                     self.shared.inode.set_committed_size(new_size);
                     self.shared
                         .inode
@@ -1404,11 +1444,12 @@ where
                         self.slice.lock().meta_write_started = false;
                     } else {
                         let orphan_recorded = record_uploaded_orphan(self.shared, desc).await;
-                        self.mark_failed(anyhow::anyhow!(
+                        self.terminal_upload_failure(anyhow::anyhow!(
                             "try_commit failed for ino {ino}, chunk {}, slice {}: {err}",
                             desc.chunk_id,
                             desc.slice_id
-                        ));
+                        ))
+                        .await;
                         if orphan_recorded && let Some(wb) = &self.shared.write_back {
                             let key = dirty_slice_key(
                                 ino,
@@ -4476,9 +4517,26 @@ where
     }
 
     async fn released_cleanup_ready(&self) -> bool {
-        self.shared.released.load(Ordering::Acquire)
-            && !self.has_pending().await
-            && !self.has_overlay_state().await
+        if !self.shared.released.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.shared.writeback_error().is_some() {
+            // Move an inactive failure to monitor history only when every
+            // unpublished byte is safely on disk. Never discard a dirty tail.
+            if self.shared.active_tasks.load(Ordering::Acquire) != 0 || self.shared.is_cancelled() {
+                return false;
+            }
+            let guard = self.shared.inner.lock().await;
+            return guard.chunks.values().any(|chunk| !chunk.slices.is_empty())
+                && guard.chunks.values().all(|chunk| {
+                    chunk.recently_committed.is_empty()
+                        && chunk.slices.iter().all(|slice| {
+                            let state = slice.lock();
+                            state.state == SliceStatus::Failed && state.failed_upload.is_some()
+                        })
+                });
+        }
+        !self.has_pending().await && !self.has_overlay_state().await
     }
 
     /// Fence this file's writes and background upload/commit work for
@@ -4604,6 +4662,14 @@ where
                 return;
             }
             slice.lock().diagnostic_state("upload_task_started");
+            // The UBC task owns its timeout. Drain batch requests before
+            // archiving, rather than racing them from the commit watchdog.
+            let ubc = matches!(
+                shared.config.writeback_mode,
+                WriteBackMode::UploadBeforeCommit
+            );
+            let deadline =
+                tokio::time::Instant::from_std(slice.lock().started + COMMIT_UPLOAD_MAX_WAIT);
             // Allocate slice_id once, up front, before dispatching any blocks.
             let slice_id =
                 {
@@ -4617,7 +4683,13 @@ where
                     }
                     match existing {
                         Some(id) => id,
-                        None => match shared.backend.meta().next_id(SLICE_ID_KEY).await {
+                        None => match upload_request(
+                            ubc,
+                            deadline,
+                            shared.backend.meta().next_id(SLICE_ID_KEY),
+                        )
+                        .await
+                        {
                             Ok(id) => {
                                 let id = id as u64;
                                 let limit = shared.backend.store().write_coalesce_limit();
@@ -4662,17 +4734,18 @@ where
                                         let _remote_upload = shared
                                             .recent_pending_upload
                                             .track_remote_upload_inflight(len);
-                                        let stored_id = shared
-                                            .backend
-                                            .store_arc()
-                                            .write_coalesced(
+                                        let stored_id = upload_request(
+                                            ubc,
+                                            deadline,
+                                            shared.backend.store_arc().write_coalesced(
                                                 id,
                                                 plan.chunk_id,
                                                 parts,
                                                 shared.backend.meta_arc(),
                                                 shared.upload_limit.clone(),
-                                            )
-                                            .await?;
+                                            ),
+                                        )
+                                        .await?;
                                         handle.set_slice_id(stored_id);
                                         handle.with_mut(|s| s.coalesced_object = true);
                                         handle.advance_upload_range(0, 1, len);
@@ -4681,7 +4754,8 @@ where
                                     }
                                     .await;
                                     if let Err(error) = result {
-                                        handle.mark_failed(error);
+                                        // A packed reservation cannot be replayed as an ordinary PUT.
+                                        handle.terminal_upload_failure(error).await;
                                     }
                                     slice.lock().upload_task_active = false;
                                     shared.flush_notify.notify_waiters();
@@ -4691,7 +4765,11 @@ where
                                 id
                             }
                             Err(e) => {
-                                handle.mark_failed(anyhow::anyhow!("Failed to get slice id: {e}"));
+                                handle
+                                    .terminal_upload_failure(anyhow::anyhow!(
+                                        "Failed to get slice id: {e}"
+                                    ))
+                                    .await;
                                 return;
                             }
                         },
@@ -4701,6 +4779,7 @@ where
             // Result type for each upload sub-task: (start_idx, end_idx, bytes_len)
             type UploadResult = Result<(usize, usize, u64), anyhow::Error>;
             let mut join_set: JoinSet<UploadResult> = JoinSet::new();
+            let mut delayed_retries = 0u32;
 
             loop {
                 if shared.is_cancelled() {
@@ -4728,8 +4807,8 @@ where
                         Ok(None) => break,
                         Err(err) => {
                             warn!(error = ?err, "prepare_upload failed");
-                            handle.mark_failed(err);
-                            join_set.abort_all();
+                            join_set.shutdown().await;
+                            handle.terminal_upload_failure(err).await;
                             return;
                         }
                     };
@@ -4785,6 +4864,11 @@ where
                         UploadPriority::Writeback
                     } else {
                         UploadPriority::Foreground
+                    };
+                    let attempts = if delayed_retries == 0 {
+                        UPLOAD_MAX_RETRIES
+                    } else {
+                        1
                     };
                     join_set.spawn(async move {
                         // Persist locally only for commit-before-upload, where
@@ -4848,35 +4932,22 @@ where
                             let _remote_upload = shared2
                                 .recent_pending_upload
                                 .track_remote_upload_inflight(data_len);
-                            backoff(UPLOAD_MAX_RETRIES, || async {
-                                match uploader
-                                    .write_at_vectored_with_priority_and_limit_observed(
-                                        slice_id,
-                                        batch_offset.into(),
-                                        &all_chunks,
-                                        upload_priority,
-                                        Some(shared2.upload_limit.clone()),
-                                        request_observation
-                                            .clone()
-                                            .map(|observer| (observer, request_unique)),
-                                    )
-                                    .await
-                                {
-                                    Ok(_) => Ok(()),
-                                    Err(err) => {
-                                        warn!(
-                                            chunk_id,
-                                            slice_id,
-                                            offset = batch_offset,
-                                            len = data_len,
-                                            error = ?err,
-                                            "pipeline upload failed, retrying"
-                                        );
-                                        Err(MetaError::ContinueRetry(RetryReason::VersionConflict))
-                                    }
-                                }
+                            retry_upload(attempts, || {
+                                uploader.write_at_vectored_with_priority_and_limit_observed(
+                                    slice_id,
+                                    batch_offset.into(),
+                                    &all_chunks,
+                                    upload_priority,
+                                    Some(shared2.upload_limit.clone()),
+                                    request_observation
+                                        .clone()
+                                        .map(|observer| (observer, request_unique)),
+                                )
                             })
                             .await
+                            .with_context(|| {
+                                format!("upload slice {slice_id} at {batch_offset} failed")
+                            })
                         };
 
                         let stage_first_upload = should_stage_first_writeback_upload(
@@ -4970,6 +5041,13 @@ where
                         return;
                     }
                     res = join_set.join_next() => res,
+                    _ = tokio::time::sleep_until(deadline), if ubc => {
+                        join_set.shutdown().await;
+                        SliceHandle { slice: &slice, shared: &shared }.terminal_upload_failure(
+                            anyhow::anyhow!("upload stalled for {COMMIT_UPLOAD_MAX_WAIT:?}")
+                        ).await;
+                        return;
+                    }
                 };
                 match joined {
                     Some(Ok(Ok((start_idx, end_idx, data_len)))) => {
@@ -4992,9 +5070,42 @@ where
                             slice: &slice,
                             shared: &shared,
                         };
-                        warn!(error = ?err, "pipeline upload batch failed after retries");
-                        handle.mark_failed(err);
-                        join_set.abort_all();
+                        join_set.shutdown().await;
+                        if shared.is_cancelled() {
+                            return;
+                        }
+                        if matches!(
+                            shared.config.writeback_mode,
+                            WriteBackMode::UploadBeforeCommit
+                        ) && shared.config.failed_upload_dir.is_some()
+                            && delayed_retries < 3
+                            && handle.with_ref(|s| s.state != SliceStatus::Failed)
+                        {
+                            // Freeze and archive the entire slice before slower retries. The
+                            // original immutable object keys can safely be written again.
+                            if let Err(backup) = handle.backup_upload().await {
+                                warn!(%backup, "UBC backup failed, retrying remote upload");
+                            }
+                            handle.with_mut(|s| {
+                                s.in_flight = 0;
+                                s.dispatched_end =
+                                    (s.uploaded / u64::from(s.data.block_size())) as usize;
+                                s.block_done &= 1u64
+                                    .checked_shl(s.dispatched_end as u32)
+                                    .unwrap_or(0)
+                                    .wrapping_sub(1);
+                            });
+                            let delay = Duration::from_secs(1 << delayed_retries);
+                            #[cfg(test)]
+                            let delay = delay / 100;
+                            delayed_retries += 1;
+                            warn!(error = ?err, ?delay, delayed_retries, "retrying UBC upload");
+                            tokio::select! {
+                                _ = wait_for_cancel(&shared) => return,
+                                _ = tokio::time::sleep(delay) => continue,
+                            }
+                        }
+                        handle.terminal_upload_failure(err).await;
                         return;
                     }
                     Some(Err(join_err)) => {
@@ -5002,8 +5113,13 @@ where
                             slice: &slice,
                             shared: &shared,
                         };
-                        handle.mark_failed(anyhow::anyhow!("upload task panicked: {}", join_err));
-                        join_set.abort_all();
+                        join_set.shutdown().await;
+                        handle
+                            .terminal_upload_failure(anyhow::anyhow!(
+                                "upload task panicked: {}",
+                                join_err
+                            ))
+                            .await;
                         return;
                     }
                     None => unreachable!("join_set is not empty"),
@@ -5569,6 +5685,18 @@ where
             .runtime_snapshot();
 
             if matches!(runtime.status, SliceStatus::Failed) {
+                if matches!(
+                    shared.config.writeback_mode,
+                    WriteBackMode::UploadBeforeCommit
+                ) {
+                    // Keep the failed slice visible to status, local overlay and
+                    // explicit cancellation. Never publish a later write past it.
+                    if let Some(chunk) = shared.inner.lock().await.chunks.get_mut(&chunk_id) {
+                        chunk.commit_started = false;
+                    }
+                    shared.flush_notify.notify_waiters();
+                    return;
+                }
                 warn!(
                     chunk_id,
                     error = ?runtime.err,
@@ -5638,7 +5766,12 @@ where
 
                     // If the slice has been waiting too long for upload, give up
                     // to prevent indefinite hangs from stalled S3 connections.
-                    if runtime.started.elapsed() > COMMIT_UPLOAD_MAX_WAIT {
+                    if runtime.started.elapsed() > COMMIT_UPLOAD_MAX_WAIT
+                        && !matches!(
+                            shared.config.writeback_mode,
+                            WriteBackMode::UploadBeforeCommit
+                        )
+                    {
                         warn!(
                             chunk_id,
                             age_secs = runtime.started.elapsed().as_secs(),
@@ -5830,7 +5963,8 @@ where
                                     slice: &slice,
                                     shared: &shared,
                                 }
-                                .mark_failed(anyhow::anyhow!(message));
+                                .terminal_upload_failure(anyhow::anyhow!(message))
+                                .await;
 
                                 // Clean up local SSD dirty record so a future
                                 // recovery scan does not re-upload a slice that
@@ -5845,6 +5979,12 @@ where
                                     let _ = wb.remove(&key).await;
                                 }
 
+                                if matches!(
+                                    shared.config.writeback_mode,
+                                    WriteBackMode::UploadBeforeCommit
+                                ) {
+                                    continue;
+                                }
                                 should_pop = true;
                             } else {
                                 let backoff = commit_retry_backoff(commit_failures);
@@ -5868,6 +6008,12 @@ where
                             }
                         } else {
                             commit_failures = 0;
+                            SliceHandle {
+                                slice: &slice,
+                                shared: &shared,
+                            }
+                            .remove_committed_backup()
+                            .await;
                             shared.inode.set_committed_size(new_size);
 
                             // Track committed bytes on the inode for accurate st_blocks.
@@ -7910,6 +8056,7 @@ mod tests {
     struct BlockingStore {
         inner: InMemoryBlockStore,
         blocked: AtomicBool,
+        failures_left: AtomicU64,
         notify: Notify,
     }
 
@@ -7918,6 +8065,7 @@ mod tests {
             Self {
                 inner: InMemoryBlockStore::new(),
                 blocked: AtomicBool::new(blocked),
+                failures_left: AtomicU64::new(0),
                 notify: Notify::new(),
             }
         }
@@ -7960,6 +8108,15 @@ mod tests {
             offset: u64,
             data: &[u8],
         ) -> anyhow::Result<u64> {
+            let left = self.failures_left.load(Ordering::Acquire);
+            if left > 0
+                && self
+                    .failures_left
+                    .compare_exchange(left, left - 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                anyhow::bail!("injected temporary failure");
+            }
             while self.blocked.load(Ordering::Acquire) {
                 self.notify.notified().await;
             }
@@ -11085,6 +11242,79 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_ubc_delayed_retry_retires_backup_on_commit_or_cancel() {
+        for cancel in [false, true] {
+            let layout = ChunkLayout {
+                chunk_size: 8192,
+                block_size: 4096,
+            };
+            let store = Arc::new(BlockingStore::new(true));
+            store
+                .failures_left
+                .store(UPLOAD_MAX_RETRIES, Ordering::Release);
+            let meta_handle = create_meta_store_from_url("sqlite::memory:").await.unwrap();
+            let meta = meta_handle.layer();
+            let backend = Arc::new(Backend::new(store.clone(), meta.clone()));
+            let ino = meta.create_file(1, "retry.txt".into()).await.unwrap();
+            let reader = Arc::new(DataReader::new(
+                Arc::new(ReadConfig::new(layout)),
+                backend.clone(),
+            ));
+            let recovery = tempfile::tempdir().unwrap();
+            let mut config = test_config(layout);
+            Arc::make_mut(&mut config).failed_upload_dir = Some(recovery.path().to_owned());
+            let writer = FileWriter::new(
+                Inode::new(ino, 0),
+                config,
+                backend,
+                reader,
+                Arc::new(AtomicU64::new(0)),
+                None,
+            );
+            let payload = b"failed upload bytes";
+            writer.write_at(0, payload).await.unwrap();
+            let cid = chunk_id_for(ino, 0).unwrap();
+            let intervene = async {
+                loop {
+                    if writer.upload_snapshot().await.staged_bytes == 19 {
+                        break;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+                assert_eq!(std::fs::read_dir(recovery.path()).unwrap().count(), 1);
+                assert!(meta.get_slices(cid).await.unwrap().is_empty());
+                if cancel {
+                    writer.begin_cancel();
+                } else {
+                    store.unblock();
+                }
+            };
+            let (result, ()) = timeout(Duration::from_secs(5), async {
+                tokio::join!(writer.flush(), intervene)
+            })
+            .await
+            .unwrap();
+            let slices = meta.get_slices(cid).await.unwrap();
+            if cancel {
+                assert!(result.is_err());
+                assert!(slices.is_empty());
+                assert!(writer.wait_cancel_idle(Duration::from_secs(2)).await);
+                writer.remove_cancelled_backups().await.unwrap();
+            } else {
+                result.unwrap();
+                assert_eq!(slices.len(), 1);
+                let mut out = [0; 19];
+                store
+                    .read_range((slices[0].slice_id, 0), 0, &mut out)
+                    .await
+                    .unwrap();
+                assert_eq!(&out, payload);
+                assert!(writer.upload_snapshot().await.last_error.is_none());
+            }
+            assert_eq!(std::fs::read_dir(recovery.path()).unwrap().count(), 0);
+        }
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_flush_reports_upload_failure() {
         let layout = ChunkLayout {
@@ -11104,22 +11334,53 @@ mod tests {
             Arc::new(ReadConfig::new(layout)),
             backend.clone(),
         ));
+        let recovery = tempfile::tempdir().unwrap();
+        let mut config = test_config(layout);
+        Arc::make_mut(&mut config).failed_upload_dir = Some(recovery.path().to_owned());
         let writer = FileWriter::new(
             inode,
-            test_config(layout),
+            config,
             backend.clone(),
             reader,
             Arc::new(AtomicU64::new(0)),
             None,
         );
 
-        writer.write_at(0, &[9u8; 2048]).await.unwrap();
+        let payload = b"failed upload bytes";
+        writer.write_at(0, payload).await.unwrap();
 
         let err = timeout(Duration::from_secs(2), writer.flush())
             .await
             .expect("flush should return the upload error promptly")
             .expect_err("upload failure must not be reported as a successful flush");
 
+        sleep(Duration::from_millis(50)).await;
+        let snapshot = writer.upload_snapshot().await;
+        assert!(!snapshot.metadata_committed);
+        assert_eq!(snapshot.committed_size, 0);
+        assert_eq!(snapshot.staged_bytes, 19);
+        assert_eq!(snapshot.slices.failed, 1);
+        assert_eq!(snapshot.inflight_bytes, 0);
+        assert!(
+            snapshot
+                .last_error
+                .unwrap()
+                .contains("injected write failure")
+        );
+        let mut files = std::fs::read_dir(recovery.path()).unwrap();
+        let path = files.next().unwrap().unwrap().path();
+        assert!(files.next().is_none());
+        assert_eq!(path.extension().unwrap(), "ubc");
+        let copy = std::fs::read(&path).unwrap();
+        let mut parts = copy.splitn(2, |b| *b == b'\n');
+        let header: serde_json::Value = serde_json::from_slice(parts.next().unwrap()).unwrap();
+        assert_eq!(header["inode"], ino);
+        assert_eq!(header["length"], 19);
+        assert_eq!(parts.next().unwrap(), payload);
+        assert!(
+            err.to_string().contains("injected write failure"),
+            "root cause missing: {err:#}"
+        );
         assert!(
             err.to_string().contains("writeback failed"),
             "unexpected flush error: {err:?}"
@@ -11133,6 +11394,11 @@ mod tests {
             writer.has_pending().await,
             "writeback error should remain observable by later flush/fsync/close calls"
         );
+        writer.mark_released();
+        assert!(writer.wait_cancel_idle(Duration::from_secs(2)).await);
+        assert!(writer.released_cleanup_ready().await);
+        writer.clear().await;
+        assert_eq!(std::fs::read(path).unwrap(), copy);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11225,6 +11491,46 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn test_ubc_stalled_upload_archived_without_late_publication() {
+        let layout = ChunkLayout {
+            chunk_size: 8192,
+            block_size: 4096,
+        };
+        let meta_handle = create_meta_store_from_url("sqlite::memory:").await.unwrap();
+        let meta = meta_handle.layer();
+        let ino = meta.create_file(1, "stall.txt".into()).await.unwrap();
+        let store = Arc::new(BlockingStore::new(true));
+        let backend = Arc::new(Backend::new(store.clone(), meta.clone()));
+        let reader = Arc::new(DataReader::new(
+            Arc::new(ReadConfig::new(layout)),
+            backend.clone(),
+        ));
+        let recovery = tempfile::tempdir().unwrap();
+        let mut config = test_config_without_auto_flush(layout);
+        Arc::make_mut(&mut config).failed_upload_dir = Some(recovery.path().to_owned());
+        let writer = FileWriter::new(
+            Inode::new(ino, 0),
+            config,
+            backend,
+            reader,
+            Arc::new(AtomicU64::new(0)),
+            None,
+        );
+        writer.write_at(0, b"stalled").await.unwrap();
+        let cid = chunk_id_for(ino, 0).unwrap();
+        let slice = writer.shared.inner.lock().await.chunks[&cid].slices[0].clone();
+        slice.lock().started = Instant::now() - COMMIT_UPLOAD_MAX_WAIT;
+        let err = timeout(Duration::from_secs(3), writer.flush())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("stalled") || err.to_string().contains("timed out"));
+        assert_eq!(writer.upload_snapshot().await.staged_bytes, 7);
+        store.unblock();
+        assert!(writer.wait_cancel_idle(Duration::from_secs(2)).await);
+        assert!(meta.get_slices(cid).await.unwrap().is_empty());
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_flush_reports_non_retryable_meta_failure() {
         let layout = ChunkLayout {
@@ -11254,9 +11560,12 @@ mod tests {
             Arc::new(ReadConfig::new(layout)),
             backend.clone(),
         ));
+        let recovery = tempfile::tempdir().unwrap();
+        let mut config = test_config(layout);
+        Arc::make_mut(&mut config).failed_upload_dir = Some(recovery.path().to_owned());
         let writer = FileWriter::new(
             inode,
-            test_config(layout),
+            config,
             backend.clone(),
             reader,
             Arc::new(AtomicU64::new(0)),
@@ -11295,6 +11604,10 @@ mod tests {
             .expect("flush should return the metadata error promptly")
             .expect_err("metadata commit failure must not be reported as a successful flush");
 
+        let snapshot = writer.upload_snapshot().await;
+        assert_eq!(snapshot.staged_bytes, 2048);
+        assert!(!snapshot.metadata_committed);
+        assert_eq!(std::fs::read_dir(recovery.path()).unwrap().count(), 1);
         assert!(
             err.to_string()
                 .contains("metadata commit failed with non-retryable error"),

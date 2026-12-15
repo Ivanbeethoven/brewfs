@@ -1874,10 +1874,12 @@ where
         // Drop local dirty state, staged records and reader caches. This also
         // emits the writer-removal event consumed by the upload monitor.
         let writeback_result = self.state.writer.forget_writeback_for_inode(ino).await;
+        let backups = writer.remove_cancelled_backups().await;
         self.state.writer.discard(ino).await;
         self.state.reader.invalidate_all(ino).await;
         self.discard_closed_unlinked_inode_state(ino_i).await;
         writeback_result?;
+        backups?;
         // A long upload may already have committed earlier slices/chunks before
         // the cancellation arrived; collect those from metadata too.
         let block_size = self.core.layout.block_size as u64;
