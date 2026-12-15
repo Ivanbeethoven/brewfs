@@ -2105,6 +2105,15 @@ impl MetaStore for DatabaseMetaStore {
 
     #[tracing::instrument(level = "trace", skip(self), fields(parent, name))]
     async fn unlink(&self, parent: i64, name: &str) -> Result<(), MetaError> {
+        self.unlink_checked(parent, name, None).await
+    }
+
+    async fn unlink_checked(
+        &self,
+        parent: i64,
+        name: &str,
+        expected_last_link: Option<i64>,
+    ) -> Result<(), MetaError> {
         #[cfg(feature = "observability")]
         let _observation = crate::observability::metadata_timer(
             crate::observability::MetadataOp::Unlink,
@@ -2137,6 +2146,15 @@ impl MetaStore for DatabaseMetaStore {
             .ok_or(MetaError::NotFound(file_id))?
             .into();
 
+        let current_nlink = match &file_meta.nlink {
+            Set(n) | Unchanged(n) => *n,
+            _ => 1,
+        };
+        if expected_last_link.is_some_and(|expected| expected != file_id || current_nlink != 1) {
+            return Err(MetaError::NotSupported(
+                "upload path changed or inode has multiple links".into(),
+            ));
+        }
         // Delete content meta first
         ContentMeta::delete_many()
             .filter(content_meta::Column::ParentInode.eq(parent))
@@ -2146,11 +2164,6 @@ impl MetaStore for DatabaseMetaStore {
             .map_err(MetaError::Database)?;
 
         let now = Self::now_nanos();
-        let current_nlink = match &file_meta.nlink {
-            Set(n) | Unchanged(n) => *n,
-            _ => 1,
-        };
-
         if current_nlink > 1 {
             // Delete the LinkParent entry for this specific (parent, name)
             LinkParentMeta::delete_many()
@@ -2189,8 +2202,10 @@ impl MetaStore for DatabaseMetaStore {
             }
         } else {
             // 1->0 transition: Mark as deleted
-            self.record_trash_in_transaction(&txn, file_id, parent, name)
-                .await?;
+            if expected_last_link.is_none() {
+                self.record_trash_in_transaction(&txn, file_id, parent, name)
+                    .await?;
+            }
             file_meta.deleted = Set(true);
             file_meta.nlink = Set(0);
             file_meta.parent = Set(0);

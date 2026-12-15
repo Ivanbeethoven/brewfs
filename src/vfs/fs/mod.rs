@@ -1808,11 +1808,15 @@ where
     pub(crate) async fn cancel_upload(
         &self,
         ino: u64,
-        path: Option<&str>,
+        parent: i64,
+        name: &str,
     ) -> anyhow::Result<crate::vfs::io::upload_events::UploadCancelOutcome> {
         use crate::vfs::io::upload_events::{UploadCancelOutcome, UploadCancelState};
 
-        let ino_i = ino as i64;
+        let ino_i = i64::try_from(ino)?;
+        Self::validate_entry_name(name)?;
+        // Serialize the decision and cleanup with writes, truncates and other cancels.
+        let _mutation_guard = self.state.append_lock(ino_i).lock_owned().await;
         // Idempotent: a repeated cancel returns immediately.
         if self.state.cancelled_uploads.contains_key(&ino_i) {
             return Ok(UploadCancelOutcome {
@@ -1845,13 +1849,11 @@ where
         let initial_logical_size = initial.logical_size;
         let initial_committed_size = initial.committed_size;
 
-        // Resolve the namespace path while the inode is still alive.
-        let mut resolved_path: Option<String> = path.map(str::to_string);
-        if resolved_path.is_none()
-            && let Ok(paths) = self.meta_layer().get_paths(ino_i).await
-        {
-            resolved_path = paths.into_iter().next();
-        }
+        // Do not fence or discard anything until the metadata transaction
+        // verifies that this path still names the target's only link.
+        self.meta_layer()
+            .unlink_checked(parent, name, Some(ino_i))
+            .await?;
 
         // Fence: reject new writes, advance the epoch so any in-flight commit
         // turns stale, stop auto-flush, and wake upload/commit tasks.
@@ -1862,29 +1864,20 @@ where
         // aborts the multipart request and releases upload-limit permits.
         let tasks_idle = writer.wait_cancel_idle(Duration::from_secs(5)).await;
         if !tasks_idle {
-            tracing::warn!(ino, "cancel: upload tasks still active after 5s");
+            anyhow::bail!("upload fenced but tasks did not drain for inode {ino}");
         }
 
         // Capture the plan before local state is released.
         let cancel_snapshot = writer.upload_snapshot().await;
         let memory_slices = writer.cancel_slices().await;
 
-        // Remove the namespace entry (the file disappears from the mount now).
-        let mut unlink_error: Option<String> = None;
-        if let Some(path) = resolved_path.as_deref() {
-            match self.unlink(path).await {
-                Ok(()) => {}
-                Err(VfsError::NotFound { .. }) => {}
-                Err(error) => unlink_error = Some(error.to_string()),
-            }
-        }
-
         // Drop local dirty state, staged records and reader caches. This also
         // emits the writer-removal event consumed by the upload monitor.
-        self.state.writer.forget_writeback_for_inode(ino).await;
+        let writeback_result = self.state.writer.forget_writeback_for_inode(ino).await;
         self.state.writer.discard(ino).await;
         self.state.reader.invalidate_all(ino).await;
-
+        self.discard_closed_unlinked_inode_state(ino_i).await;
+        writeback_result?;
         // A long upload may already have committed earlier slices/chunks before
         // the cancellation arrived; collect those from metadata too.
         let block_size = self.core.layout.block_size as u64;
@@ -1982,7 +1975,12 @@ where
             }
         }
 
-        // Purge metadata: chunk slice lists first, then the deleted inode node.
+        // Retain metadata for diagnosis/retry if planning or deletion failed.
+        anyhow::ensure!(
+            errors.is_empty(),
+            "cancel cleanup failed: {}",
+            errors.join(" | ")
+        );
         if !committed_chunk_ids.is_empty()
             && let Err(error) = self
                 .meta_layer()
@@ -1991,51 +1989,25 @@ where
         {
             errors.push(format!("remove_inode_chunks: {error}"));
         }
-        let metadata_removed = if unlink_error.is_none() {
-            match self.meta_layer().remove_file_metadata(ino_i).await {
-                Ok(()) => true,
-                Err(error) => {
-                    errors.push(format!("remove_file_metadata: {error}"));
-                    false
-                }
-            }
-        } else {
-            false
-        };
+        anyhow::ensure!(
+            errors.is_empty(),
+            "cancel cleanup failed: {}",
+            errors.join(" | ")
+        );
+        self.meta_layer().remove_file_metadata(ino_i).await?;
+        let metadata_removed = true;
         for (index, _) in committed_chunk_ids.iter().enumerate() {
             let _ = self
                 .meta_layer()
                 .invalidate_chunk_slices(ino_i, index as u64)
                 .await;
         }
-        // Drop the write fence unless a handle is still open; the final close
-        // retires the inode state and clears the entry.
-        if self.state.handles.has_no_handle(ino_i) {
-            self.state.cancelled_uploads.remove(&ino_i);
-        }
-
-        let mut message = format!(
+        let message = format!(
             "cancelled ino {ino}: slices_deleted={slices_deleted} blocks_deleted={blocks_deleted} \
              committed_chunks={} coalesced_skipped={coalesced_skipped} metadata_removed={metadata_removed} \
-             unlink={} tasks_idle={tasks_idle}",
+             unlink=ok tasks_idle={tasks_idle}",
             committed_chunk_ids.len(),
-            if unlink_error.is_none() {
-                "ok"
-            } else {
-                "failed"
-            },
         );
-        if let Some(error) = &unlink_error {
-            errors.push(format!("unlink: {error}"));
-        }
-        if !errors.is_empty() {
-            message.push_str(&format!("; warnings={}", errors.join(" | ")));
-            tracing::warn!(
-                ino,
-                warnings = %errors.join(" | "),
-                "cancel_upload completed with warnings"
-            );
-        }
         tracing::info!(ino, %message, "cancel_upload");
 
         Ok(UploadCancelOutcome {
@@ -4609,6 +4581,7 @@ where
         let mutation_lock = self.state.append_lock(ino);
         tracing::debug!(ino, size, "truncate_inode: waiting for mutation lock");
         let _mutation_guard = mutation_lock.lock_owned().await;
+        self.reject_if_upload_cancelled(ino)?;
         tracing::debug!(ino, size, "truncate_inode: mutation lock acquired");
 
         let handles = self.file_handles_for_inode(ino);
@@ -5899,6 +5872,43 @@ where
         self.write_with_unique(fh, offset, data, 0).await
     }
 
+    /// WinFsp supplies append and paging constraints per request. Resolve
+    /// them under the same inode lock as ordinary writes and truncation.
+    pub(crate) async fn write_winfsp(
+        &self,
+        fh: u64,
+        offset: u64,
+        data: &[u8],
+        write_to_eof: bool,
+        constrained_io: bool,
+    ) -> Result<(usize, u64), VfsError> {
+        let handle = self.file_handle_required(fh)?;
+        if !handle.flags.write {
+            return Err(VfsError::PermissionDenied {
+                path: PathHint::none(),
+            });
+        }
+        let ino = handle.ino;
+        let _guard = self.state.append_lock(ino).lock_owned().await;
+        self.reject_if_upload_cancelled(ino)?;
+        let inode = self.ensure_inode_registered(ino).await?;
+        let eof = inode.file_size();
+        let offset = if write_to_eof { eof } else { offset };
+        let len = if constrained_io {
+            eof.saturating_sub(offset).min(data.len() as u64) as usize
+        } else {
+            data.len()
+        };
+        if len == 0 {
+            return Ok((0, eof));
+        }
+        handle.ensure_writer_with(|| self.state.writer.ensure_file(inode));
+        let written = self
+            .write_with_inode_lock_held(handle, offset, &data[..len], false, 0)
+            .await?;
+        Ok((written, eof.max(offset + written as u64)))
+    }
+
     /// Write data by file handle while preserving the originating FUSE request
     /// unique for request-level segment attribution.  The legacy `write`
     /// entry point intentionally keeps unique=0 for non-FUSE callers.
@@ -6003,6 +6013,7 @@ where
         );
         let _mutation_guard = mutation_lock.lock_owned().await;
         drop(lock_wait);
+        self.reject_if_upload_cancelled(handle.ino)?;
         #[cfg(test)]
         write_diagnostic("vfs-append-lock-after", handle.ino, fh, offset, data.len());
 
@@ -6289,6 +6300,7 @@ where
         );
         let _mutation_guard = mutation_lock.lock_owned().await;
         drop(lock_wait);
+        self.reject_if_upload_cancelled(ino)?;
         #[cfg(test)]
         write_diagnostic("vfs-inode-append-lock-after", ino, 0, offset, data.len());
 
@@ -7179,59 +7191,60 @@ where
         // result and retire the handle even when flush or timestamps fail.
         // Do not embed the large writeback future in every read-only close.
         // The writer branch keeps the same barrier, dirty state and errors.
-        let flush_result: Result<(), VfsError> = if handle.flags.write {
-            Box::pin(async {
-                let dirty_state = self.state.handles.take_write_dirty(fh);
-                let shared_multi_mount = self.meta_layer().shared_multi_mount();
-                let flushed_pending = if dirty_state.dirty || shared_multi_mount {
-                    #[cfg(feature = "native-packed-base")]
-                    {
-                        if let Some(runtime) = self.native_runtime() {
-                            runtime.fsync(handle.ino as u64).await.map_err(|error| {
-                                VfsError::Anyhow(anyhow::anyhow!(error.to_string()))
-                            })?;
-                            false
-                        } else {
+        let flush_result: Result<(), VfsError> =
+            if handle.flags.write && !self.upload_cancelled(handle.ino) {
+                Box::pin(async {
+                    let dirty_state = self.state.handles.take_write_dirty(fh);
+                    let shared_multi_mount = self.meta_layer().shared_multi_mount();
+                    let flushed_pending = if dirty_state.dirty || shared_multi_mount {
+                        #[cfg(feature = "native-packed-base")]
+                        {
+                            if let Some(runtime) = self.native_runtime() {
+                                runtime.fsync(handle.ino as u64).await.map_err(|error| {
+                                    VfsError::Anyhow(anyhow::anyhow!(error.to_string()))
+                                })?;
+                                false
+                            } else {
+                                self.state
+                                    .writer
+                                    .flush_for_close(handle.ino as u64)
+                                    .await
+                                    .map_err(VfsError::from)?
+                            }
+                        }
+                        #[cfg(not(feature = "native-packed-base"))]
+                        {
                             self.state
                                 .writer
                                 .flush_for_close(handle.ino as u64)
                                 .await
                                 .map_err(VfsError::from)?
                         }
+                    } else {
+                        false
+                    };
+                    let write_updates_mtime_ctime = self.meta_layer().write_updates_mtime_ctime();
+                    if Self::flush_needs_mtime_ctime_update(
+                        dirty_state,
+                        flushed_pending,
+                        write_updates_mtime_ctime,
+                    ) {
+                        self.update_mtime_ctime(handle.ino).await?;
+                    } else if flushed_pending && write_updates_mtime_ctime {
+                        self.refresh_cached_handle_mtime_ctime(handle.ino);
                     }
-                    #[cfg(not(feature = "native-packed-base"))]
-                    {
-                        self.state
-                            .writer
-                            .flush_for_close(handle.ino as u64)
+                    if shared_multi_mount {
+                        self.meta_layer()
+                            .flush_metadata()
                             .await
-                            .map_err(VfsError::from)?
+                            .map_err(|error| VfsError::from_meta(PathHint::none(), error))?;
                     }
-                } else {
-                    false
-                };
-                let write_updates_mtime_ctime = self.meta_layer().write_updates_mtime_ctime();
-                if Self::flush_needs_mtime_ctime_update(
-                    dirty_state,
-                    flushed_pending,
-                    write_updates_mtime_ctime,
-                ) {
-                    self.update_mtime_ctime(handle.ino).await?;
-                } else if flushed_pending && write_updates_mtime_ctime {
-                    self.refresh_cached_handle_mtime_ctime(handle.ino);
-                }
-                if shared_multi_mount {
-                    self.meta_layer()
-                        .flush_metadata()
-                        .await
-                        .map_err(|error| VfsError::from_meta(PathHint::none(), error))?;
-                }
+                    Ok(())
+                })
+                .await
+            } else {
                 Ok(())
-            })
-            .await
-        } else {
-            Ok(())
-        };
+            };
 
         // Prevent us from TOC-TOU (time of check to time of use) error.
         // If we release the handle and remove the inode directly, there is
@@ -7248,8 +7261,9 @@ where
                 let release_writer =
                     handle.flags.write && !self.state.handles.has_write_handle(handle.ino);
                 let no_handles = self.state.handles.has_no_handle(handle.ino);
-                let discard_unlinked =
-                    no_handles && self.state.recently_unlinked.contains_key(&handle.ino);
+                let discard_unlinked = no_handles
+                    && (self.state.recently_unlinked.contains_key(&handle.ino)
+                        || self.upload_cancelled(handle.ino));
 
                 if no_handles && !discard_unlinked {
                     entry.remove();
@@ -7272,6 +7286,11 @@ where
         }
 
         if discard_unlinked {
+            let _cancel_guard = if self.upload_cancelled(handle.ino) {
+                Some(self.state.append_lock(handle.ino).lock_owned().await)
+            } else {
+                None
+            };
             self.discard_closed_unlinked_inode_state(handle.ino).await;
         } else if release_writer {
             // The writer pool retains pending data and owns background drain;

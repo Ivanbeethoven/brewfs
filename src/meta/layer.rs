@@ -377,6 +377,20 @@ pub trait MetaLayer: Send + Sync {
 
     async fn unlink(&self, parent: i64, name: &str) -> Result<(), MetaError>;
 
+    /// When cancelling, compare the directory entry and last link count in
+    /// the unlink transaction. Never fall back to a separate lookup + unlink.
+    async fn unlink_checked(
+        &self,
+        parent: i64,
+        name: &str,
+        expected_last_link: Option<i64>,
+    ) -> Result<(), MetaError> {
+        if expected_last_link.is_some() {
+            return Err(MetaError::NotSupported("conditional unlink".into()));
+        }
+        self.unlink(parent, name).await
+    }
+
     async fn rename(
         &self,
         old_parent: i64,

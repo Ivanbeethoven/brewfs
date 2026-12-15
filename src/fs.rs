@@ -618,7 +618,18 @@ where
         ino: u64,
         path: Option<&str>,
     ) -> anyhow::Result<crate::vfs::io::upload_events::UploadCancelOutcome> {
-        self.vfs.cancel_upload(ino, path).await
+        let path = match path {
+            Some(path) => Self::normalize_path(path),
+            None => {
+                let paths = self.meta_layer().get_paths(i64::try_from(ino)?).await?;
+                anyhow::ensure!(paths.len() == 1, "upload has no unique path");
+                paths.into_iter().next().expect("one path")
+            }
+        };
+        let (dir, name) = Self::split_dir_file(&path);
+        let parent = self.stat(&dir).await?;
+        self.check_access(parent.attr(), AccessMask::WRITE | AccessMask::EXEC, &dir)?;
+        self.vfs.cancel_upload(ino, parent.inode(), &name).await
     }
 
     /// Whether an in-flight upload for `ino` was cancelled through the control
@@ -2042,6 +2053,32 @@ where
         result
     }
 
+    /// Write under the inode mutation lock, returning the logical EOF for WinFsp.
+    pub(crate) async fn write_winfsp(
+        &self,
+        data: &[u8],
+        offset: u64,
+        write_to_eof: bool,
+        constrained_io: bool,
+    ) -> io::Result<(usize, u64)> {
+        self.vfs
+            .write_winfsp(self.fh, offset, data, write_to_eof, constrained_io)
+            .await
+            .map_err(io::Error::from)
+    }
+
+    /// BrewFS has no reservation primitive. Growing allocation alone must
+    /// leave EOF unchanged, while reducing allocation below EOF truncates it.
+    pub(crate) async fn set_size_winfsp(&mut self, size: u64, allocation: bool) -> io::Result<u64> {
+        if allocation {
+            let eof = self.size().await?;
+            if size >= eof {
+                return Ok(eof);
+            }
+        }
+        self.truncate(size).await?;
+        Ok(size)
+    }
     /// Truncate the file to the given size.
     pub async fn truncate(&mut self, size: u64) -> io::Result<()> {
         let log_ctx = self.log_context();
@@ -2393,6 +2430,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn winfsp_write_respects_append_constrained_io_and_live_eof() {
+        let fs = create_test_fs().await;
+        let file = fs.create("/data").await.unwrap();
+        let other = fs.open("/data", OpenFlags::read_write()).await.unwrap();
+        file.write(b"abc").await.unwrap();
+        assert_eq!(
+            other
+                .write_winfsp(b"de", u64::MAX, true, false)
+                .await
+                .unwrap(),
+            (2, 5)
+        );
+        assert_eq!(
+            file.write_winfsp(b"X", 0, false, false).await.unwrap(),
+            (1, 5)
+        );
+        assert_eq!(
+            file.write_winfsp(b"YZ!", 4, false, true).await.unwrap(),
+            (1, 5)
+        );
+        assert_eq!(
+            other.write_winfsp(b"!", 5, false, true).await.unwrap(),
+            (0, 5)
+        );
+        assert_eq!(
+            other
+                .write_winfsp(b"!", u64::MAX, true, true)
+                .await
+                .unwrap(),
+            (0, 5)
+        );
+        let mut data = [0; 8];
+        let n = other.read_at(&mut data, 0).await.unwrap();
+        assert_eq!(&data[..n], b"XbcdY");
+    }
+
+    #[tokio::test]
+    async fn winfsp_allocation_and_eof_are_distinct() {
+        let fs = create_test_fs().await;
+        let mut file = fs.create("/alloc").await.unwrap();
+        file.write(b"data").await.unwrap();
+        assert_eq!(file.set_size_winfsp(4096, true).await.unwrap(), 4);
+        assert_eq!(file.size().await.unwrap(), 4);
+        assert_eq!(file.set_size_winfsp(2, true).await.unwrap(), 2);
+        assert_eq!(file.size().await.unwrap(), 2);
+        assert_eq!(file.set_size_winfsp(9, false).await.unwrap(), 9);
+        assert_eq!(file.size().await.unwrap(), 9);
+    }
+    #[tokio::test]
     async fn test_lstat_stat_symlink() {
         let fs = create_test_fs().await;
         fs.mkdir("/links").await.unwrap();
@@ -2411,6 +2497,68 @@ mod tests {
         assert!(stat.is_file());
     }
 
+    #[tokio::test]
+    async fn cancel_rejects_reused_path_and_keeps_both_files_writable() {
+        let fs = create_test_fs().await;
+        let old = fs.create("/old").await.unwrap();
+        old.write(b"first").await.unwrap();
+        fs.rename("/old", "/moved").await.unwrap();
+        let replacement = fs.create("/old").await.unwrap();
+        replacement.write(b"second").await.unwrap();
+
+        assert!(
+            fs.cancel_upload(old.inode() as u64, Some("/old"))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs.stat("/old").await.unwrap().inode(), replacement.inode());
+        assert_eq!(fs.stat("/moved").await.unwrap().inode(), old.inode());
+        old.write(b"!").await.unwrap();
+        replacement.write(b"!").await.unwrap();
+        assert_eq!(old.size().await.unwrap(), 6);
+        assert_eq!(replacement.size().await.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn cancel_rejects_multiple_links_before_discarding_data() {
+        let fs = create_test_fs().await;
+        let file = fs.create("/original").await.unwrap();
+        file.write(b"shared").await.unwrap();
+        fs.link("/original", "/alias").await.unwrap();
+        assert!(
+            fs.cancel_upload(file.inode() as u64, Some("/original"))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs.stat("/original").await.unwrap().inode(), file.inode());
+        let alias = fs.open("/alias", OpenFlags::read_only()).await.unwrap();
+        let mut data = [0; 6];
+        assert_eq!(alias.read(&mut data).await.unwrap(), data.len());
+        assert_eq!(&data, b"shared");
+    }
+
+    #[tokio::test]
+    async fn cancel_fences_open_handle_until_close_and_preserves_replacement() {
+        let fs = create_test_fs().await;
+        let mut file = fs.create("/upload").await.unwrap();
+        file.write(b"partial").await.unwrap();
+        let ino = file.inode();
+        let result = fs.cancel_upload(ino as u64, Some("/upload")).await.unwrap();
+        assert!(result.accepted);
+        assert!(fs.upload_cancelled(ino));
+        assert!(file.write(b"late").await.is_err());
+        let next = fs.create("/upload").await.unwrap();
+        next.write(b"new").await.unwrap();
+        assert!(
+            fs.cancel_upload(ino as u64, Some("/upload"))
+                .await
+                .unwrap()
+                .accepted
+        );
+        file.close().await.unwrap();
+        assert!(!fs.upload_cancelled(ino));
+        assert_eq!(fs.stat("/upload").await.unwrap().inode(), next.inode());
+    }
     #[tokio::test]
     async fn test_append_writes() {
         let fs = create_test_fs().await;

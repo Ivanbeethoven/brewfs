@@ -2629,6 +2629,15 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
 
     #[tracing::instrument(level = "trace", skip(self), fields(parent, name))]
     async fn unlink(&self, parent: i64, name: &str) -> Result<(), MetaError> {
+        self.unlink_checked(parent, name, None).await
+    }
+
+    async fn unlink_checked(
+        &self,
+        parent: i64,
+        name: &str,
+        expected_last_link: Option<i64>,
+    ) -> Result<(), MetaError> {
         self.ensure_writable()?;
 
         // Validate filename length BEFORE lookup to return ENAMETOOLONG instead of ENOENT
@@ -2637,9 +2646,14 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
         let parent = self.check_root(parent);
         info!("MetaClient: unlink operation for ({}, '{}')", parent, name);
 
-        let target_ino = self.cached_lookup(parent, name).await?;
+        let target_ino = match expected_last_link {
+            Some(ino) => Some(ino),
+            None => self.cached_lookup(parent, name).await?,
+        };
         let _metadata_rpc = self.metadata_rpc_timer();
-        self.store.unlink(parent, name).await?;
+        self.store
+            .unlink_checked(parent, name, expected_last_link)
+            .await?;
         drop(_metadata_rpc);
 
         debug!("MetaClient: unlink completed, updating cache");

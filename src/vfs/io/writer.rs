@@ -7170,8 +7170,10 @@ where
     pub(crate) async fn discard(&self, ino: u64) {
         if let Some((_, removed)) = self.files.remove(&ino) {
             removed.shared.inode.bump_data_epoch();
-            let snapshot = removed.upload_snapshot().await;
-            self.notify_writer_removed(ino as i64, snapshot, WriterRemovalReason::Discarded);
+            if self.upload_events.get().is_some() {
+                let snapshot = removed.upload_snapshot().await;
+                self.notify_writer_removed(ino as i64, snapshot, WriterRemovalReason::Discarded);
+            }
             removed.clear().await;
         }
     }
@@ -7183,26 +7185,11 @@ where
 
     /// Drop every local writeback-stage record owned by `ino` (cancellation
     /// must not let crash recovery resurrect discarded dirty data).
-    pub(crate) async fn forget_writeback_for_inode(&self, ino: u64) {
+    pub(crate) async fn forget_writeback_for_inode(&self, ino: u64) -> anyhow::Result<()> {
         if let Some(wb) = &self.write_back {
-            match wb.remove_for_inode(ino as i64).await {
-                Ok(removed) if removed > 0 => {
-                    tracing::info!(
-                        ino,
-                        removed,
-                        "removed writeback stage records for cancelled upload"
-                    );
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(
-                        ino,
-                        error = %error,
-                        "failed to remove writeback stage records for cancelled upload"
-                    );
-                }
-            }
+            wb.remove_for_inode(ino as i64).await?;
         }
+        Ok(())
     }
 
     pub(crate) async fn release(&self, ino: u64) {
@@ -7235,12 +7222,14 @@ where
                     Arc::ptr_eq(current, &writer) && current.shared.released.load(Ordering::Acquire)
                 })
             {
-                let snapshot = removed.upload_snapshot().await;
-                self.notify_writer_removed(
-                    ino as i64,
-                    snapshot,
-                    WriterRemovalReason::CleanupEvicted,
-                );
+                if self.upload_events.get().is_some() {
+                    let snapshot = removed.upload_snapshot().await;
+                    self.notify_writer_removed(
+                        ino as i64,
+                        snapshot,
+                        WriterRemovalReason::CleanupEvicted,
+                    );
+                }
                 removed.clear().await;
             }
         }

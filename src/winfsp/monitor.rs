@@ -1196,6 +1196,7 @@ impl UploadMonitor {
                 let mut state = self.state.write().await;
                 if let Some(tracked) = state.active.get_mut(&ino) {
                     tracked.state_override = None;
+                    tracked.state = phase_from_snapshot(tracked.snapshot.state);
                 }
                 drop(state);
                 MonitorResponse::error("cancel_failed", error.to_string())

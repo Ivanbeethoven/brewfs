@@ -341,8 +341,7 @@ write/flush ──► writing ──(close handles + pending>0)──► uploadi
 - VFS 层对已完成但 writer 仍短暂保留的 ino 也返回 `accepted=false, already_completed=true,
   state=done, message="upload already completed"`；无活动 writer 时返回 `accepted=false,
   already_completed=true, state=done, message="no in-flight upload for this inode"`；
-- 清理异常返回 `error("cancel_failed", ...)`；清理过程中的非致命错误（如 unlink 失败、部分对象
-  删除失败）记录在 `message`/`warnings` 中，`state` 仍可能为 `cancelled`；
+- 路径已变化、仍有硬链接、在途任务未及时退出或清理失败会返回 `cancel_failed`。
 - 当前协议**没有**显式 `mode` 参数；语义按当前 `WriteBackMode` 决定（第 7 节）。若最终增加
   `mode` 枚举，以最终代码为准。
 
@@ -542,7 +541,9 @@ Recent finished:
 任务上限 5 s；控制请求超时 15 s；存在在途块时执行两遍删除，见步骤 6），完成后返回
 `state=cancelled`；清理期间 `status` 通过 `state_override` 可观察到 `cancelling`。
 
-1. **标记取消 / fence**：`writer.begin_cancel()` 置 `cancel_requested` 与 `publication_freezing`，
+1. **校验并摘除目录项**：先检查删除权限，在元数据事务内确认原路径仍指向目标 inode 且为最后一个链接。
+   校验失败时终止取消，保留文件和写回状态。成功后不产生可恢复的回收站条目。
+   **标记取消**：`writer.begin_cancel()` 置 `cancel_requested` 与 `publication_freezing`，
    `inode.bump_data_epoch()`，并唤醒 `flush_notify`/`write_notify`/`recent_pending_upload`；
    `try_commit` 等看到取消后跳过元数据发布并标记已提交，让 flush 等待者退出；阻止新冻结/自动
    flush 再次派发。
@@ -551,10 +552,8 @@ Recent finished:
    成功，保证复制工具 close 路径快速完成。
 3. **中止在途任务**：`wait_cancel_idle(5 s)` 等待该 writer 的 upload/commit 任务退出（`active`
    计数 + `Notify`）；上传/提交任务检查取消标志并中止，drop future 触发
-   `MultipartCleanupGuard` → `AbortMultipartUpload`；限流信号量随 future 释放；超过 5 s 记录
-   warning（`tasks_idle=false`），不无限等待。
-4. **删除命名空间条目**：解析路径（显式 `path` 或 `get_paths`）后调用 `FileSystem::unlink`；
-   文件立即从挂载点消失；`NotFound` 忽略，其他错误记入 warnings（`unlink=failed`）。
+   `MultipartCleanupGuard` → `AbortMultipartUpload`。超过 5 s 后返回错误并继续拒绝写入。
+4. **收集待清理数据**：在释放 writer 之前记录内存切片及文件长度。
 5. **丢弃本地状态**：`forget_writeback_for_inode(ino)` 删除 `cache.root/dirty` 中该 ino 的写回
    暂存记录（`FsWriteBackCache::remove_for_inode`；否则崩溃恢复会复活）；`DataWriter::discard(ino)`
    丢弃内存 writer（并发出 `Discarded` 事件）；`reader.invalidate_all(ino)` 失效读缓存。
@@ -575,10 +574,9 @@ Recent finished:
 8. **清理 fence**：若该 ino 已无打开句柄，移除 `cancelled_uploads`；否则 fence 保留到句柄关闭，
    由 inode 退休路径清除。返回 `CancelResult`，`message` 汇总计数：
    `slices_deleted`、`blocks_deleted`、`committed_chunks`、`coalesced_skipped`、
-   `metadata_removed`、`unlink`、`tasks_idle`，以及 `warnings`。
+   `metadata_removed`、`unlink`、`tasks_idle`。
 
-> 具体超时、错误处理（部分失败仍记 `cancelled` 并带 warnings）、GC/compaction 兜底与最终字段
-> 以代码为准。取消不写独立取消日志（当前实现依赖先删 writer/writeback/元数据保证不复活）。
+> 清理失败时检查错误和本地写回记录。取消流程没有独立的持久化重试日志，崩溃或极迟的 PUT 仍有可能留下孤立对象。
 > 取消延迟：存在在途切片时两遍删除增加约 0.5 s 窗口 + 第二遍 DELETE；p1run-3 从发起取消到响应
 > 在秒级（首遍 15:55:10、二遍 15:55:11），见 8.8。
 
@@ -599,7 +597,7 @@ Recent finished:
   monitor 历史（monitor 重启或历史淘汰），按路径取消也返回 `not_found`。
 - **无活动 writer（VFS 兜底）**：`accepted=false, already_completed=true, state=done,
   message="no in-flight upload for this inode"`。
-- **清理失败**：`cancel_failed` 错误；部分失败以 `cancelled` + warnings 返回（可重试或由 GC 兜底）。
+- **清理失败**：返回 `cancel_failed`，应检查文件路径、写回记录和后端错误。
 - 取消后仍收到迟到的上传完成/提交回调时，由取消标志/epoch 拒绝复活元数据或对象；迟到 PUT 由
   两遍删除覆盖（7.2）。
 - monitor 的 `history` / `completed_total` 按进程生命周期重置（重启后 `completed_total=0`、

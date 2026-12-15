@@ -109,6 +109,10 @@ impl FsWriteBackCache {
     /// uploads must not resurrect on crash recovery). Returns the number of
     /// records removed.
     pub(crate) async fn remove_for_inode(&self, ino: i64) -> anyhow::Result<usize> {
+        // During startup the in-memory index may not include prior sessions.
+        if !self.inventory_complete.load(Ordering::Acquire) {
+            self.recover().await?;
+        }
         let keys: Vec<DirtySliceKey> = self
             .recoverable_keys
             .iter()
@@ -117,16 +121,8 @@ impl FsWriteBackCache {
             .collect();
         let mut removed = 0usize;
         for key in keys {
-            match self.remove(&key).await {
-                Ok(()) => removed += 1,
-                Err(error) => {
-                    tracing::warn!(
-                        ino,
-                        error = %error,
-                        "remove writeback record failed during upload cancel"
-                    );
-                }
-            }
+            self.remove(&key).await?;
+            removed += 1;
         }
         Ok(removed)
     }
@@ -354,9 +350,15 @@ impl FsWriteBackCache {
         Ok(None)
     }
 
+    async fn remove_if_present(path: &Path) -> std::io::Result<()> {
+        match fs::remove_file(path).await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
     async fn remove_sealed_paths(&self, key: &DirtySliceKey) -> anyhow::Result<()> {
         let dir = key.dir_path(&self.root);
-        if !dir.exists() {
+        if !dir.try_exists()? {
             return Ok(());
         }
 
@@ -373,7 +375,7 @@ impl FsWriteBackCache {
             if file_name.starts_with(&prefix)
                 && self.sealed_record_from_path(path.clone()).is_some()
             {
-                let _ = fs::remove_file(path).await;
+                Self::remove_if_present(&path).await?;
             }
         }
         Ok(())
@@ -731,7 +733,7 @@ impl WriteBackCache for FsWriteBackCache {
             key.legacy_slice_path(&self.root),
             key.legacy_meta_path(&self.root),
         ] {
-            let _ = fs::remove_file(&path).await;
+            Self::remove_if_present(&path).await?;
         }
         self.remove_sealed_paths(key).await?;
         self.recoverable_keys.remove(key);
@@ -1329,6 +1331,57 @@ mod tests {
         assert!(!cache.has_recoverable_data());
     }
 
+    #[tokio::test]
+    async fn cancel_before_inventory_removes_only_target_across_restart() {
+        for sync in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let open = || FsWriteBackCache::new_with_sync(temp.path().to_path_buf(), sync);
+            let cache = open();
+            for ino in [10, 11] {
+                let key = DirtySliceKey {
+                    ino,
+                    chunk_id: 22,
+                    local_seq: 3,
+                    epoch: 0,
+                };
+                cache
+                    .persist_slice_data(key, vec![Bytes::from_static(b"payload")], 0)
+                    .await
+                    .unwrap();
+                cache.seal_slice_record(key, 0, 7).await.unwrap();
+            }
+            let restarted = open();
+            assert_eq!(restarted.remove_for_inode(10).await.unwrap(), 1);
+            assert_eq!(restarted.remove_for_inode(10).await.unwrap(), 0);
+            let records = open().recover().await.unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].ino, 11);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_keeps_failed_removal_in_recovery_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = FsWriteBackCache::new_with_sync(temp.path().to_path_buf(), true);
+        let key = DirtySliceKey {
+            ino: 10,
+            chunk_id: 22,
+            local_seq: 3,
+            epoch: 0,
+        };
+        cache.recover().await.unwrap();
+        cache
+            .persist_slice_data(key, vec![Bytes::from_static(b"payload")], 0)
+            .await
+            .unwrap();
+        cache.seal_slice_record(key, 0, 7).await.unwrap();
+        // A directory is never removable as a file, even under a privileged test runner.
+        fs::create_dir_all(key.legacy_slice_path(temp.path()))
+            .await
+            .unwrap();
+        assert!(cache.remove_for_inode(10).await.is_err());
+        assert!(cache.recoverable_keys.contains(&key));
+    }
     #[tokio::test]
     async fn recoverable_key_index_tracks_seal_recovery_and_remove() {
         let temp = tempfile::tempdir().unwrap();

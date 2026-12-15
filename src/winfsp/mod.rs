@@ -550,52 +550,15 @@ where
         let path = vfs_path(file_name);
         let wants_directory = create_options & FILE_DIRECTORY_FILE != 0;
         if wants_directory {
-            match self.block(self.fs.mkdir(&path)) {
-                Ok(()) => {}
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(fsp_from_io(error)),
-            }
+            self.block(self.fs.mkdir(&path)).map_err(fsp_from_io)?;
             let stat = self.stat(&path)?;
             fill_open_file_info(file_info, &stat);
             return self.open_file_context(path, stat, true, false);
         }
 
-        let (read, write) = requested_access(granted_access);
-        match self.block(self.fs.lstat(&path)) {
-            Ok(stat) if stat.is_dir() => {
-                fill_open_file_info(file_info, &stat);
-                return self.open_file_context(path, stat, true, false);
-            }
-            Ok(_) => {
-                // FILE_OVERWRITE_IF / FILE_SUPERSEDE on an existing file.
-                let flags = OpenFlags {
-                    read,
-                    write: true,
-                    append: false,
-                    create: false,
-                    truncate: true,
-                    exclusive: false,
-                    mode: 0,
-                };
-                let file = self
-                    .block(self.fs.open(&path, flags))
-                    .map_err(fsp_from_io)?;
-                let stat = file.info().clone();
-                fill_open_file_info(file_info, &stat);
-                self.remember_path(stat.inode(), &path);
-                return Ok(WinFile {
-                    path: StdMutex::new(path),
-                    ino: stat.inode(),
-                    is_dir: false,
-                    dir_buffer: DirBuffer::new(),
-                    delete_on_close: AtomicBool::new(false),
-                    handle: StdMutex::new(Some(file)),
-                });
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(fsp_from_io(error)),
-        }
-
+        // WinFsp routes overwrites to overwrite(). A concurrent creator
+        // must win the exclusive create without losing its contents.
+        let (read, _) = requested_access(granted_access);
         let flags = OpenFlags {
             read,
             write: true,
@@ -624,6 +587,11 @@ where
     fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
         let requested_delete =
             flags & FSP_CLEANUP_DELETE != 0 || context.delete_on_close.load(Ordering::Acquire);
+        // A successful cancel already removed this name. Another file may
+        // have been created at the same path before cleanup runs.
+        if requested_delete && self.fs.upload_cancelled(context.ino) {
+            return;
+        }
         let should_delete = requested_delete && self.require(permission::DELETE).is_ok();
         if requested_delete && !should_delete {
             tracing::warn!(
@@ -713,11 +681,15 @@ where
         file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
         self.require(permission::WRITE)?;
-        let path = context.path();
-        self.block(self.fs.truncate(&path, 0))
-            .map_err(fsp_from_io)?;
-        let stat = self.stat(&path)?;
-        *file_info = file_info_from_stat(&stat);
+        if self.fs.upload_cancelled(context.ino) {
+            return Err(FspError::NTSTATUS(STATUS_CANCELLED as i32));
+        }
+        let mut guard = context.handle.lock().expect("handle lock");
+        let file = guard
+            .as_mut()
+            .ok_or(FspError::NTSTATUS(STATUS_INVALID_PARAMETER as i32))?;
+        self.block(file.truncate(0)).map_err(fsp_from_io)?;
+        *file_info = file_info_from_stat(file.info());
         Ok(())
     }
 
@@ -834,13 +806,16 @@ where
         if creation_time != 0 {
             request.ctime = Some(filetime_to_unix_nanos(creation_time));
         }
-        let desired_mode = if file_attributes & FILE_ATTRIBUTE_READONLY != 0 {
-            Some(current.mode() & !0o222)
-        } else {
-            Some(current.mode() | 0o200)
-        };
-        if desired_mode != Some(current.mode()) {
-            request.mode = desired_mode;
+        // INVALID_FILE_ATTRIBUTES means a timestamp-only update.
+        if file_attributes != u32::MAX {
+            let mode = if file_attributes & FILE_ATTRIBUTE_READONLY != 0 {
+                current.mode() & !0o222
+            } else {
+                current.mode() | 0o200
+            };
+            if mode != current.mode() {
+                request.mode = Some(mode);
+            }
         }
         let attr = self
             .block(self.fs.set_attr(&path, &request, SetAttrFlags::empty()))
@@ -869,22 +844,23 @@ where
         &self,
         context: &Self::FileContext,
         new_size: u64,
-        _set_allocation_size: bool,
+        set_allocation_size: bool,
         file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
         self.require(permission::WRITE)?;
-        let path = context.path();
-        {
-            let mut guard = context.handle.lock().expect("handle lock");
-            if let Some(file) = guard.as_mut() {
-                self.block(file.truncate(new_size)).map_err(fsp_from_io)?;
-            } else {
-                self.block(self.fs.truncate(&path, new_size))
-                    .map_err(fsp_from_io)?;
-            }
+        if self.fs.upload_cancelled(context.ino) {
+            return Err(FspError::NTSTATUS(STATUS_CANCELLED as i32));
         }
-        let stat = self.stat(&path)?;
-        *file_info = file_info_from_stat(&stat);
+        let mut guard = context.handle.lock().expect("handle lock");
+        let file = guard
+            .as_mut()
+            .ok_or(FspError::NTSTATUS(STATUS_INVALID_PARAMETER as i32))?;
+        let eof = self
+            .block(file.set_size_winfsp(new_size, set_allocation_size))
+            .map_err(fsp_from_io)?;
+        *file_info = file_info_from_stat(file.info());
+        file_info.file_size = eof;
+        file_info.allocation_size = eof.div_ceil(4096) * 4096;
         Ok(())
     }
 
@@ -910,8 +886,8 @@ where
         context: &Self::FileContext,
         buffer: &[u8],
         offset: u64,
-        _write_to_eof: bool,
-        _constrained_io: bool,
+        write_to_eof: bool,
+        constrained_io: bool,
         file_info: &mut FileInfo,
     ) -> winfsp::Result<u32> {
         self.require(permission::WRITE)?;
@@ -922,14 +898,16 @@ where
         let Some(file) = guard.as_ref() else {
             return Err(FspError::NTSTATUS(STATUS_INVALID_PARAMETER as i32));
         };
-        let written = self
-            .block(file.write_at(buffer, offset))
+        let (written, eof) = self
+            .block(file.write_winfsp(buffer, offset, write_to_eof, constrained_io))
             .map_err(fsp_from_io)?;
         let mut info = file_info_from_stat(file.info());
-        info.file_size = info.file_size.max(offset + written as u64);
-        info.allocation_size = info.file_size.div_ceil(4096) * 4096;
-        info.last_write_time = now_filetime();
-        info.change_time = info.last_write_time;
+        info.file_size = eof;
+        info.allocation_size = eof.div_ceil(4096) * 4096;
+        if written != 0 {
+            info.last_write_time = now_filetime();
+            info.change_time = info.last_write_time;
+        }
         *file_info = info;
         Ok(written as u32)
     }

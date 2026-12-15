@@ -974,7 +974,12 @@ const UNLINK_LUA: &str = r#"
         return cjson.encode({ok=false, error="is_directory", ino=child_ino})
     end
 
-    if node.attr.nlink == 1 then
+    local expected = ARGV[9] or ""
+    if expected ~= "" and (expected ~= dentry_ino or node.attr.nlink ~= 1) then
+        return cjson.encode({ok=false, error="upload_changed"})
+    end
+    -- A cancelled upload is being discarded, never publish it as restorable.
+    if expected == "" and node.attr.nlink == 1 then
         stage_trash(dentry_ino, tonumber(parent_ino), name, node_prefix,
             xattr_prefix, trash_xattr_name, deleted_at)
     end
@@ -3747,6 +3752,15 @@ impl MetaStore for RedisMetaStore {
 
     #[tracing::instrument(level = "trace", skip(self), fields(parent, name))]
     async fn unlink(&self, parent: i64, name: &str) -> Result<(), MetaError> {
+        self.unlink_checked(parent, name, None).await
+    }
+
+    async fn unlink_checked(
+        &self,
+        parent: i64,
+        name: &str,
+        expected_last_link: Option<i64>,
+    ) -> Result<(), MetaError> {
         #[cfg(feature = "observability")]
         let _observation = crate::observability::metadata_timer(
             crate::observability::MetadataOp::Unlink,
@@ -3770,6 +3784,11 @@ impl MetaStore for RedisMetaStore {
             .arg(XATTR_KEY_PREFIX)
             .arg(CONTROL_TRASH_XATTR_NAME)
             .arg(Utc::now().to_rfc3339())
+            .arg(
+                expected_last_link
+                    .map(|ino| ino.to_string())
+                    .unwrap_or_default(),
+            )
             .invoke_async(&mut self.conn.clone())
             .await
             .map_err(redis_err)?;
@@ -3780,6 +3799,9 @@ impl MetaStore for RedisMetaStore {
         match response.error.as_deref() {
             Some("not_found") => Err(MetaError::NotFound(parent)),
             Some("node_not_found") => Err(MetaError::NotFound(response.ino.unwrap_or(parent))),
+            Some("upload_changed") => Err(MetaError::NotSupported(
+                "upload path changed or inode has multiple links".into(),
+            )),
             Some("is_directory") => Err(MetaError::NotSupported(format!(
                 "{} is not unlinkable",
                 response.ino.unwrap_or(parent)
