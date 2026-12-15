@@ -113,7 +113,9 @@ impl InodeCache {
 
         let ttl_manager = Cache::builder()
             .max_capacity(capacity)
-            .time_to_idle(ttl)
+            // A complete directory snapshot also caches misses. Repeated polls
+            // must not prolong a stale listing after another client creates a child.
+            .time_to_live(ttl)
             .eviction_listener(
                 move |key: Arc<i64>, _value: Arc<InodeEntry>, cause: RemovalCause| {
                     debug!("InodeCache: Evicting inode {} (cause: {:?})", key, cause);

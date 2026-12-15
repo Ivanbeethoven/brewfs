@@ -9,6 +9,7 @@
 
 pub mod control;
 pub(crate) mod monitor;
+mod security;
 pub mod service;
 pub mod setup;
 
@@ -310,6 +311,15 @@ where
         self.runtime.block_on(future)
     }
 
+    fn resolve_name(&self, name: &U16CStr) -> winfsp::Result<String> {
+        self.block(self.fs.winfsp_path(vfs_path(name)))
+            .map_err(fsp_from_io)
+    }
+
+    fn security(&self, directory: bool, buffer: Option<&mut [c_void]>) -> winfsp::Result<u64> {
+        security::copy_descriptor(self.permissions, directory, buffer)
+            .ok_or(FspError::NTSTATUS(STATUS_BUFFER_OVERFLOW as i32))
+    }
     fn stat(&self, path: &str) -> winfsp::Result<FileStat> {
         self.block(self.fs.stat(path)).map_err(fsp_from_io)
     }
@@ -465,10 +475,10 @@ where
     fn get_security_by_name(
         &self,
         file_name: &U16CStr,
-        _security_descriptor: Option<&mut [c_void]>,
+        security_descriptor: Option<&mut [c_void]>,
         _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> winfsp::Result<FileSecurity> {
-        let path = vfs_path(file_name);
+        let path = self.resolve_name(file_name)?;
         let stat = match self.lstat(&path) {
             Ok(stat) => stat,
             Err(error) => {
@@ -477,7 +487,7 @@ where
         };
         Ok(FileSecurity {
             reparse: false,
-            sz_security_descriptor: 0,
+            sz_security_descriptor: self.security(stat.is_dir(), security_descriptor)?,
             attributes: attributes_for(&stat),
         })
     }
@@ -490,7 +500,7 @@ where
         file_info: &mut OpenFileInfo,
     ) -> winfsp::Result<Self::FileContext> {
         self.require(permission::READ)?;
-        let path = vfs_path(file_name);
+        let path = self.resolve_name(file_name)?;
         let (read, write) = requested_access(granted_access);
         let flags = OpenFlags {
             read,
@@ -547,7 +557,7 @@ where
         file_info: &mut OpenFileInfo,
     ) -> winfsp::Result<Self::FileContext> {
         self.require(permission::CREATE)?;
-        let path = vfs_path(file_name);
+        let path = self.resolve_name(file_name)?;
         let wants_directory = create_options & FILE_DIRECTORY_FILE != 0;
         if wants_directory {
             self.block(self.fs.mkdir(&path)).map_err(fsp_from_io)?;
@@ -656,10 +666,10 @@ where
 
     fn get_security(
         &self,
-        _context: &Self::FileContext,
-        _security_descriptor: Option<&mut [c_void]>,
+        context: &Self::FileContext,
+        security_descriptor: Option<&mut [c_void]>,
     ) -> winfsp::Result<u64> {
-        Ok(0)
+        self.security(context.is_dir, security_descriptor)
     }
 
     fn set_security(
@@ -668,7 +678,7 @@ where
         _security_information: u32,
         _modification_descriptor: winfsp::filesystem::ModificationDescriptor,
     ) -> winfsp::Result<()> {
-        Ok(())
+        Err(FspError::NTSTATUS(0xC000_00BBu32 as i32)) // STATUS_NOT_SUPPORTED
     }
 
     fn overwrite(
@@ -772,8 +782,17 @@ where
     ) -> winfsp::Result<()> {
         self.require(permission::RENAME)?;
         let old_path = context.path();
-        let new_path = vfs_path(new_file_name);
-        if !replace_if_exists && self.lstat(&new_path).is_ok() {
+        let mut new_path = self.resolve_name(new_file_name)?;
+        let requested = vfs_path(new_file_name);
+        let case_only = self.fs.meta_layer().options().case_insensitive
+            && old_path == new_path
+            && old_path.eq_ignore_ascii_case(&requested)
+            && old_path.rsplit('/').next() != requested.rsplit('/').next();
+        if case_only {
+            let (parent, _) = old_path.rsplit_once('/').unwrap();
+            new_path = format!("{parent}/{}", requested.rsplit('/').next().unwrap());
+        }
+        if !case_only && !replace_if_exists && self.lstat(&new_path).is_ok() {
             return Err(FspError::NTSTATUS(STATUS_OBJECT_NAME_COLLISION as i32));
         }
         self.block(self.fs.rename(&old_path, &new_path))
@@ -1015,7 +1034,7 @@ where
     volume
         .filesystem_name("BrewFS")
         .case_preserved_names(true)
-        .case_sensitive_search(true)
+        .case_sensitive_search(!filesystem.meta_layer().options().case_insensitive)
         .unicode_on_disk(true)
         .persistent_acls(false)
         .reparse_points(false)

@@ -500,6 +500,8 @@ async fn prepare_mount(args: &mut MountConfig, service: bool) -> anyhow::Result<
     };
     let mut meta_config = MetaClientConfig::default();
     meta_config.options.mount_point = Some(mount_point_str.clone());
+    // Mixed POSIX/Windows volumes may already have case-distinct siblings.
+    meta_config.options.case_insensitive = super::env_u32("BREWFS_WINFSP_CASE_INSENSITIVE", 0) == 1;
 
     // Central-cache friendly TTLs: metadata attributes are cached for a few
     // seconds per client (instead of the backend's 0.5-10 s default) and the

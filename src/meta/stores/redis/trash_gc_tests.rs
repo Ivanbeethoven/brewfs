@@ -27,7 +27,7 @@ use std::{
     sync::Arc,
 };
 
-const DELETED: usize = 1915;
+const DELETED: usize = 9080;
 const LIVE: usize = 4;
 const CLIENTS: usize = 10;
 
@@ -131,6 +131,183 @@ async fn objects(dir: &Path, cache: &Path) -> Arc<ObjectBlockStore<LocalFsBacken
     )
 }
 
+async fn test_client(server: &Server, ignore_case: bool) -> Arc<MetaClient<RedisMetaStore>> {
+    let ttl = std::time::Duration::from_millis(300);
+    MetaClient::with_options(
+        server.connect().await,
+        Default::default(),
+        crate::meta::config::CacheTtl {
+            inode_ttl: ttl,
+            path_ttl: ttl,
+        },
+        MetaClientOptions {
+            no_background_jobs: true,
+            case_insensitive: ignore_case,
+            ..Default::default()
+        },
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires a local Redis 7+ binary, only uses private temporary sockets"]
+async fn redis_report_polling_does_not_refresh_directory_snapshot() {
+    use crate::meta::layer::MetaLayer;
+    let db = tempfile::tempdir().unwrap();
+    let server = Server::start(db.path(), 1).await;
+    let writer = server.connect().await;
+    let root = writer.root_ino();
+    let mut clients = vec![];
+    for _ in 1..CLIENTS {
+        let client = test_client(&server, false).await;
+        assert!(client.readdir(root).await.unwrap().is_empty());
+        clients.push(client);
+    }
+    let dir = writer.mkdir(root, "shared".into()).await.unwrap();
+    let file = writer
+        .create_file(dir, "vis-from-01.txt".into())
+        .await
+        .unwrap();
+    let start = std::time::Instant::now();
+    let mut seen = [false; CLIENTS - 1];
+    while start.elapsed() < std::time::Duration::from_millis(1500) {
+        for (index, client) in clients.iter().enumerate() {
+            if !seen[index] && client.lookup(root, "shared").await.unwrap() == Some(dir) {
+                seen[index] = client
+                    .lookup_path_with_attr("/shared/vis-from-01.txt")
+                    .await
+                    .unwrap()
+                    .is_some_and(|(ino, _)| ino == file);
+            }
+        }
+        if seen.iter().all(|v| *v) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    eprintln!(
+        "remote clients seen after {:?} (TTL 300 ms): {seen:?}",
+        start.elapsed()
+    );
+    assert!(seen.iter().all(|v| *v));
+}
+
+#[tokio::test]
+#[ignore = "requires a local Redis 7+ binary, only uses private temporary sockets"]
+async fn redis_report_winfsp_exact_eof() {
+    use crate::{
+        chunk::{layout::ChunkLayout, store::InMemoryBlockStore},
+        fs::{CallerIdentity, FileSystem, FileSystemConfig, OpenFlags},
+    };
+    let db = tempfile::tempdir().unwrap();
+    let server = Server::start(db.path(), 1).await;
+    let verify = server.connect().await;
+    let fs = FileSystem::from_components(
+        ChunkLayout::default(),
+        Arc::new(InMemoryBlockStore::new()),
+        test_client(&server, false).await,
+        FileSystemConfig::default().with_caller(CallerIdentity::root()),
+    )
+    .unwrap();
+    for (initial, target) in [
+        (10000, 1000u64),
+        (10000, 4097),
+        (10000, 5000),
+        (10000, 9999),
+        (5000, 500),
+        (10000, 0),
+        (4096, 5000),
+    ] {
+        let path = format!("/trunc-{initial}-{target}");
+        let mut f = fs.create(&path).await.unwrap();
+        let mut expected = vec![b'A'; initial];
+        f.write(&expected).await.unwrap();
+        f.flush().await.unwrap();
+        assert_eq!(f.set_size_winfsp(target, false).await.unwrap(), target);
+        assert_eq!(
+            f.set_size_winfsp(target.next_multiple_of(4096), true)
+                .await
+                .unwrap(),
+            target
+        );
+        f.close().await.unwrap();
+        let mut reopened = fs.open(&path, OpenFlags::read_only()).await.unwrap();
+        let actual = verify.stat(reopened.inode()).await.unwrap().unwrap().size;
+        assert_eq!(actual, target);
+        let mut out = vec![0xff; initial.max(target as usize) + 4096];
+        let n = reopened.read_at(&mut out, 0).await.unwrap();
+        expected.resize(target as usize, 0);
+        assert_eq!(n, expected.len());
+        assert_eq!(&out[..n], &expected);
+        reopened.close().await.unwrap();
+        eprintln!("initial={initial} target={target} Redis={actual} reopened={n}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a local Redis 7+ binary, only uses private temporary sockets"]
+async fn redis_report_winfsp_case_aliases() {
+    use crate::{
+        chunk::{layout::ChunkLayout, store::InMemoryBlockStore},
+        fs::{CallerIdentity, FileSystem, FileSystemConfig, OpenFlags},
+    };
+    let db = tempfile::tempdir().unwrap();
+    let server = Server::start(db.path(), 1).await;
+    let verify = server.connect().await;
+    let blocks = Arc::new(InMemoryBlockStore::new());
+    let build = |client| {
+        FileSystem::from_components(
+            ChunkLayout::default(),
+            blocks.clone(),
+            client,
+            FileSystemConfig::default().with_caller(CallerIdentity::root()),
+        )
+        .unwrap()
+    };
+    let posix = build(test_client(&server, false).await);
+    posix.mkdir("/Mixed").await.unwrap();
+    let mut f = posix.create("/Mixed/Case.txt").await.unwrap();
+    f.write(b"AAA").await.unwrap();
+    let ino = f.inode();
+    f.close().await.unwrap();
+    assert!(!posix.exists("/mixed/CASE.TXT").await);
+    let win = build(test_client(&server, true).await);
+    let path = win.winfsp_path("/mixed/case.txt".into()).await.unwrap();
+    assert_eq!(path, "/Mixed/Case.txt");
+    assert!(
+        matches!(win.create(&path).await,Err(err) if err.kind()==std::io::ErrorKind::AlreadyExists)
+    );
+    let mut f = win.open(&path, OpenFlags::read_write()).await.unwrap();
+    assert_eq!(f.inode(), ino);
+    f.write(b"BBB").await.unwrap();
+    f.close().await.unwrap();
+    let dir = verify
+        .lookup(verify.root_ino(), "Mixed")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(verify.readdir(dir).await.unwrap().len(), 1);
+    for name in ["Case.txt", "case.txt", "CASE.TXT"] {
+        let path = win.winfsp_path(format!("/MIXED/{name}")).await.unwrap();
+        let mut file = win.open(&path, OpenFlags::read_only()).await.unwrap();
+        let mut buf = [0; 3];
+        assert_eq!(file.read_at(&mut buf, 0).await.unwrap(), 3);
+        assert_eq!(&buf, b"BBB");
+        file.close().await.unwrap();
+    }
+    verify.create_file(dir, "case.txt".into()).await.unwrap();
+    assert_eq!(
+        win.winfsp_path("/Mixed/CASE.TXT".into())
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        win.winfsp_path("/Mixed/Case.txt".into()).await.unwrap(),
+        "/Mixed/Case.txt"
+    );
+}
+
 async fn pending(store: &RedisMetaStore) -> (usize, usize) {
     let mut conn = store.conn.clone();
     redis::pipe()
@@ -153,7 +330,7 @@ async fn redis_trash_gc_restart() {
     let start = Utc::now();
     let week = Duration::days(7);
     let cfg = BlockGcConfig {
-        batch_size: 97,
+        batch_size: 401,
         ..Default::default()
     };
     let records = {

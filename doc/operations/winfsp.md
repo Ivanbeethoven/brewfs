@@ -6,6 +6,11 @@
 > 2026-12-15 更新：补充 5.3 单客户端远端上传完成窗口复测（修正「服务端约 100 MB/s 上限」的旧结论），并交叉引用上传监控/异步取消与常驻服务文档。
 > 文件删除默认保留 7 天。配置、恢复与旧记录迁移见[回收站与自动回收](trash-gc.md)。
 
+在一次性测试卷上可运行 `deploy/winfsp/test-file-operations.ps1 -Root Z:\`，验证
+7 组 `SetLength`、重开读取、子目录和文件的 `Get-Acl`。开启大小写兼容时再加
+`-CheckCaseAliases`。脚本创建独立临时目录，退出时删除自己的测试文件和空目录，
+测试文件会遵循卷的回收站策略。
+
 ## 1. 架构结论
 
 BrewFS 没有中心化的服务端进程。它的部署模型是：
@@ -55,8 +60,15 @@ Linux 默认构建（`default = fuse-io-uring-runtime + gateway-s3 + gateway-web
   `get_security_by_name / open / create / cleanup / close / flush / get_file_info / read /
   write / set_file_size / set_basic_info / set_delete / rename / read_directory /
   get_volume_info / overwrite` 等；
-- 卷参数：`filesystem_name("BrewFS")`、`unicode_on_disk`、`case_sensitive_search(true)`、
-  `case_preserved_names(true)`、关闭 ACL/重解析点/命名流；
+- 卷参数保留原始文件名，默认区分大小写。可在启动挂载进程前设置
+  `BREWFS_WINFSP_CASE_INSENSITIVE=1`，开启 ASCII 字母大小写兼容。已有精确拼写优先，
+  找不到时查找同目录唯一匹配项。若存在多个候选，则拒绝有歧义的名称。
+  该选项需要额外元数据查询，不能约束其他客户端并发创建大小写不同的名称。
+  POSIX 客户端写入的卷建议保持默认值。
+- 目录快照和 inode 属性采用固定有效期，持续轮询不再延长负缓存。
+  WinFsp 客户端的 `BREWFS_META_CACHE_TTL_MS` 默认 5000。内核属性缓存另外计时。
+  缩短有效期会增加 Redis 查询次数。
+- 卷不持久化 Windows ACL、重解析点或命名流。
 - 每个打开的句柄保存 `WinFile<S>`：路径、inode、`DirBuffer`、是否目录、
   `delete_on_close` 标志、以及一个真正的 BrewFS `File` 句柄（读写直接走它的 `read_at` /
   `write_at`，避免每次按路径重开）；
@@ -214,7 +226,8 @@ PUT 真正完成的窗口。远端窗口取 nginx access log 的 PUT 时间与 R
 - 只支持 `volume_format=flat`；workspace/packed 卷暂未在 Windows 暴露；
 - 目录枚举对每个子项执行一次 `lstat` 以填充 WinFsp `FileInfo`（保证大小/时间正确），
   超大目录首屏会慢一些（可后续用 readdir+ 批量属性优化）；
-- `set_basic_info` 仅处理时间与只读属性，ACL/安全描述符返回空描述符；
+- `set_basic_info` 仅处理时间与只读属性。按名称和句柄查询安全描述符会返回反映挂载角色的合成 DACL，
+  实际操作仍受角色与 VFS 权限检查。修改 Windows ACL 会返回不支持。
 - `get_stream_info` 返回空；命名流/重解析点/硬链接未实现（与 WinFsp 卷参数一致关闭）；
 - Windows 客户端控制平面（Unix socket）未实现，Windows 侧的 `brewfs gc/info` 管理命令暂不可用；
 - Windows 多客户端并发读写已验证（见 5.1 与 `winfsp-concurrency.md`）；Windows 与 Linux 同时挂载同一卷的跨平台并发锁/缓存一致性专项测试未做；

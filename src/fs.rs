@@ -954,6 +954,54 @@ where
         result
     }
 
+    /// Resolve the actual spelling used by the store before keeping a handle
+    /// path for rename, delete and cancellation. Exact POSIX names win. Never
+    /// choose an arbitrary alias when a mixed-client directory is ambiguous.
+    #[cfg(any(test, all(feature = "winfsp", windows)))]
+    pub(crate) async fn winfsp_path(&self, path: String) -> io::Result<String> {
+        if !self.meta_layer().options().case_insensitive || path == "/" {
+            return Ok(path);
+        }
+        let store = self.meta_layer().store();
+        let mut parent = self.meta_layer().root_ino();
+        let mut canonical = String::new();
+        let mut parts = path.split('/').filter(|part| !part.is_empty()).peekable();
+        while let Some(name) = parts.next() {
+            canonical.push('/');
+            if let Some(ino) = store
+                .lookup(parent, name)
+                .await
+                .map_err(|e| meta_error_to_io(&path, e))?
+            {
+                canonical.push_str(name);
+                parent = ino;
+                continue;
+            }
+            let entries = store
+                .readdir(parent)
+                .await
+                .map_err(|e| meta_error_to_io(&path, e))?;
+            let mut matches = entries
+                .into_iter()
+                .filter(|entry| entry.name.eq_ignore_ascii_case(name));
+            let Some(entry) = matches.next() else {
+                if parts.peek().is_some() {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, path.clone()));
+                }
+                canonical.push_str(name);
+                break;
+            };
+            if matches.next().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "ambiguous case-insensitive name",
+                ));
+            }
+            canonical.push_str(&entry.name);
+            parent = entry.ino;
+        }
+        Ok(canonical)
+    }
     /// Create a new file (O_CREAT | O_EXCL).
     pub async fn create(&self, path: &str) -> io::Result<File<S, M>> {
         self.open(path, OpenFlags::create_new()).await

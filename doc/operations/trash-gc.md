@@ -43,6 +43,7 @@ brewfs-winfsp trash restore --mount Z: --ino 42
 
 ```sh
 cargo test --lib redis_trash_gc_restart -- --ignored --nocapture
+cargo test --lib redis_report -- --ignored --nocapture
 ```
 
-测试自行创建临时 Unix 套接字、AOF 目录和本地块文件，不读取外部 Redis 连接地址。10 个客户端创建单切片文件并发删除，恢复一个文件后留下 1,915 条回收站记录和 4 个活文件。测试在清理中途及完成后分别重启独立的 Redis 进程，检查两个并发 GC 的清理结果、持久化队列和活文件 SHA-256。输出的 `MEMORY USAGE` 合计仅涵盖该样本的回收索引、inode、扩展属性、切片和版本键。
+测试自行创建临时 Unix 套接字、AOF 目录和本地块文件，不读取外部 Redis 连接地址。10 个客户端创建单切片文件并发删除，恢复一个文件后留下 9,080 条回收站记录和 4 个活文件。测试在清理中途及完成后分别重启独立的 Redis 进程，检查两个并发 GC 的清理结果、持久化队列和活文件 SHA-256。第二条命令额外验证持续轮询下的跨客户端可见性、WinFsp 文件接口的 EOF 和大小写兼容，不需要 Windows 驱动。输出的 `MEMORY USAGE` 合计仅涵盖该样本的回收索引、inode、扩展属性、切片和版本键。
