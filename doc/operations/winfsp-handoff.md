@@ -4,8 +4,8 @@
 仓库：`https://github.com/Ivanbeethoven/brewfs`  
 分支：`feature/winfsp`（不要合并到 `main`，除非需求方明确要求）  
 PR：[Ivanbeethoven/brewfs#46](https://github.com/Ivanbeethoven/brewfs/pull/46)（当前状态以 GitHub 为准，尚未合并）  
-代码状态：最新代码提交为 `fbfa0fc`；本文档提交后以 `git log --oneline -3` 为准。  
-CI 状态：通过（见第 6 节，CI 针对当前代码状态；之后只追加了文档）。
+代码状态：本地工作树已完成 G1–G4（上传监控/异步取消/常驻服务/文档修正）与 G5 复现压测；本轮提交与推送待 lead 确认，以 `git log --oneline -3` 为准。
+CI 状态：交接前门禁通过（见第 6 节）；本轮改动的最终 CI/提交状态以 lead 记录为准。
 
 ---
 
@@ -59,6 +59,10 @@ Redis（中央元数据，测试端口 16379）
   - 能力位：READ=1，WRITE=2，CREATE=4，DELETE=8，RENAME=16，ALL=31。
 - `src/bin/brewfs-winfsp.rs`
   - Windows 挂载 CLI：`brewfs-winfsp mount <drive-or-dir> ...`。
+  - 2026-12-15 新增 `status [--watch] [--json]` 与 `cancel --ino/--path` 子命令（上传监控/取消，
+    见 `winfsp-upload-monitor.md`）；`service` 常驻服务与 `deploy/winfsp/register-service.ps1` /
+    `unregister-service.ps1` 已落地并实测（类名 `brewfs`，Startup 自启，当前实例 PID 28152），
+    见 `winfsp-service.md`。
 - `build.rs` / `Cargo.toml`
   - `winfsp` feature（依赖 `winfsp` 0.13.2、`winfsp-sys` 0.12.1）。
   - Windows 链接使用 `/DELAYLOAD:winfsp-x64.dll`。
@@ -130,6 +134,8 @@ Redis（中央元数据，测试端口 16379）
 - `central-cache.md`：中央 S3 缓存设计、SigV4 注意点、RustFS 实测、缓存失效。
 - `winfsp-concurrency.md`：Windows 多客户端并发测试细节与结果。
 - `winfsp-upload-scaling.md`：多用户上传扩展（N=1/2/4/8）、性能瓶颈与缓存失效验证。
+- `winfsp-upload-monitor.md`：上传监控（每文件快照、控制通道、`status`）、异步取消语义与验收（2026-12-15 新增；实现细节以最终代码为准）。
+- `winfsp-service.md`：常驻服务（`service` 子命令、Launcher 注册、自启、崩溃恢复与残留挂载点清理；2026-12-15 新增；实现细节以最终代码为准）。
 - `winfsp-handoff.md`：本文档。
 
 ---
@@ -156,6 +162,7 @@ Redis（中央元数据，测试端口 16379）
   - `brewfs-data` + Redis DB5：完整 17,683 文件数据集和两次全量复制目标
   - `brewfs-shared` + Redis DB6：RBAC、认证、并发读写测试数据
   - `brewfs-scale-20261215` + Redis DB7：8 用户并发上传扩展测试卷（独立新缓存 namespace）
+  - `brewfs-manual-20261215-1322` + Redis DB8：当前常驻服务卷（挂载 `C:\Users\Lenovo\Desktop\BrewFS-Test`；P0/P1/service 测试数据）
 - 测试服务脚本（未提交到仓库）位于：
   `C:\Users\Lenovo\Documents\deepseek-harness\default-workspace\`
   - `winfsp-redis.sh`
@@ -185,7 +192,7 @@ Redis（中央元数据，测试端口 16379）
   - `run-brewfs-ci.sh`
   - `run-extra-ci.sh`
 
-> 这些测试脚本是交接时的工作区辅助文件，尚未提交到 Git 仓库；如果后续要继续用它们，建议整理后放入仓库（例如 `tools/winfsp-test/`）。
+> 这些测试脚本是交接时的工作区辅助文件，尚未提交到 Git 仓库；如果后续要继续用它们，建议整理后放入仓库（例如 `tools/winfsp-test/`）。本轮 G5 复现脚本/报告（`g5-repro.ps1`、`g5-audit.sh`、`g5-repro-report.md`）与 `_scratch/service-test.txt`、`_scratch/p1run-*` 等也在工作区，尚未入库。
 
 ### 3.2 Windows 侧
 
@@ -200,7 +207,10 @@ Redis（中央元数据，测试端口 16379）
   - 并发测试结果：`D:\concurrent-read-result.txt`、`D:\hash-*.txt`
   - 8 用户上传测试源：`D:\winfsp-scale-src\client1..8`；源哈希 `D:\scale-hash-src1..8.txt`
   - 上传测试结果：`D:\winfsp-scale-results\scale-*.json`、`wslmon-*.csv`、`winmon-*.csv`、`robocopy-*.log`
-- 当前状态：所有 Windows 测试挂载已停止；所有盘符已释放。测试数据仍保留在 RustFS/Redis 中。
+- 当前状态（2026-12-15 晚）：已注册并运行常驻服务 `brewfs\default`（PID **28152**，Session 0），
+  挂载 `C:\Users\Lenovo\Desktop\BrewFS-Test`（卷 `brewfs-manual-20261215-1322`/DB8）；Startup 条目
+  `BrewFS WinFsp.cmd` 已就位；旧测试盘符已释放；测试数据保留在 RustFS/Redis 中。注册/Startup/
+  日志/切换卷见 `winfsp-service.md`。
 
 ### 3.3 构建环境（Windows）
 
@@ -341,13 +351,35 @@ brewfs-winfsp.exe mount Y: ...
   独立或清空，`purge.sh` 兜底；flat 卷切片 ID 在重建时可能从头开始，不能复用旧 bucket/access key
   且不清缓存。
 - 大文件对照（8 个客户端各 1 GiB 随机文件，nginx 路径）：客户端可见 robocopy 仅 7.57 s，但
-  远程 PUT 持续 86.04 s（1,709 个 PUT 在客户端返回后完成），端到端持久吞吐 **95.2 MB/s**。
-  客户端可见的 1 GiB/s 级速度主要是写回缓冲，不能作为持久上传能力依据。
+  远程 PUT 持续 86.04 s（1,709 个 PUT 在客户端返回后完成），**该 8 客户端争用 + 排空场景**的
+  端到端持久聚合吞吐为 **95.2 MB/s**（≈95.2 MiB/s；源文件为刚生成的硬链接，处于页缓存热
+  状态）。客户端可见的 1 GiB/s 级速度主要是写回缓冲，不能作为持久上传能力依据；95.2 MB/s
+  不是单客户端或服务端固定上限。
+- 单客户端复测（2026-12-15 补充，经 nginx 9002 → RustFS 1.0.7）：1 GiB 单文件远端 PUT 完成
+  窗口 13:24:01.094→13:24:03.153（2.059 s，257 PUT / 514 对象 / 1,073,907,975 B，≈521.5 MB/s）；
+  100 个小文件整批（`batch2`）客户端可见 0.523 s、远端窗口 0.343 s（100 PUT / 189 对象 /
+  51,612,902 B，≈150.5 MB/s），哈希 100/100 一致；首次手动复制 99 个小文件窗口 0.642 s
+  （≈80.3 MB/s；原计划 100 个，`small-001.bin` 未落地，属已记录的偶发复制丢文件现象）。
+  **「服务端约 100 MB/s 上限」不成立**；完整条件与口径见 `winfsp-upload-scaling.md` 第 11 节。
 - 直连 RustFS 对照（小文件 N=8，源页缓存已热）：26.78 s / 66.8 MB/s，与经 nginx 的
   27.92–28.01 s / 63.9–64.1 MB/s 基本一致。**上传路径不需要中央读缓存**；若多客户端共享冷数据
   读多，再保留 nginx 读缓存。直连可去掉缓存失效复杂度，但仍需按卷使用新 bucket/access key 和
   独立 `cache.root`。
 - 详细方法、资源数据、原始诊断与后续建议见 `doc/operations/winfsp-upload-scaling.md`。
+
+### 5.7 最终交付状态（G1–G5，2026-12-15 晚）
+
+| 目标 | 最终状态 | 关键证据 |
+|---|---|---|
+| **G1 上传可观测** | ✅ 完成 | 每文件快照 + 命名管道控制面 + `status [--watch] [--json]`/`--json` NDJSON + `cancel`；p0run-2：客户端 0.429/1.578 s、远端窗口 2.478 s、`all_done_at_ms` 仅晚 **+33 ms**（≤1 s）；控制管道 233 竞态根因定位并修复（写完响应不 `disconnect()`），service 实例 `status --pid` 20/20；见 `winfsp-upload-monitor.md` 8.6–8.7。 |
+| **G2 异步取消** | ✅ 完成（默认 `UploadBeforeCommit`；P2 待完善） | 两遍删除修复迟到 PUT：p1run-3 `slices_deleted=7 blocks_deleted=56 committed_chunks=16 coalesced_skipped=0 metadata_removed=true unlink=ok tasks_idle=true`；nginx DELETE 80（两遍各 40）、`put_slices_still_present=[]`、Redis/对象/暂存审计全清；幂等/已完成/不存在语义实测；重启不复活；p1run-1（delay 120ms）`slices_deleted=16 blocks_deleted=128`。**P2 `commit_before_upload` 跨客户端语义未做**。见 `winfsp-upload-monitor.md` 7、8.8。 |
+| **G3 常驻服务** | ✅ 完成 | `service` + `register-service.ps1`/`unregister-service.ps1` + Startup 自启 + `Recovery=1`（崩溃 0.42 s 恢复）+ 残留 junction 清理 + `status`；service-test：100 文件 0.518 s/0 哈希不一致；非提权启停成功；当前注册实例 PID 28152 运行中。**Task Scheduler 启动 0xD0000022 限制**已记录并改用 Startup；service 子进程不支持盘符。见 `winfsp-service.md` 8。 |
+| **G4 文档修正** | ✅ 完成 | 单客户端 1 GiB 远端 PUT 窗口 2.059 s（≈521.5 MB/s）；100 小文件 batch2 0.343 s（≈150.5 MB/s）；~95.2 MB/s 仅限 8 客户端争用+排空；历史数据保留；见 `winfsp-upload-scaling.md` 第 11 节、`winfsp.md` 5.3。 |
+| **G5 偶发复制丢文件** | ⚠️ 未复现，保留待查 | 30 批 / 3,000 文件：0 缺失、0 哈希不一致、0 元数据/对象/PUT 异常；历史唯一缺失（13:40 `small-001.bin`）为 create 阶段未落库（无 inode/c-key/slice/PUT/对象）；无法排除批量级/Explorer/冷状态丢失；工作区 `g5-repro-report.md`。 |
+
+**当前本机运行**：WinFsp 服务 `brewfs\default`（PID 28152，Session 0；挂载 `C:\Users\Lenovo\Desktop\BrewFS-Test`；卷 `brewfs-manual-20261215-1322`/DB8；Startup 条目 `BrewFS WinFsp.cmd`）——注册命令/状态见 `winfsp-service.md` 4.3、8.2。
+
+**明确遗留（非本期完成）**：P2 `commit_before_upload` 跨客户端可见性/缓存语义；Task Scheduler `0xD0000022` 根因；多用户/多实例 service、盘符 service 模式；G5 批量级/Explorer/冷状态复现；G5 报告尚未入库（工作区）。
 
 ---
 
@@ -368,7 +400,9 @@ cargo clippy --workspace                   exit=0
 
 另外按 `AGENTS.md` 执行了 compose 脚本语法/Shell 测试，全部 `rc=0`；当前 `rfuse3` 不是 workspace 成员，因此跳过 rfuse3 feature 检查。
 
-关键提交：
+> 以上为交接前门禁记录；本轮（监控/取消/服务化 + 文档）的最终 CI、提交与推送状态由 lead 补录，以 `git log --oneline -3` 与 PR #46 为准。
+
+交接前关键提交（本轮新增提交待补录）：
 
 ```
 fbfa0fc docs: clarify WinFsp+RustFS single-client benchmark variance
@@ -400,6 +434,26 @@ PR：`https://github.com/Ivanbeethoven/brewfs/pull/46`
    - 并发读目前覆盖 5,894 文件 / 625.6 MB；尚未做 17,683 文件全量并发冷/暖读和 TTL 长短对照。
 4. **Windows + Linux 同时挂载同一卷**
    - 多 Windows 客户端已验证；跨平台同时挂载的缓存一致性/锁行为未测。
+5. **偶发复制丢文件（G5）**
+   - 30 批 / 3,000 文件复测：0 缺失、0 哈希不一致、0 元数据/对象/PUT 异常；未复现。
+   - 历史唯一一次缺失（13:40 手动复制 100 小文件只落地 99 个，`small-001.bin`）为 **create 阶段
+     未落库**（无 inode/c-key/slice/PUT/对象分配），不是上传丢失。
+   - 无法排除批量级/Explorer 手工/冷状态/长时间运行等条件；保留待查；工作区 `g5-repro-report.md`
+     （未入库）记录了 30 批数据、复现脚本与后续方向。
+
+**新增：常驻服务/控制面实测限制（2026-12-15 晚）**
+
+- **Task Scheduler `0xD0000022`**：Task Scheduler 启动的进程（Limited、RunLevel Highest 管理员、
+  甚至 SYSTEM；前台 `mount` 或 `launchctl start` 服务）挂载全部报 `STATUS_ACCESS_DENIED
+  (0xD0000022)`；普通用户进程（`runas /trustlevel:0x20000`）与提权 shell 成功；whoami 各项一致，
+  根因未定位。当前用 Startup 文件夹 + 普通用户 token 规避。
+- **service 子进程不支持盘符**：session 0 下 `FspServiceContextCheck`/`DefineDosDevice` 失败
+  （`0xD0000022`）；仅目录挂载点。
+- **启动失败退避**：`with_start` 失败先 sleep 10 s 再返回错误；`Recovery=1` 约每 10 s 重试（修复前
+  坏配置曾 1–2 s 重启、`service.err.log` 2,532 行）。
+- **控制管道 233 已修复**：旧 `DisconnectNamedPipe` 丢弃未读响应；当前写完等客户端读/关（≤2 s），
+  不再调用 disconnect；service `status --pid` 20/20。
+- **P2 未做**：`commit_before_upload` 取消的跨客户端已读/缓存可见性仍待完善。
 
 **新增：小文件并发上传瓶颈（2026-12-15 扩展测试）**
 
@@ -410,8 +464,12 @@ PR：`https://github.com/Ivanbeethoven/brewfs/pull/46`
 - 后续优化方向：RustFS 写入/fsync 配置、磁盘与部署方式、N>8 扩展；测试细节和
   缓存失效验证见 `winfsp-upload-scaling.md`。
 - 大文件对照（8 × 1 GiB 随机文件）：客户端可见 robocopy 7.57 s；但远程 PUT 持续 86.04 s，
-  端到端持久吞吐约 95.2 MB/s，1,709 个 PUT 在客户端返回后完成。**大文件客户端可见时间主要
-  来自写回缓冲，不能当作持久上传指标**；需要 fsync/FlushFileBuffers 或等待后台 drain 的语义。
+  **该 8 客户端争用 + 排空场景**的端到端持久聚合吞吐约 95.2 MB/s，1,709 个 PUT 在客户端返回后
+  完成。**大文件客户端可见时间主要来自写回缓冲，不能当作持久上传指标**；需要
+  fsync/FlushFileBuffers 或等待后台 drain 的语义。
+- 结论修正（2026-12-15 单客户端复测）：单客户端 1 GiB 远端 PUT 窗口 2.059 s（≈521.5 MB/s），
+  100 小文件 `batch2` 远端窗口 0.343 s（≈150.5 MB/s）；不存在「服务端约 100 MB/s 上限」，
+  95.2 MB/s 仅适用于 8 客户端大文件争用 + 排空场景。详见 `winfsp-upload-scaling.md` 第 11 节。
 - 直连 RustFS（不经 nginx）小文件 N=8 源热缓存：26.78 s / 66.8 MB/s，与经 nginx 基本一致。
   上传不需要中央读缓存，直连是可行简化；读多共享场景再保留 nginx 缓存。
 
@@ -430,6 +488,11 @@ PR：`https://github.com/Ivanbeethoven/brewfs/pull/46`
 12. Windows 客户端控制平面（`brewfs gc/info` 等）和指标暴露。
 13. 缓存层统一签名或改用 S3 走 HTTPS 时的部署细节。
 
+> 说明：第 10 项（Windows 常驻服务）与第 12 项中的上传监控/本地上传控制通道**已完成**
+> （G1–G3），见 `winfsp-upload-monitor.md`（监控、控制通道 233 修复、P1 取消、P2 待完善）与
+> `winfsp-service.md`（`service`、Startup 自启、Recovery、残留清理、Task Scheduler 限制、当前
+> 注册实例 PID 28152）；本节其余内容保留交接时状态。
+
 ---
 
 ## 8. 交接操作清单
@@ -440,21 +503,28 @@ PR：`https://github.com/Ivanbeethoven/brewfs/pull/46`
 2. 在管理员 Windows 终端确认：
    - WSL 服务是否还在运行（9000 RustFS、9002 nginx、16379 Redis）；
    - 若无，运行工作区中的 `winfsp-redis.sh`、`rustfs-cache-start.sh`（注意这两个脚本会重置测试数据，运行前确认目标）。
-3. 确认 Git 状态干净：
+3. 确认 Git 状态与最新提交（当前工作树可能含本轮未提交改动；以 lead 提交为准）：
    ```bash
    cd ~/src/brewfs
    git status
    git log --oneline -5
    ```
-4. 如需重新构建 Windows 客户端，设置第 3.3 节构建环境后执行构建命令；构建前确保没有正在运行的 `brewfs-winfsp.exe` 占用 exe。
+4. 如需重新构建 Windows 客户端，设置第 3.3 节构建环境后执行构建命令；**当前有已注册的常驻服务
+   `brewfs\default`（PID 28152）占用 exe**：重建/替换 exe 前先 `launchctl stop brewfs default`
+   （或 `unregister-service.ps1`），避免文件占用或旧进程继续运行。
 5. 重新测试建议使用独立 bucket / Redis DB 和独立 `cache.root`，避免历史缓存污染：
-   - 当前测试卷为 `brewfs-data`（DB5）、`brewfs-shared`（DB6）与 `brewfs-scale-20261215`（DB7）；
+   - 当前测试卷为 `brewfs-data`（DB5）、`brewfs-shared`（DB6）、`brewfs-scale-20261215`（DB7），
+     以及当前常驻服务卷 `brewfs-manual-20261215-1322`（DB8）；
    - 测试前可清空 nginx 缓存（`clear-central-cache.sh`），并清空每个客户端的 `cache.root`。
    - 卷重建/复用 bucket 时遵守 `winfsp-upload-scaling.md` 第 7 节；不要在同一 bucket/access key 上
      直接重建 flat 卷而不清缓存。
 6. 不要直接修改/重启 RustFS 测试服务后仍使用旧 Redis DB/bucket 的缓存而不清缓存；这会导致读旧数据（已发现并记录在 `central-cache.md`）。
 7. 任何新提交继续在 `feature/winfsp` 上，先跑 CI（`run-brewfs-ci.sh` + `run-extra-ci.sh`），再推送并更新 PR。
 8. 如需合并，由需求方决定；当前 PR 处于打开状态，尚未合并 `main`。
+9. 上传监控/异步取消与常驻服务：见 `winfsp-upload-monitor.md` 与 `winfsp-service.md`；当前注册/
+   Startup 自启/切换卷/`Task Scheduler` 限制见 `winfsp-service.md` 4.3、5.3、6、8。
+10. 常驻服务重新登录自启验收：注销/重新登录，确认 Startup `BrewFS WinFsp.cmd` 触发
+    `launchctl start brewfs default` 并挂载；切换卷用 `unregister-service.ps1` → `register-service.ps1`。
 
 ### 测试服务清理（如需）
 
@@ -471,10 +541,12 @@ PR：`https://github.com/Ivanbeethoven/brewfs/pull/46`
 - 仓库：`https://github.com/Ivanbeethoven/brewfs`
 - PR：`https://github.com/Ivanbeethoven/brewfs/pull/46`
 - 分支：`feature/winfsp`
-- 代码入口：`src/winfsp/mod.rs`、`src/winfsp/setup.rs`、`src/winfsp/permission.rs`
-- 部署配置：`deploy/s3-cache/`、`deploy/winfsp/`
-- 设计/测试文档：`doc/operations/winfsp*.md`、`doc/operations/central-cache.md`、`doc/operations/multitenancy.md`（新增 `winfsp-upload-scaling.md`）
+- 代码入口：`src/winfsp/mod.rs`、`src/winfsp/setup.rs`、`src/winfsp/permission.rs`、`src/winfsp/service.rs`、`src/winfsp/monitor.rs`、`src/winfsp/control/`
+- 部署配置：`deploy/s3-cache/`、`deploy/winfsp/`（`users.yaml.example`、`register-service.ps1`、`unregister-service.ps1`）
+- 设计/测试文档：`doc/operations/winfsp*.md`、`doc/operations/central-cache.md`、`doc/operations/multitenancy.md`（含 `winfsp-upload-scaling.md`、`winfsp-upload-monitor.md`、`winfsp-service.md`）
 
-如果后续需要继续推进，优先考虑解决 `DirInfoTimeout` 大目录截断、优化小文件并发上传的磁盘 I/O
-瓶颈，并补全 17,683 文件并发读/冲突测试；生产部署前务必替换测试凭据、增加缓存节点高可用和
-Windows 服务化。
+如果后续需要继续推进，优先考虑：P2 `commit_before_upload` 跨客户端取消语义、Task Scheduler
+`0xD0000022` 根因、多用户/多实例 service 与盘符 service 模式、G5 批量/Explorer/冷状态复现、
+`DirInfoTimeout` 大目录截断、小文件并发上传 I/O 瓶颈与 17,683 文件并发读/冲突测试。服务化、
+监控与取消已落地（见 `winfsp-service.md`、`winfsp-upload-monitor.md`）；生产部署前务必替换测试
+凭据并增加缓存节点高可用。

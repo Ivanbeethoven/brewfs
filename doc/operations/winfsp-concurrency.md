@@ -96,3 +96,8 @@
   后续可改为整对象缓存。
 - 目录内核缓存 `DirInfoTimeout` 仍保持 0（非零会触发大目录截断，另见 `central-cache.md`）。
 - 多用户并发上传扩展（N=1/2/4/8）、瓶颈分析和缓存失效验证见 `winfsp-upload-scaling.md`。
+- 本页的 58.4 MB/s（3 客户端并发写）与 71.0 MB/s（4 客户端并发读）是特定并发数与工作负载下
+  的聚合值，不是单客户端或服务端固定上限。单客户端 1 GiB 远端 PUT 窗口实测 2.059 s
+  （≈521.5 MB/s），8 客户端 × 1 GiB 的 durable 聚合约 95.2 MB/s；详见
+  `winfsp-upload-scaling.md` 第 9、11 节。上传监控/异步取消与常驻服务分别见
+  `winfsp-upload-monitor.md`、`winfsp-service.md`。

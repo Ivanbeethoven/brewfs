@@ -3,6 +3,7 @@
 > 分支：`feature/winfsp`（**未合并到 main**，仅本地/实验分支）
 > 版本基线：`b5ca6bd`
 > 日期：2026-12-14
+> 2026-12-15 更新：补充 5.3 单客户端远端上传完成窗口复测（修正「服务端约 100 MB/s 上限」的旧结论），并交叉引用上传监控/异步取消与常驻服务文档。
 
 ## 1. 架构结论
 
@@ -61,7 +62,12 @@ Linux 默认构建（`default = fuse-io-uring-runtime + gateway-s3 + gateway-web
 - `src/winfsp/setup.rs`：从与 `brewfs mount` 相同的 `MountConfig` 构建后端（SQLx/Redis/etcd/TiKV
   元数据，local-fs/S3 对象存储），构造 `VFS` 与 `FileSystem`，再交给 WinFsp 挂载；
 - 挂载入口：`brewfs-winfsp mount Z: --data-backend local-fs --data-dir ... --meta-backend redis
-  --meta-url redis://...`，支持 `--config <yaml>`。
+  --meta-url redis://...`，支持 `--config <yaml>`；
+- 2026-12-15 新增 `brewfs-winfsp status [--watch] [--json]`、`brewfs-winfsp cancel --ino/--path`
+  子命令（上传监控与异步取消，见 `doc/operations/winfsp-upload-monitor.md`）；`service` 常驻服务
+  子命令已落地并实测（`src/winfsp/service.rs`，WinFsp 服务类名 `brewfs`，启动前清理残留挂载点；
+  Startup 自启、`Recovery=1`；当前注册实例 PID 28152）；注册/卸载脚本见
+  `deploy/winfsp/register-service.ps1`、`unregister-service.ps1`；详见 `doc/operations/winfsp-service.md`。
 
 ### 2.3 Windows 编译支持（`#[cfg]` 平台适配，不改 Linux 行为）
 
@@ -161,14 +167,46 @@ open/close、属性查询、robocopy 的 CreateFile/SetInformation 流程）以�
   新文件为 MISS、另一客户端再读为 HIT；两个 bucket 写入同一 key 不串缓存。详见
   `doc/operations/winfsp-upload-scaling.md`。
 - 大文件对照（8 个客户端各 1 GiB 随机文件，共 8 GiB）：客户端可见 robocopy 仅 7.57 s，但远程
-  PUT 持续 86.04 s，真实的端到端持久上传聚合约 **95.2 MB/s**；1,709 个 PUT 发生在客户端返回
-  之后。客户端可见的大文件吞吐主要来自写回缓冲，不能作为持久容量依据。
+  PUT 持续 86.04 s（1,709 个 PUT 发生在客户端返回之后），**该 8 客户端争用 + 排空场景**的
+  端到端 durable 聚合吞吐约 **95.2 MB/s**。客户端可见的大文件吞吐主要来自热页缓存与写回缓冲，
+  不能作为持久容量依据；95.2 MB/s 也不能写成单客户端或服务端固定上限（单客户端 1 GiB 实测
+  见 5.3）。2,060 次 PUT / 0 次 GET，上传不经过读缓存。
 - 直连 RustFS（绕过 nginx）小文件 N=8（源文件页缓存已热）：26.78 s / 66.8 MB/s，与经 nginx 的
   27.92–28.01 s / 63.9–64.1 MB/s 基本一致。上传路径不需要中央读缓存；读多客户端共享冷数据时
-  nginx 缓存仍有价值。大文件持久吞吐仍受服务端约 100 MB/s 磁盘/I/O 路径限制。
+  nginx 缓存仍有价值。小文件写入瓶颈集中在多客户端并发场景；单客户端 1 GiB 远端 PUT 完成
+  窗口实测 2.059 s（≈521.5 MB/s，见 5.3），不存在「服务端约 100 MB/s 上限」。
+
+### 5.3 单客户端远端上传完成窗口复测（2026-12-15）
+
+针对「服务端约 100 MB/s 上限」的旧表述，在单客户端上以 nginx 9002 → RustFS 1.0.7 复测远端
+PUT 真正完成的窗口。远端窗口取 nginx access log 的 PUT 时间与 RustFS 对象落盘 `mtime`
+（`upload-burst-window.py`），并等待 PUT 流静默；客户端可见的复制返回不等于远端完成。
+
+| 场景（单客户端） | 客户端可见 | 远端 PUT 完成窗口（对象 mtime） | PUT / 对象 / 对象字节 | 远端吞吐 |
+|---|---|---:|---:|---:|
+| 1 GiB 单文件 | 复制返回早于远端窗口结束（未记录精确值） | 13:24:01.094 → 13:24:03.153（**2.059 s**） | 257 / 514 / 1,073,907,975 B | **≈521.5 MB/s** |
+| 99 个小文件（首次手动复制） | — | 13:40:22.966 → 13:40:23.608（**0.642 s**） | 99 / 188 / 51,537,358 B | ≈80.3 MB/s |
+| 100 个小文件整批（`batch2`） | 0.523 s | 14:19:23.426 → 14:19:23.769（**0.343 s**） | 100 / 189 / 51,612,902 B | ≈150.5 MB/s |
+
+- **条件**：单客户端（桌面目录挂载）→ nginx 9002 → RustFS 1.0.7；上传窗口内为 PUT，不经过 nginx
+  读缓存（读回/校验在窗口之外）；源文件位于本机盘，页缓存冷热未单独控制（`batch2` 前源文件
+  已被多次读取；1 GiB 源未记录）。`upload-burst-window.py` 的 MB/s 按 `10^6 B/MB` 计；换算为
+  MiB/s 后 1 GiB ≈ 497 MiB/s、100 小文件 ≈ 143.5 MiB/s，结论不变。
+- **正确性**：1 GiB 副本回读 5.95 s，SHA-256
+  `E0E0C7CE934241D028438B51E27C8FFC1802FD76CE21F671935ADE8F58C7BDF7` 与源一致；`batch2`
+  100/100 文件哈希一致。
+- **结论**：单客户端不存在「服务端 ~100 MB/s 上限」；~95.2 MB/s 只是 8 客户端 × 1 GiB 并发
+  争用 + 排空场景的聚合 durable 吞吐（见 5.2）。首次手动复制 100 个小文件只落地 99 个
+  （`small-001.bin` 未创建，nginx 也只有 99 个 PUT）；单独补拷成功（客户端可见 0.012 s，远端
+  单对象落盘 14:08:25.114，1 PUT / 1 对象 / 75,544 B），属已记录的偶发复制丢文件现象，与吞吐
+  结论相互独立。
+- **数据来源**：2026-12-15 本机实测；完整条件、脚本与口径说明见
+  `doc/operations/winfsp-upload-scaling.md` 第 11 节。
 
 并发测试细节见 `doc/operations/winfsp-concurrency.md`；上传扩展与缓存失效见
-`doc/operations/winfsp-upload-scaling.md`；缓存与 RustFS 测试见 `doc/operations/central-cache.md`。
+`doc/operations/winfsp-upload-scaling.md`；缓存与 RustFS 测试见 `doc/operations/central-cache.md`；
+上传监控与异步取消见 `doc/operations/winfsp-upload-monitor.md`；常驻服务见
+`doc/operations/winfsp-service.md`；交接总览见 `doc/operations/winfsp-handoff.md`。
 
 ## 6. 已知限制 / 后续改进
 
@@ -190,7 +228,9 @@ open/close、属性查询、robocopy 的 CreateFile/SetInformation 流程）以�
   `doc/operations/multitenancy.md`。身份为进程级，每用户需独立挂载；
 - 中央 S3 读缓存与长 TTL 架构、部署与实测数据见 `doc/operations/central-cache.md` 与
   `deploy/s3-cache/`；
-- 发布版二进制包含完整 debuginfo（约 59 MB），可后续 strip。
+- 发布版二进制包含完整 debuginfo（约 59 MB），可后续 strip；
+- 上传监控/异步取消与常驻服务：设计与运维说明见 `doc/operations/winfsp-upload-monitor.md` 与
+  `doc/operations/winfsp-service.md`；实现细节以最终代码为准。
 
 ## 7. 复现步骤
 
