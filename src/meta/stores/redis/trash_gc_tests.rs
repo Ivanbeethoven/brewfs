@@ -183,7 +183,7 @@ async fn redis_report_winfsp_peer_truncate_regrow() {
         assert_eq!(empty.info().size(), 0);
         empty.close().await.unwrap();
         writer.write_winfsp(b"peer", 0, false, false).await.unwrap();
-        writer.flush().await.unwrap();
+        assert!(writer.flush_winfsp_cleanup().await.is_none());
         writer.close().await.unwrap();
         let mut reader = observer.open(&name, OpenFlags::read_only()).await.unwrap();
         let mut actual = [0; 5];
@@ -354,6 +354,115 @@ async fn make_client(
             ..Default::default()
         },
     )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local Redis 7+ binary, only uses private temporary sockets"]
+async fn redis_report_winfsp_cleanup_stalled_upload() {
+    use crate::{
+        chunk::{
+            layout::ChunkLayout,
+            store::{BlockKey, InMemoryBlockStore},
+        },
+        fs::{CallerIdentity, FileSystem, FileSystemConfig, OpenFlags},
+        vfs::{
+            cache::config::{CacheConfig, WriteBackMode},
+            fs::VFS,
+        },
+    };
+    use tokio::{
+        sync::Semaphore,
+        time::{Duration, timeout},
+    };
+
+    struct Paused {
+        blocks: InMemoryBlockStore,
+        gate: Semaphore,
+    }
+    #[async_trait::async_trait]
+    impl BlockStore for Paused {
+        async fn write_fresh_range(
+            &self,
+            key: BlockKey,
+            offset: u64,
+            data: &[u8],
+        ) -> anyhow::Result<u64> {
+            let _ready = self.gate.acquire().await?;
+            self.blocks.write_fresh_range(key, offset, data).await
+        }
+        async fn read_range(
+            &self,
+            key: BlockKey,
+            offset: u64,
+            out: &mut [u8],
+        ) -> anyhow::Result<()> {
+            self.blocks.read_range(key, offset, out).await
+        }
+        async fn delete_range(&self, key: BlockKey, n: u64) -> anyhow::Result<()> {
+            self.blocks.delete_range(key, n).await
+        }
+    }
+    let db = tempfile::tempdir().unwrap();
+    let server = Server::start(db.path(), 1).await;
+    let cache = tempfile::tempdir().unwrap();
+    for mib in [1, 4] {
+        let store = Arc::new(Paused {
+            blocks: InMemoryBlockStore::new(),
+            gate: Semaphore::new(0),
+        });
+        let mount = |client, role: &str| {
+            let vfs = VFS::with_meta_layer_with_cache_config(
+                ChunkLayout::default(),
+                store.clone(),
+                client,
+                Default::default(),
+                CacheConfig {
+                    cache_root: cache.path().join(format!("{role}-{mib}")),
+                    writeback_mode: WriteBackMode::UploadBeforeCommit,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            FileSystem::from_vfs(
+                vfs,
+                FileSystemConfig::default().with_caller(CallerIdentity::root()),
+            )
+        };
+        let owner = mount(test_client(&server, false).await, "owner");
+        let path = format!("/paused-{mib}");
+        let mut file = owner.create(&path).await.unwrap();
+        let data = (0..mib * 1024 * 1024)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            file.write_winfsp(&data, 0, false, false).await.unwrap().0,
+            data.len()
+        );
+        let pending = timeout(Duration::from_secs(1), file.flush_winfsp_cleanup())
+            .await
+            .expect("cleanup waited on the remote store")
+            .expect("publication must still be active");
+        let mut local = owner.open(&path, OpenFlags::read_only()).await.unwrap();
+        let mut bytes = vec![0; data.len()];
+        assert_eq!(
+            timeout(Duration::from_secs(2), local.read_at(&mut bytes, 0))
+                .await
+                .unwrap()
+                .unwrap(),
+            data.len()
+        );
+        assert!(bytes == data);
+        local.close().await.unwrap();
+        assert!(!pending.is_finished());
+        store.gate.add_permits(1);
+        timeout(Duration::from_secs(10), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        file.close().await.unwrap();
+        let peer = mount(test_client(&server, false).await, "peer");
+        assert!(peer.read_at(&path, 0, data.len()).await.unwrap() == data);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

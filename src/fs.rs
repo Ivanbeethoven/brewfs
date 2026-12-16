@@ -2197,6 +2197,32 @@ where
         self.vfs.flush(self.fh).await.map_err(io::Error::from)
     }
 
+    /// Give a healthy peer a chance to see this handle's writes before
+    /// Cleanup returns. Only time out the wait, never cancel publication or
+    /// drop the dirty state. Close must keep the file alive until it finishes.
+    #[cfg(any(test, all(windows, feature = "winfsp")))]
+    pub(crate) async fn flush_winfsp_cleanup(&self) -> Option<tokio::task::JoinHandle<()>> {
+        const WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+        let vfs = self.vfs.clone();
+        let (fh, ino) = (self.fh, self.inode);
+        let mut task = tokio::spawn(async move {
+            if let Err(error) = vfs.flush_dirty_handle_snapshot(fh).await {
+                tracing::warn!(ino, %error, "WinFsp cleanup upload failed");
+            }
+        });
+        match tokio::time::timeout(WAIT, &mut task).await {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => {
+                tracing::warn!(ino, %error, "WinFsp cleanup task failed");
+                None
+            }
+            Err(_) => {
+                tracing::debug!(ino, "WinFsp cleanup upload continues in background");
+                Some(task)
+            }
+        }
+    }
+
     /// Synchronize data or data plus metadata for this file handle.
     pub async fn fsync(&self, datasync: bool) -> io::Result<()> {
         self.vfs

@@ -249,6 +249,7 @@ where
     stream: Option<data::Stream>,
     writable: bool,
     stream_error: StdMutex<Option<ErrorKind>>,
+    pending_cleanup: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     attributes: AtomicU32,
     handle: StdMutex<Option<crate::fs::File<S, dyn MetaStore>>>,
 }
@@ -326,7 +327,25 @@ where
     // the diagnostic even when the application did not request Flush.
     fn close_handle(&self, context: &WinFile<S>) {
         if let Some(mut file) = context.handle.lock().expect("handle lock").take() {
-            if context.stream.is_none()
+            if let Some(upload) = context.pending_cleanup.lock().expect("cleanup lock").take() {
+                let ino = context.ino;
+                // The handle is still registered while publication is pending.
+                // Running a second synchronous flush here defeats the Cleanup
+                // deadline and can tie up all WinFsp dispatcher threads.
+                self.runtime.spawn(async move {
+                    if let Err(error) = upload.await {
+                        tracing::warn!(ino, %error, "WinFsp cleanup task failed");
+                    }
+                    if let Err(error) = file.close().await {
+                        tracing::warn!(ino, %error, "WinFsp deferred close failed");
+                    }
+                });
+                return;
+            }
+            // A reader must not wait for another handle's upload.
+            if context.writable
+                && context.stream.is_none()
+                && !self.fs.upload_cancelled(context.ino)
                 && let Err(error) = self.block(file.flush())
             {
                 tracing::warn!(ino=context.ino,%error,"WinFsp final flush failed");
@@ -524,6 +543,7 @@ where
             stream,
             writable,
             stream_error: StdMutex::new(None),
+            pending_cleanup: StdMutex::new(None),
             attributes: AtomicU32::new(attrs),
             dir_buffer: DirBuffer::new(),
             delete_on_close: AtomicBool::new(false),
@@ -663,9 +683,11 @@ where
             && context.stream.is_none()
             && !self.fs.upload_cancelled(context.ino)
             && let Some(file) = context.handle.lock().expect("handle lock").as_ref()
-            && let Err(error) = self.block(file.flush())
         {
-            tracing::warn!(ino = context.ino, %error, "WinFsp cleanup flush failed");
+            let mut pending = context.pending_cleanup.lock().expect("cleanup lock");
+            if pending.is_none() {
+                *pending = self.block(file.flush_winfsp_cleanup());
+            }
         }
         if should_delete {
             self.close_handle(context);
