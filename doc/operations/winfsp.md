@@ -9,7 +9,49 @@
 在一次性测试卷上可运行 `deploy/winfsp/test-file-operations.ps1 -Root Z:\`，验证
 7 组 `SetLength`、重开读取、子目录和文件的 `Get-Acl`。开启大小写兼容时再加
 `-CheckCaseAliases`。脚本创建独立临时目录，退出时删除自己的测试文件和空目录，
-测试文件会遵循卷的回收站策略。
+测试文件会遵循卷的回收站策略。脚本也会检查文件和目录的隐藏、系统属性，以及跨 EOF 写入后空洞读零。
+
+### Windows 验收
+
+请使用专用测试卷。下面的示例假定两个挂载指向同一个 Redis 命名空间和对象前缀，
+分别使用独立的本地缓存目录。启动挂载进程前设置 `BREWFS_WINFSP_NAMED_STREAMS=1`。
+只测一个挂载时可省略 `-PeerRoot`，未开启命名流时省略 `-CheckStreams`。
+
+```powershell
+.\deploy\winfsp\test-file-operations.ps1 -Root Z:\ -PeerRoot Y:\ -VisibilityTimeoutMs 2000 -CheckStreams -CheckConcurrentWrites
+```
+
+`-CheckConcurrentWrites` 使用 40 个独立句柄并发写入 8 KiB 区间，再重开核对全部字节。
+`-PeerRoot` 先预热对端目录，测量创建和删除的可见延迟。交换盘符重复执行可检查反方向。
+超时是测试阈值，各层缓存独立计时。必要时对照两端进程启动时间、挂载日志中的内核缓存配置、
+`brewfs-winfsp status --json` 和客户端 TTL。
+
+**升级共享卷时，请更新所有写客户端**。旧客户端刷新时间戳时会一并提交本地文件长度，
+可能覆盖另一个客户端已提交的更长文件。Redis 新客户端由切片提交原子扩展长度，
+随后仅刷新时间戳。Redis 修改 inode 属性时会比较原记录，并发冲突时重读重试，最多尝试 32 次。
+显式截断仍按指定大小执行。针对不重叠区间的写入测试不涵盖多客户端同时截断、追加或写同一字节。
+
+Linux 下的隔离回归需要 Redis 7+ 可执行文件，进程使用临时 Unix socket。
+`redis_report` 覆盖独立客户端、同文件并发写入、流与属性、恢复、EOF、大小写和上传最终失败。
+最后一项使用始终报错的块存储，写入 4 MiB 并检查 flush、close、Redis 大小及
+`failed-uploads/*.ubc` 净荷哈希。不需要中断对象存储或代理。WinFsp 的 Close 和 Cleanup
+回调没有错误返回值，应用需要调用 Flush 才能直接收到写回错误。恢复副本含明文，应限制缓存目录访问。
+
+```sh
+BREWFS_TEST_REDIS_BIN="$(command -v redis-server)" cargo test --lib redis_report -- --ignored --nocapture
+BREWFS_TEST_REDIS_BIN="$(command -v redis-server)" cargo test --lib redis_trash_gc_restart -- --ignored --nocapture
+```
+
+### Windows 分发说明
+
+WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos
+
+<https://github.com/winfsp/winfsp>
+
+发布前核对 [WinFsp 2.1 许可证](https://github.com/winfsp/winfsp/blob/v2.1/License.txt)。
+FLOSS 例外要求符合开放许可条件、在用户界面及面向用户的文档中保留署名和仓库链接，
+并禁止与专有软件链接或一起分发。该例外允许分发未经修改的官方安装程序。
+其他分发方式需由发布方确认相应授权。BrewFS 的帮助信息和本文档提供署名，不代表取得商业授权。
 
 ## 1. 架构结论
 
@@ -65,10 +107,19 @@ Linux 默认构建（`default = fuse-io-uring-runtime + gateway-s3 + gateway-web
   找不到时查找同目录唯一匹配项。若存在多个候选，则拒绝有歧义的名称。
   该选项需要额外元数据查询，不能约束其他客户端并发创建大小写不同的名称。
   POSIX 客户端写入的卷建议保持默认值。
-- 目录快照和 inode 属性采用固定有效期，持续轮询不再延长负缓存。
-  WinFsp 客户端的 `BREWFS_META_CACHE_TTL_MS` 默认 5000。内核属性缓存另外计时。
-  缩短有效期会增加 Redis 查询次数。
-- 卷不持久化 Windows ACL、重解析点或命名流。
+- WinFsp 在完整目录快照中找不到名字时回查元数据后端，目录、inode 和打开文件属性采用固定有效期。
+  `BREWFS_META_CACHE_TTL_MS` 默认 5000。需要更快感知其他客户端的改动时可试用 500，
+  再结合 Redis 负载调整。负查询、较短的缓存时间和 Windows 属性读取都会增加元数据请求。
+- 后端支持扩展属性时，隐藏和系统标志随 inode 存在 `system.brewfs.winattrs` 中。
+  Redis 目录枚举每 512 个 inode 批量查询。仅修改时间戳时保留现有标志。
+- Redis 可选小型命名数据流，默认关闭。挂载前设置 `BREWFS_WINFSP_NAMED_STREAMS=1` 后，
+  既有普通文件可使用 `file:stream` 或 `file:stream:$DATA`，例如 Zone.Identifier。
+  名称按 ASCII 忽略大小写。每个文件最多 16 个流，原始内容合计上限 64 KiB，
+  超限写入报错。数据和标识共同保存在 `system.brewfs.streams.v1` 中，修改时原子比较旧值，
+  失败重试。旧句柄不能修改删除后同名重建的流。流随主文件改名及回收站恢复，单独删除流立即生效。
+  目录流、单独改名流、独立流属性和大数据流不支持。所有读写端应使用一致配置。
+  备份工具需要保留扩展属性。启用后会增加 Redis 内存用量和流读写开销。
+- 卷不持久化 Windows ACL 或重解析点。
 - 每个打开的句柄保存 `WinFile<S>`：路径、inode、`DirBuffer`、是否目录、
   `delete_on_close` 标志、以及一个真正的 BrewFS `File` 句柄（读写直接走它的 `read_at` /
   `write_at`，避免每次按路径重开）；
@@ -226,17 +277,22 @@ PUT 真正完成的窗口。远端窗口取 nginx access log 的 PUT 时间与 R
 - 只支持 `volume_format=flat`；workspace/packed 卷暂未在 Windows 暴露；
 - 目录枚举对每个子项执行一次 `lstat` 以填充 WinFsp `FileInfo`（保证大小/时间正确），
   超大目录首屏会慢一些（可后续用 readdir+ 批量属性优化）；
-- `set_basic_info` 仅处理时间与只读属性。按名称和句柄查询安全描述符会返回反映挂载角色的合成 DACL，
+- `set_basic_info` 处理时间、只读、隐藏和系统属性。按名称和句柄查询安全描述符会返回反映挂载角色的合成 DACL，
   实际操作仍受角色与 VFS 权限检查。修改 Windows ACL 会返回不支持。
-- `get_stream_info` 返回空；命名流/重解析点/硬链接未实现（与 WinFsp 卷参数一致关闭）；
+- 重解析点和硬链接仍关闭。启用小型命名流后，`get_stream_info` 枚举主数据流和命名流。
+- [WinFsp 2.1 的驱动派发](https://github.com/winfsp/winfsp/blob/v2.1/src/sys/fsctl.c)
+  未实现 `FSCTL_SET_SPARSE`，BrewFS 无法直接为此控制码返回成功。
+  应用可以 seek 到 EOF 以后再写入，读取间隙返回零。依赖该控制码的程序仍会收到不支持错误，
+  逻辑空洞读零也不保证后端一定节省物理空间。
 - Windows 客户端控制平面（Unix socket）未实现，Windows 侧的 `brewfs gc/info` 管理命令暂不可用；
 - Windows 多客户端并发读写已验证（见 5.1 与 `winfsp-concurrency.md`）；Windows 与 Linux 同时挂载同一卷的跨平台并发锁/缓存一致性专项测试未做；
 - **WinFsp 内核属性缓存**：已实现并在 2026-12-15 管理员会话中验证（默认 `FileInfoTimeout=5s`、
-  `VolumeInfoTimeout=10s`、`SecurityTimeout=10s`，`DirInfoTimeout=0`；可用
+  `VolumeInfoTimeout=10s`、`SecurityTimeout=5s`，`DirInfoTimeout=0`；可用
   `BREWFS_WINFSP_*_TIMEOUT_MS` / `BREWFS_WINFSP_VPARAMS` 调整）。目录缓存
   （DirInfoTimeout ≠ 0）仍会触发大目录截断（QY70 只列 385 / 总 9,465 条），默认关闭；
-  元数据层 TTL 已另行放宽（`BREWFS_META_CACHE_TTL_MS` 默认 5 s、
-  `BREWFS_OPEN_FILE_CACHE_TTL_MS` 默认 30 s）；目录枚举已改为按完整目录大小预分配 DirBuffer；
+  未显式指定时，文件信息、安全信息和打开文件属性缓存分别取元数据 TTL 与 5 s、10 s、30 s 的较小值。
+  可用 `BREWFS_OPEN_FILE_CACHE_TTL_MS` 或挂载参数覆盖打开文件属性 TTL。
+  显式配置仍独立生效。历史性能数据使用当时的配置。
 - 多用户鉴权/权限：Windows 登录身份 + users.yaml 映射到 POSIX uid/gid/groups + 可选角色（RBAC
   能力）+ 可选 token，VFS 强制执行 POSIX 权限；详见 `doc/operations/winfsp-auth.md` 与
   `doc/operations/multitenancy.md`。身份为进程级，每用户需独立挂载；

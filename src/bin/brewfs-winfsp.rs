@@ -14,7 +14,8 @@ use brewfs::winfsp::control::cli::{
 #[command(
     name = "brewfs-winfsp",
     version,
-    about = "Mount a BrewFS volume on Windows through WinFsp"
+    about = "Mount a BrewFS volume on Windows through WinFsp",
+    after_help = "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos\nhttps://github.com/winfsp/winfsp"
 )]
 struct Cli {
     #[command(subcommand)]

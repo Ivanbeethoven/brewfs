@@ -47,16 +47,15 @@ BrewFS 的共享状态在 Linux 侧：元数据后端（Redis/PG/etcd/TiKV）与
 ### 2.2 元数据：中央 Redis + 客户端长 TTL
 
 - 元数据主库：Redis（内存型，天然是中央缓存/主存储）；SQL 类后端建议用 Redis 做元数据层，或至少把 TTL 调长；
-- 客户端 L1 元数据 TTL 默认提高：
+- Windows 客户端的元数据缓存默认如下
   - `BREWFS_META_CACHE_TTL_MS`（默认 `5000`）：inode/path 属性缓存 5 秒（原来是 Redis 后端默认 500ms）；
-  - `BREWFS_OPEN_FILE_CACHE_TTL_MS`（默认 `30000`，容量 `65536`）：已打开文件的只读属性缓存 30 秒；
+  - 只读打开文件属性缓存容量为 `65536`，未显式配置 `BREWFS_OPEN_FILE_CACHE_TTL_MS` 或挂载参数时，使用元数据 TTL 与 30 秒中的较小值，默认 5 秒。
   - Windows WinFsp 内核缓存：当前已启用**文件属性缓存**（`FileInfoTimeout=5s`、
-    `VolumeInfoTimeout=10s`、`SecurityTimeout=10s`；通过当前 `FSP_FSCTL_VOLUME_PARAMS` 布局和
+    `VolumeInfoTimeout=10s`、`SecurityTimeout=5s`；通过当前 `FSP_FSCTL_VOLUME_PARAMS` 布局和
     有效位设置），`DirInfoTimeout` 仍保持 0。实测 `DirInfoTimeout` 非零时大目录枚举会截断
     （WinFsp 缓存路径与当前 `read_directory` 适配器不兼容），详见 `winfsp.md`；
   - 与 Linux FUSE 的 `BREWFS_CACHE_TTL_MS` 保持同一套思路：读多写少可更长，协作编辑场景调短。
-- **一致性权衡**：多个客户端并发写同一文件时，其他客户端最多可能看到
-  `TTL` 时间内的旧属性/旧目录项（BrewFS 当前 `watch_invalidation=false`）。建议：
+- **一致性权衡**：多客户端写入后，旧属性与目录项的可见时间取决于客户端和内核的独立缓存（BrewFS 当前 `watch_invalidation=false`）。建议：
   - 文件服务/文档协作：保持 1–5 秒；
   - 备份、资料库、只读分发：可调到 30–60 秒；
   - 关键写后读场景：通过配置降低 TTL 或避免多个写客户端。

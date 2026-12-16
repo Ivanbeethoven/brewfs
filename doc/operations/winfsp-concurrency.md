@@ -1,5 +1,7 @@
 # Windows WinFsp 多客户端并发测试（2026-12-15）
 
+[WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos](https://github.com/winfsp/winfsp)
+
 ## 1. 环境
 
 - 服务端（WSL Linux）：Redis 8.0.5（16379）、RustFS 1.0.7（9000，源码构建）、

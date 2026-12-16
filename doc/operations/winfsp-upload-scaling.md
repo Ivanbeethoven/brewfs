@@ -1,5 +1,7 @@
 # Windows WinFsp 多客户端并发上传扩展测试（2026-12-15）
 
+[WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos](https://github.com/winfsp/winfsp)
+
 ## 1. 目标
 
 使用多个 Windows WinFsp 客户端（每个客户端一个独立用户、独立盘符、独立本地缓存）并发上传到
@@ -170,9 +172,8 @@
   需要强制刷新时重新挂载或清空该目录。
 - 普通上传（PUT）不写读缓存；新文件的 object key 属于新的 slice/block，不依赖读缓存失效。
 - 卷重建时使用新的 bucket 和独立的本地缓存目录。
-- 本地元数据缓存仍是 TTL 失效：`BREWFS_META_CACHE_TTL_MS=5000`、
-  `BREWFS_OPEN_FILE_CACHE_TTL_MS=30000`；没有事件推送失效。跨客户端新建文件/目录的可见性
-  最多受该 TTL 影响；上传到不同目录时不会与读数据缓存冲突。
+- 本节历史测试使用 `BREWFS_META_CACHE_TTL_MS=5000` 和 `BREWFS_OPEN_FILE_CACHE_TTL_MS=30000`。
+  目前默认两者均为 5000 ms。WinFsp 在目录快照中未命中时会查询后端，正缓存仍按各层 TTL 过期。
 
 ### 7.2 本次验证结果
 

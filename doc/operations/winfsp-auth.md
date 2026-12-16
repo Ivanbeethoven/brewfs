@@ -1,5 +1,7 @@
 # Windows WinFsp 多用户与权限（简单版）
 
+[WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos](https://github.com/winfsp/winfsp)
+
 > 日期：2026-12-14　分支：`feature/winfsp`
 > 目标：在不引入复杂认证系统的前提下，让多个 Windows 用户各自以独立的 BrewFS/POSIX 身份挂载同一个卷，并由 BrewFS 执行 POSIX 文件权限检查。
 

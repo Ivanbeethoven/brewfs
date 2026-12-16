@@ -1,5 +1,7 @@
 # BrewFS Windows WinFsp 工作交接文档
 
+[WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos](https://github.com/winfsp/winfsp)
+
 日期：2026-12-15  
 仓库：`https://github.com/Ivanbeethoven/brewfs`  
 分支：`feature/winfsp`（不要合并到 `main`，除非需求方明确要求）  
@@ -54,7 +56,7 @@ Redis（中央元数据，测试端口 16379）
 - `src/winfsp/setup.rs`
   - 读取 users.yaml 的 `users` 和 `roles`，解析角色权限。
   - `resolve_identity`：Windows 用户 → POSIX uid/gid/groups/capability；未知用户或错误 token 在挂载前失败。
-  - TTL 默认值：元数据 TTL 5000 ms、open-file cache 30000 ms、缓存容量 65536。
+  - 元数据 TTL 默认为 5000 ms。未显式配置时，打开文件缓存跟随元数据 TTL，上限 30000 ms，容量 65536。
 - `src/winfsp/permission.rs`
   - 能力位：READ=1，WRITE=2，CREATE=4，DELETE=8，RENAME=16，ALL=31。
 - `src/bin/brewfs-winfsp.rs`

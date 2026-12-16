@@ -4,7 +4,11 @@
 param(
     [Parameter(Mandatory)]
     [string]$Root,
-    [switch]$CheckCaseAliases
+    [switch]$CheckCaseAliases,
+    [switch]$CheckStreams,
+    [switch]$CheckConcurrentWrites,
+    [string]$PeerRoot,
+    [ValidateRange(1,60000)][int]$VisibilityTimeoutMs = 12000
 )
 $ErrorActionPreference = "Stop"
 $parent = Get-Item -LiteralPath $Root
@@ -55,6 +59,102 @@ try {
         if ([IO.File]::ReadAllText($upper) -ne "B" -or [IO.File]::ReadAllText($path) -ne "B" -or
             @(Get-ChildItem -LiteralPath $dir).Count -ne 1) { throw "Case aliases diverged" }
         Write-Output "PASS case-insensitive reopen and update"
+    }
+    foreach ($item in @($path, $dir)) {
+        $original = [IO.File]::GetAttributes($item)
+        $mask = [IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System
+        try {
+            [IO.File]::SetAttributes($item, ($original -bor $mask))
+            $actual = [IO.File]::GetAttributes($item)
+            $listed = Get-ChildItem -LiteralPath (Split-Path -Parent $item) -Force |
+                Where-Object { $_.Name -ceq [IO.Path]::GetFileName($item) }
+            if (($actual -band $mask) -ne $mask -or ($listed.Attributes -band $mask) -ne $mask) {
+                throw "Hidden/system attributes missing on $item"
+            }
+        } finally {
+            [IO.File]::SetAttributes($item, $original)
+        }
+        if ([IO.File]::GetAttributes($item) -band $mask) { throw "Attributes not cleared on $item" }
+    }
+    Write-Output "PASS hidden and system attributes on file and directory"
+
+    if ($CheckStreams) {
+        $before = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        Set-Content -LiteralPath $path -Stream BrewProbe -Encoding Ascii -Value "stream data" -NoNewline
+        if ((Get-Content -LiteralPath $path -Stream BrewProbe -Raw) -cne "stream data" -or
+            (Get-Item -LiteralPath $path -Stream BrewProbe).Length -ne 11) { throw "Named stream mismatch" }
+        Remove-Item -LiteralPath $path -Stream BrewProbe
+        if ((Get-Item -LiteralPath $path -Stream * | Where-Object Stream -eq "BrewProbe") -or
+            $before -ne (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash) {
+            throw "Deleting the stream changed the base file or did not remove the stream"
+        }
+        Write-Output "PASS named stream and unchanged primary file"
+    }
+    # Use ordinary writes past EOF. The WinFsp driver does not dispatch FSCTL_SET_SPARSE.
+    $handle = [IO.File]::Open($path, "Create", "Write", "None")
+    try {
+        $handle.Position = 1048583
+        $handle.WriteByte(90)
+        $handle.Flush()
+    } finally { $handle.Dispose() }
+    $hole = [IO.File]::ReadAllBytes($path)
+    if ($hole.Length -ne 1048584 -or $hole[-1] -ne 90 -or
+        [Array]::LastIndexOf($hole,[byte]0) -ne 1048582) { throw "Sparse size or tail mismatch" }
+    $hole[-1] = 0
+    if ([Convert]::ToBase64String($hole) -cne [Convert]::ToBase64String([byte[]]::new($hole.Length))) {
+        throw "Expected zero-filled sparse gap"
+    }
+    Write-Output "PASS seek past EOF, read hole and verify tail"
+
+    if ($CheckConcurrentWrites) {
+        [IO.File]::WriteAllBytes($path,[byte[]]::new(0))
+        $writers = @()
+        $pending = @()
+        $expected = [byte[]]::new(40*8192)
+        try {
+            for ($i = 39; $i -ge 0; $i--) {
+                $w = [IO.FileStream]::new($path,"Open","Write","ReadWrite",4096,$true)
+                $writers += $w
+                $w.Position = $i * 8192
+                $segment = [Text.Encoding]::ASCII.GetBytes(([string][char](65+$i)) * 8192)
+                $segment.CopyTo($expected,$i*8192)
+                $pending += $w.WriteAsync($segment,0,8192)
+            }
+            [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]$pending)
+            foreach ($w in $writers) { $w.Flush() }
+        } finally {
+            foreach ($w in $writers) { $w.Dispose() }
+        }
+        if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -cne [Convert]::ToBase64String($expected)) {
+            throw "Parallel writes changed or lost a range"
+        }
+        Write-Output "PASS 40 concurrent 8192-byte ranges"
+    }
+
+    if ($PeerRoot) {
+        $remoteDir = Join-Path (Get-Item -LiteralPath $PeerRoot).FullName ([IO.Path]::GetFileName($dir))
+        $remote = Join-Path $remoteDir "remote.txt"
+        $probe = Join-Path $dir "remote.txt"
+        function Assert-BrewFsVisibility([string]$Name,[bool]$Exists) {
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            while ([IO.File]::Exists($Name) -ne $Exists) {
+                if ($timer.ElapsedMilliseconds -gt $VisibilityTimeoutMs) {throw "Visibility timeout for $Name, expected $Exists"}
+                Start-Sleep -Milliseconds 20
+            }
+            Write-Output "PASS visibility $Exists in $($timer.ElapsedMilliseconds) ms"
+        }
+        Assert-BrewFsVisibility (Join-Path $remoteDir "Case.txt") $true
+        $null = Get-ChildItem -LiteralPath $remoteDir
+        Assert-BrewFsVisibility $remote $false
+        try {
+            [IO.File]::WriteAllText($probe,"peer")
+            Assert-BrewFsVisibility $remote $true
+            if ([IO.File]::ReadAllText($remote) -cne "peer") {throw "Wrong contents on peer"}
+            [IO.File]::Delete($probe)
+            Assert-BrewFsVisibility $remote $false
+        } finally {
+            if ([IO.File]::Exists($probe)) { [IO.File]::Delete($probe) }
+        }
     }
 } finally {
     if (Test-Path -LiteralPath $path -PathType Leaf) {

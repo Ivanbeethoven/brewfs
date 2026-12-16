@@ -1,5 +1,7 @@
 # BrewFS WinFsp 常驻服务（2026-12-15）
 
+[WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos](https://github.com/winfsp/winfsp)
+
 > 分支：`feature/winfsp`（不合入 main）
 > 日期：2026-12-15
 > 状态：**最终版（2026-12-15，按最终实现与实测更新）**。`brewfs-winfsp service`、WinFsp Launcher 注册、Startup 自启、`Recovery=1`、残留挂载点清理、`status` 查询与注册/卸载脚本均已落地并实测；本机已注册 `brewfs\default` 并运行（PID **28152**，Session 0）。剩余未决项（Task Scheduler `0xD0000022` 根因、多用户方案等）见第 12 节。

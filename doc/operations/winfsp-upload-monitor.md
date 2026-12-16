@@ -1,5 +1,7 @@
 # BrewFS WinFsp 上传监控与异步取消（2026-12-15）
 
+[WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos](https://github.com/winfsp/winfsp)
+
 > 分支：`feature/winfsp`（不合入 main）
 > 日期：2026-12-15
 > 状态：**2026-12-15 最终版（按最终实现与实测更新）**。P0（快照、控制通道、`status`/`cancel` CLI）已实现并实测（8.6）；P1 取消（默认 `UploadBeforeCommit`）已实现并完成验收（含两遍删除、幂等、重启不复活；第 7 节、8.8）；P2 `commit_before_upload` 的跨客户端可见性/缓存语义仍待完善（8.3）。控制管道 233 竞态已定位并修复（3.3、8.7）。
@@ -646,7 +648,7 @@ Recent finished:
   `coalesced_skipped` 并交给 GC/compaction，避免误删其他 ino 的数据；非合并切片直删。验收需用
   共享对象用例验证其他文件仍可读且哈希不变。
 - **跨客户端**：其他客户端可能已缓存旧属性/已读到已提交数据；元数据 TTL（默认 5 s）与
-  open-file cache（默认 30 s）决定陈旧窗口；无事件失效。`commit_before_upload` 下的跨客户端
+  打开文件属性缓存（默认 5 s）及内核各自的有效期决定陈旧窗口。`commit_before_upload` 下的跨客户端
   已读/已缓存可见性（短时读到已删数据或 MISS）属于 **P2 待完善**；读缓存失效按既有策略
   （新 bucket / access key / `purge.sh`），不会主动清其他客户端本地缓存。
 - **不产生悬挂 multipart**：中止在途上传通过 drop future 触发 `MultipartCleanupGuard` →
