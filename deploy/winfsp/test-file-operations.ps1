@@ -83,6 +83,24 @@ try {
         Set-Content -LiteralPath $path -Stream BrewProbe -Encoding Ascii -Value "stream data" -NoNewline
         if ((Get-Content -LiteralPath $path -Stream BrewProbe -Raw) -cne "stream data" -or
             (Get-Item -LiteralPath $path -Stream BrewProbe).Length -ne 11) { throw "Named stream mismatch" }
+        if ($PSVersionTable.PSVersion.Major -ge 7) {
+            $writeStream = Join-Path $PSScriptRoot 'write-stream.ps1'
+            $limit = [byte[]]::new(65536)
+            $limit[-1] = 73
+            & $writeStream -LiteralPath $path -Stream BrewProbe -Bytes $limit
+            foreach ($case in @(@('BrewProbe',70000),@('Second',1))) {
+                try {
+                    & $writeStream -LiteralPath $path -Stream $case[0] -Bytes ([byte[]]::new($case[1]))
+                    throw "Oversize named stream accepted"
+                } catch {
+                    if ($_.Exception.Message -ne 'BrewFS named streams exceed 65536 bytes') { throw }
+                }
+            }
+            if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($path + ':BrewProbe')) -cne
+                [Convert]::ToBase64String($limit)) { throw "Rejected write modified the stream" }
+            & $writeStream -LiteralPath $path -Stream BrewProbe -Bytes ([byte[]]@(65,66))
+            Write-Output "PASS named stream limit, rejected replacement, aggregate quota and shrink"
+        }
         Remove-Item -LiteralPath $path -Stream BrewProbe
         if ((Get-Item -LiteralPath $path -Stream * | Where-Object Stream -eq "BrewProbe") -or
             $before -ne (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash) {
