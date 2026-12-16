@@ -32,7 +32,9 @@ fn open_copy(path: &Path) -> Result<(BufReader<File>, Header, u64)> {
     ensure!(metadata.is_file(), "expected a regular file");
     let mut input = BufReader::new(file);
     let mut json = Vec::new();
-    let header_len = (&mut input).take(1024 * 1024).read_until(b'\n', &mut json)? as u64;
+    let header_len = (&mut input)
+        .take(1024 * 1024)
+        .read_until(b'\n', &mut json)? as u64;
     ensure!(json.last() == Some(&b'\n'), "missing or oversized header");
     let h: Header = serde_json::from_slice(&json)?;
     ensure!(h.version == 1, "unsupported backup version {}", h.version);

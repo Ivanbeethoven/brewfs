@@ -701,7 +701,11 @@ where
             return Ok(());
         }
         if context.stream.is_some()
-            && let Some(error) = context.stream_error.lock().expect("stream error lock").take()
+            && let Some(error) = context
+                .stream_error
+                .lock()
+                .expect("stream error lock")
+                .take()
         {
             return Err(fsp_from_io(error.into()));
         }
