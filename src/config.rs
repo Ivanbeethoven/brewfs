@@ -3634,7 +3634,7 @@ compact:
         assert_eq!(config.compact.min_slice_count, 7);
         assert_eq!(config.compact.min_fragment_ratio, 0.25);
         assert_eq!(config.compact.async_threshold, 64);
-        assert_eq!(config.compact.trash_retention_secs, Some(604_800));
+        assert_eq!(config.compact.trash_retention_secs, None);
         assert_eq!(config.compact.sync_threshold, 128);
         assert_eq!(config.compact.interval, std::time::Duration::from_secs(2));
         assert_eq!(config.compact.max_chunks_per_run, 32);

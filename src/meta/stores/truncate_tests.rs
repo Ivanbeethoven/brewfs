@@ -220,7 +220,15 @@ async fn assert_trash_gc<M: MetaStore + Send + Sync + 'static>(store: M) {
     use crate::meta::trash::{CONTROL_TRASH_XATTR_NAME, ControlTrashMetadata};
     let store = Arc::new(store);
     let blocks = Arc::new(RetryBlockStore::default());
-    let gc = BlockStoreGC::new(store.clone(), blocks.clone());
+    let week = chrono::Duration::days(7);
+    let weekly_gc = || {
+        BlockStoreGC::new(store.clone(), blocks.clone()).with_trash_policy(
+            CHUNK_SIZE,
+            Some(week.num_seconds() as u64),
+            false,
+        )
+    };
+    let gc = weekly_gc();
     let cfg = BlockGcConfig::default();
     let root = store.root_ino();
     let mut files = Vec::new();
@@ -271,7 +279,20 @@ async fn assert_trash_gc<M: MetaStore + Send + Sync + 'static>(store: M) {
     let deleted = chrono::DateTime::parse_from_rfc3339(&record.deleted_at)
         .unwrap()
         .to_utc();
-    let week = chrono::Duration::days(7);
+    // Without an explicit deadline even a very old deletion stays recoverable.
+    BlockStoreGC::new(store.clone(), blocks.clone())
+        .run_gc_cycle_at(&cfg, deleted + chrono::Duration::days(3650))
+        .await
+        .unwrap();
+    assert!(store.get_deleted_files().await.unwrap().contains(&ino));
+    assert_eq!(
+        store
+            .get_xattr(ino, CONTROL_TRASH_XATTR_NAME)
+            .await
+            .unwrap(),
+        Some(raw.clone())
+    );
+
     gc.run_gc_cycle_at(&cfg, deleted + week - chrono::Duration::nanoseconds(1))
         .await
         .unwrap();
@@ -319,8 +340,7 @@ async fn assert_trash_gc<M: MetaStore + Send + Sync + 'static>(store: M) {
     assert_ne!(raw, fresh);
     assert!(!store.claim_trash(ino, &raw).await.unwrap());
     gc.run_gc_cycle_at(&cfg, deleted - week).await.unwrap();
-    let guarded =
-        BlockStoreGC::new(store.clone(), blocks.clone()).with_trash_guard(Arc::new(|_| false));
+    let guarded = weekly_gc().with_trash_guard(Arc::new(|_| false));
     guarded.run_gc_cycle_at(&cfg, expiry).await.unwrap();
     assert!(store.stat(ino).await.unwrap().is_some());
     blocks.fail_deletes.store(true, Ordering::SeqCst);

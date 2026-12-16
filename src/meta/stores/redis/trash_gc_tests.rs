@@ -765,11 +765,13 @@ async fn redis_report_gc_scans_past_protected_pages() {
     let visits = Arc::new(AtomicUsize::new(0));
     let observed = visits.clone();
     let blocks = Arc::new(crate::chunk::store::InMemoryBlockStore::new());
-    let gc = BlockStoreGC::new(store.clone(), blocks).with_trash_guard(Arc::new(move |ino| {
-        assert_eq!(ino, target, "legacy entry reached the claim guard");
-        observed.fetch_add(1, Ordering::Relaxed);
-        false
-    }));
+    let gc = BlockStoreGC::new(store.clone(), blocks)
+        .with_trash_policy(64 << 20, Some(604_800), false)
+        .with_trash_guard(Arc::new(move |ino| {
+            assert_eq!(ino, target, "legacy entry reached the claim guard");
+            observed.fetch_add(1, Ordering::Relaxed);
+            false
+        }));
     gc.run_gc_cycle_at(&cfg, now).await.unwrap();
     assert_eq!(visits.load(Ordering::Relaxed), 1);
     assert_eq!(pending(&store).await, (9092, 0));
@@ -796,6 +798,7 @@ async fn redis_trash_gc_restart() {
     let block_path = |sid| bucket.path().join(format!("chunks-v2/{sid}/0"));
     let start = Utc::now();
     let week = Duration::days(7);
+    let retention = Some(week.num_seconds() as u64);
     let cfg = BlockGcConfig {
         batch_size: 401,
         ..Default::default()
@@ -854,7 +857,13 @@ async fn redis_trash_gc_restart() {
                 ..Default::default()
             },
         );
-        let gc = BlockStoreGC::new(store.clone(), blocks);
+        BlockStoreGC::new(store.clone(), blocks.clone())
+            .run_gc_cycle_at(&cfg, start + Duration::days(3650))
+            .await
+            .unwrap();
+        assert_eq!(pending(store).await, (DELETED + 1, 0));
+        let gc =
+            BlockStoreGC::new(store.clone(), blocks).with_trash_policy(64 << 20, retention, false);
         gc.run_gc_cycle_at(&cfg, start + week - Duration::seconds(1))
             .await
             .unwrap();
@@ -936,8 +945,12 @@ async fn redis_trash_gc_restart() {
         let a = server.connect().await;
         let b = server.connect().await;
         assert_eq!(pending(&a).await, (DELETED - 1, 1));
-        let first = BlockStoreGC::new(a.clone(), blocks.clone());
-        let second = BlockStoreGC::new(b, blocks);
+        let first = BlockStoreGC::new(a.clone(), blocks.clone()).with_trash_policy(
+            64 << 20,
+            retention,
+            false,
+        );
+        let second = BlockStoreGC::new(b, blocks).with_trash_policy(64 << 20, retention, false);
         let expired = Utc::now() + week;
         for cycle in 1..=100 {
             let (one, two) = tokio::join!(
