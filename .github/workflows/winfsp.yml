@@ -1,0 +1,68 @@
+name: WinFsp
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/winfsp.yml"
+      - "src/winfsp/**"
+      - "src/bin/brewfs-winfsp.rs"
+      - "deploy/winfsp/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: winfsp-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  client:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "4"
+      LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Prepare protoc
+        working-directory: ${{ runner.temp }}
+        run: |
+          Invoke-WebRequest 'https://github.com/protocolbuffers/protobuf/releases/download/v33.0/protoc-33.0-win64.zip' -OutFile protoc.zip
+          if ((Get-FileHash protoc.zip).Hash -ne '3742cd49c8b6bd78b6760540367eb0ff62fa70a1032e15dafe131bfaf296986a') {
+            throw 'protoc checksum mismatch'
+          }
+          Expand-Archive protoc.zip -DestinationPath protobuf
+          "PROTOC=$env:RUNNER_TEMP\protobuf\bin\protoc.exe" >> $env:GITHUB_ENV
+          "PROTOC_INCLUDE=$env:RUNNER_TEMP\protobuf\include" >> $env:GITHUB_ENV
+      - name: Build the native client
+        run: cargo build --locked -p brewfs --bin brewfs-winfsp --no-default-features --features winfsp
+      - name: Exercise offline recovery without a driver
+        run: |
+          $exe = Resolve-Path target\debug\brewfs-winfsp.exe
+          $inputFile = Join-Path $env:RUNNER_TEMP 'sample.ubc'
+          $outFile = Join-Path $env:RUNNER_TEMP 'sample.bin'
+          $header = '{"version":1,"inode":42,"offset":0,"length":4,"written_ranges":[[0,4]]}'
+          [IO.File]::WriteAllText($inputFile, "$header`npeer")
+          & $exe recover --output $outFile $inputFile
+          if ($LASTEXITCODE -ne 0 -or [IO.File]::ReadAllText($outFile) -cne 'peer') { throw 'Recovery failed' }
+          if (-not (Test-Path -LiteralPath $inputFile)) { throw 'Backup removed' }
+          Get-FileHash -LiteralPath $exe -Algorithm SHA256 | Format-List
+      - name: Keep the test executable for native mount validation
+        uses: actions/upload-artifact@v4
+        with:
+          name: brewfs-winfsp-test
+          path: target/debug/brewfs-winfsp.exe
+          if-no-files-found: error
+          retention-days: 1
