@@ -10,6 +10,11 @@ fn descriptor(permissions: u32, directory: bool) -> [u8; 76] {
     }
     if permissions & permission::WRITE != 0 {
         mask |= 0x110; // write EA and attributes
+        // ReplaceFileW requests WRITE_DAC on the replacement before copying
+        // the old DACL. The callback below only acknowledges an exact copy.
+        if !directory {
+            mask |= 0x0004_0000;
+        }
     }
     let modify = if directory {
         permission::CREATE
@@ -38,6 +43,52 @@ fn descriptor(permissions: u32, directory: bool) -> [u8; 76] {
     bytes
 }
 
+// WinFsp passes a self-relative Windows descriptor. Owner and group can
+// be absent on a DACL-only copy, so compare the ACL, not the whole buffer.
+fn preserves_dacl(permissions: u32, information: u32, sd: &[u8]) -> bool {
+    const DACL: u32 = 4;
+    const UNPROTECTED_DACL: u32 = 0x2000_0000;
+    if permissions & permission::WRITE == 0
+        || information & !UNPROTECTED_DACL != DACL
+        || sd.len() < 20
+        || sd[0] != 1
+        // SE_SELF_RELATIVE | SE_DACL_PRESENT, no protection or inheritance.
+        || u16::from_le_bytes([sd[2], sd[3]]) & 0x950c != 0x8004
+    {
+        return false;
+    }
+    let offset = u32::from_le_bytes(sd[16..20].try_into().unwrap()) as usize;
+    let expected = descriptor(permissions, false);
+    let acl = &expected[48..];
+    offset >= 20 && sd.get(offset..).is_some_and(|bytes| bytes.starts_with(acl))
+}
+
+#[cfg(windows)]
+pub(super) fn copy_is_unchanged(
+    permissions: u32,
+    information: u32,
+    modification: winfsp::filesystem::ModificationDescriptor,
+) -> bool {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn IsValidSecurityDescriptor(sd: *mut c_void) -> i32;
+        fn GetSecurityDescriptorLength(sd: *mut c_void) -> u32;
+    }
+
+    let sd = modification.as_mut_ptr();
+    // SAFETY: WinFsp owns the descriptor for this callback. Validate it and
+    // require relative offsets before borrowing the contiguous byte buffer.
+    let bytes = unsafe {
+        if sd.is_null() || IsValidSecurityDescriptor(sd) == 0 || *sd.cast::<u8>().add(3) & 0x80 == 0
+        {
+            return false;
+        }
+        let len = GetSecurityDescriptorLength(sd) as usize;
+        std::slice::from_raw_parts(sd.cast::<u8>(), len)
+    };
+    preserves_dacl(permissions, information, bytes)
+}
+
 pub(super) fn copy_descriptor(
     permissions: u32,
     directory: bool,
@@ -64,6 +115,41 @@ pub(super) fn copy_descriptor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_allow_identical_file_dacl_copies_on_writable_mounts() {
+        let role = permission::ALL;
+        let full = descriptor(role, false);
+        assert_eq!(full[62] & 4, 4);
+        assert_eq!(descriptor(permission::READ, false)[62] & 4, 0);
+        assert_eq!(descriptor(role, true)[62] & 4, 0);
+        assert!(preserves_dacl(role, 4, &full));
+        let mut copy = full[..20].to_vec();
+        copy[4..16].fill(0);
+        copy[16] = 20;
+        copy.extend_from_slice(&full[48..]);
+        assert!(preserves_dacl(role, 4, &copy));
+        assert!(preserves_dacl(role, 0x2000_0004, &copy));
+        for info in [0, 1, 2, 5, 8, 0x8000_0004] {
+            assert!(!preserves_dacl(role, info, &copy));
+        }
+        assert!(!preserves_dacl(
+            permission::READ,
+            4,
+            &descriptor(permission::READ, false)
+        ));
+        assert!(!preserves_dacl(role, 4, &copy[..47]));
+        for byte in [2, 3, 16, 22, 29, 32, 44] {
+            let mut changed = copy.clone();
+            changed[byte] ^= match byte {
+                2 => 4,
+                3 => 0x10,
+                _ => 1,
+            };
+            assert!(!preserves_dacl(role, 4, &changed));
+        }
+    }
+
     #[test]
     fn security_descriptor_size_probe_and_copy() {
         assert_eq!(copy_descriptor(permission::READ, false, None), Some(76));

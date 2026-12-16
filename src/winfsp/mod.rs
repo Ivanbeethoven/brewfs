@@ -773,10 +773,21 @@ where
 
     fn set_security(
         &self,
-        _context: &Self::FileContext,
-        _security_information: u32,
-        _modification_descriptor: winfsp::filesystem::ModificationDescriptor,
+        context: &Self::FileContext,
+        security_information: u32,
+        modification_descriptor: winfsp::filesystem::ModificationDescriptor,
     ) -> winfsp::Result<()> {
+        self.require(permission::WRITE)?;
+        if !context.is_dir
+            && context.stream.is_none()
+            && security::copy_is_unchanged(
+                self.permissions,
+                security_information,
+                modification_descriptor,
+            )
+        {
+            return Ok(());
+        }
         Err(FspError::NTSTATUS(0xC000_00BBu32 as i32)) // STATUS_NOT_SUPPORTED
     }
 
