@@ -49,6 +49,7 @@ fn main() {
             "aarch64" => "winfsp-a64.dll",
             _ => "winfsp-x64.dll",
         };
+        println!("cargo:rustc-env=BREWFS_WINFSP_DLL={dll}");
         println!("cargo:rustc-link-lib=dylib=delayimp");
         println!("cargo:rustc-link-arg=/DELAYLOAD:{dll}");
     }

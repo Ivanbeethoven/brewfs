@@ -1178,6 +1178,39 @@ where
     }
 }
 
+// The crate's "system" feature requires an SDK on the build machine. Keep
+// using its bundled headers and locate the installed runtime at mount time.
+fn init_winfsp() -> anyhow::Result<winfsp::FspInit> {
+    use std::path::PathBuf;
+    use windows_registry::LOCAL_MACHINE;
+
+    const DLL: &str = env!("BREWFS_WINFSP_DLL");
+    let installed = [r"SOFTWARE\WOW6432Node\WinFsp", r"SOFTWARE\WinFsp"]
+        .into_iter()
+        .filter_map(|key| LOCAL_MACHINE.open(key).ok()?.get_string("InstallDir").ok())
+        .map(|root| PathBuf::from(root).join("bin").join(DLL))
+        .find(|path| path.is_absolute() && path.is_file());
+
+    // Preserve the application-local layout for packaged clients.
+    let bundled = std::env::current_exe().is_ok_and(|exe| exe.with_file_name(DLL).is_file());
+    let _runtime = if let Some(path) = installed.filter(|_| !bundled) {
+        // SAFETY: Load only the architecture-specific WinFsp runtime from its
+        // machine-wide installation. winfsp_init takes its own LoadLibrary
+        // reference before this temporary handle is dropped.
+        Some(
+            unsafe { libloading::Library::new(&path) }
+                .map_err(|error| anyhow::anyhow!("Failed to load {}: {error}", path.display()))?,
+        )
+    } else {
+        None
+    };
+    winfsp::winfsp_init().map_err(|error| {
+        anyhow::anyhow!(
+            "WinFsp initialization failed ({DLL}): {error}. Install the WinFsp runtime."
+        )
+    })
+}
+
 /// Build and mount the WinFsp host, start the upload monitor and control
 /// channel, and return a handle that tears everything down.
 pub(crate) async fn start_mount<S>(
@@ -1190,8 +1223,7 @@ pub(crate) async fn start_mount<S>(
 where
     S: BlockStore + Send + Sync + 'static,
 {
-    let _init = winfsp::winfsp_init()
-        .map_err(|error| anyhow::anyhow!("WinFsp initialization failed: {error}"))?;
+    let _init = init_winfsp()?;
 
     let mut volume = VolumeParams::new();
     volume

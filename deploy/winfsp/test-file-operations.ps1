@@ -164,6 +164,39 @@ try {
             }
         }
         Write-Output "PASS all 10 peer first reads"
+
+        # Hold a handle with a cached EOF of zero while another mount commits
+        # the data. Shrinking and extending must never expose the deleted tail.
+        foreach ($offset in @(14884,0)) {
+            $name = "truncate-$offset.bin"
+            $local = Join-Path $dir $name
+            $remote = Join-Path $remoteDir $name
+            $owner = [IO.File]::Open($local,"CreateNew","ReadWrite","ReadWrite")
+            try {
+                try {
+                    Assert-BrewFsVisibility $remote $true
+                    $peer = [IO.File]::Open($remote,"Open","ReadWrite","ReadWrite")
+                    try {
+                        $peer.Position = $offset
+                        $data = [Text.Encoding]::ASCII.GetBytes("H" * (17080 - $offset))
+                        $peer.Write($data,0,$data.Length)
+                        $peer.Flush($true)
+                    } finally { $peer.Dispose() }
+                    $owner.SetLength(4096)
+                    $owner.SetLength(17080)
+                    $owner.Flush($true)
+                } finally { $owner.Dispose() }
+                $actual = [IO.File]::ReadAllBytes($local)
+                $expected = [byte[]]::new(17080)
+                if ($offset -eq 0) { [Array]::Copy($data,$expected,4096) }
+                if ([Convert]::ToBase64String($actual) -cne [Convert]::ToBase64String($expected)) {
+                    throw "Peer write at $offset followed by shrink and regrow changed the prefix or exposed old bytes"
+                }
+                Write-Output "PASS peer write at $offset, truncate to 4096 and extend to 17080"
+            } finally {
+                [IO.File]::Delete($local)
+            }
+        }
     }
 } finally {
     if (Test-Path -LiteralPath $path -PathType Leaf) {

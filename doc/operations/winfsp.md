@@ -177,6 +177,10 @@ Windows 侧编译 `winfsp` crate 需要：
   设置 `LIBCLANG_PATH=...\tools\libclang\clang\native`）；
 - WinFsp SDK 头/库来自 `winfsp-sys` crate 自带副本（不依赖 `system` feature）。
 
+挂载和服务模式优先使用客户端同目录的 WinFsp DLL。若没有随包 DLL，客户端会按当前
+架构从 WinFsp 安装程序登记的 `InstallDir\bin` 加载运行库，无需修改系统 `PATH`。
+离线 `recover` 不需要安装驱动。
+
 ## 4. 功能验证
 
 挂载后通过 Windows 侧操作验证：

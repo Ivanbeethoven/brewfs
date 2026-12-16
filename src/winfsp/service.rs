@@ -25,8 +25,7 @@ const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
 
 /// Run the WinFsp service worker. Blocks until the service stops.
 pub fn run_service(config: MountConfig) -> anyhow::Result<()> {
-    let init = winfsp::winfsp_init()
-        .map_err(|error| anyhow::anyhow!("WinFsp initialization failed: {error}"))?;
+    let init = super::init_winfsp()?;
 
     // The mount's WinFs context captures this runtime's handle and blocks on it
     // from WinFsp dispatcher threads, so it must stay alive for the whole
