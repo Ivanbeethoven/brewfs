@@ -394,7 +394,7 @@ fn access_log_sender(config: &FileSystemConfig) -> Option<mpsc::Sender<AccessLog
     Some(tx)
 }
 
-fn meta_error_to_io(path: &str, err: MetaError) -> io::Error {
+pub(crate) fn meta_error_to_io(path: &str, err: MetaError) -> io::Error {
     let kind = match err {
         MetaError::NotFound(_) | MetaError::EntryNotFound { .. } | MetaError::ParentNotFound(_) => {
             io::ErrorKind::NotFound

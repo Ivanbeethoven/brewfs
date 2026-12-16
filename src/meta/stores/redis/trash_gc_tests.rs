@@ -27,6 +27,115 @@ use std::{
     sync::Arc,
 };
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local Redis 7+ binary, only uses private temporary sockets"]
+async fn redis_report_winfsp_attributes_streams_and_sparse_data() {
+    use crate::{
+        chunk::{layout::ChunkLayout, store::InMemoryBlockStore},
+        fs::{CallerIdentity, FileSystem, FileSystemConfig, OpenFlags},
+        winfsp_data::{self as data, Stream},
+    };
+    let db = tempfile::tempdir().unwrap();
+    let server = Server::start(db.path(), 1).await;
+    let a = test_client(&server, false).await;
+    let b = test_client(&server, false).await;
+    let store = server.connect().await;
+    assert!(store.supports_xattr_cas());
+    let root = store.root_ino();
+    let blocks = Arc::new(InMemoryBlockStore::new());
+    let mount = |client| {
+        FileSystem::from_components(
+            ChunkLayout::default(),
+            blocks.clone(),
+            client,
+            FileSystemConfig::default().with_caller(CallerIdentity::root()),
+        )
+        .unwrap()
+    };
+    let fs = mount(a.clone());
+    let mut file = fs.create("/base").await.unwrap();
+    let ino = file.inode();
+    const END: usize = 1024 * 1024 + 7;
+    file.write_winfsp(b"main", 0, false, false).await.unwrap();
+    file.write_winfsp(b"X", END as u64, false, false)
+        .await
+        .unwrap();
+    file.close().await.unwrap();
+    let dir = store.mkdir(root, "folder".into()).await.unwrap();
+    data::set_attributes(&a, ino, 0x26).await.unwrap();
+    data::set_attributes(&a, dir, 0x12).await.unwrap();
+    assert_eq!(
+        data::attributes(&b, &[dir, ino, root]).await.unwrap(),
+        [2, 6, 0]
+    );
+    assert_eq!(
+        data::attributes(&b, &vec![ino; 513]).await.unwrap(),
+        vec![6; 513]
+    );
+    let (s, _) = Stream::open(&a, ino, "Zone.Identifier", true)
+        .await
+        .unwrap();
+    assert!(
+        Stream::open(&b, ino, "ZONE.IDENTIFIER", true)
+            .await
+            .is_err()
+    );
+    s.write(&a, b"abc", 2, false, false).await.unwrap();
+    let (t, len) = Stream::open(&b, ino, "zone.identifier", false)
+        .await
+        .unwrap();
+    assert_eq!(len, 5);
+    assert_eq!(t.bytes(&b).await.unwrap(), b"\0\0abc");
+    assert_eq!(t.write(&b, b"xx", 4, false, true).await.unwrap(), (1, 5));
+    assert_eq!(s.resize(&a, 4096, true).await.unwrap(), 5);
+    assert_eq!(s.resize(&a, 0, false).await.unwrap(), 0);
+    assert!(s.write(&a, b"X", 65536, false, false).await.is_err());
+    let mut tasks = tokio::task::JoinSet::new();
+    for n in 0..CLIENTS {
+        let client = if n % 2 == 0 { a.clone() } else { b.clone() };
+        tasks.spawn(async move {
+            s.write(&client, &[n as u8], u64::MAX, true, false)
+                .await
+                .unwrap();
+        });
+    }
+    while let Some(job) = tasks.join_next().await {
+        job.unwrap();
+    }
+    let mut bytes = t.bytes(&b).await.unwrap();
+    bytes.sort();
+    assert_eq!(bytes, (0..CLIENTS as u8).collect::<Vec<_>>());
+    fs.rename("/base", "/moved").await.unwrap();
+    fs.unlink("/moved").await.unwrap();
+    assert!(s.delete(&b).await.is_err());
+    assert!(matches!(
+        a.restore_trash_for_control(&ino.to_string()).await,
+        ControlResponse::TrashRestored { .. }
+    ));
+    assert_eq!(
+        data::list(&b, ino).await.unwrap(),
+        vec![("Zone.Identifier".to_owned(), 10)]
+    );
+    assert_eq!(data::attributes(&b, &[ino]).await.unwrap(), [6]);
+    data::set_attributes(&a, ino, 0).await.unwrap();
+    assert_eq!(data::attributes(&b, &[ino]).await.unwrap(), [0]);
+    s.delete(&a).await.unwrap();
+    let (new, _) = Stream::open(&a, ino, "Zone.Identifier", true)
+        .await
+        .unwrap();
+    assert!(t.delete(&b).await.is_err());
+    new.delete(&a).await.unwrap();
+    assert!(data::list(&b, ino).await.unwrap().is_empty());
+    let peer = mount(test_client(&server, false).await);
+    let mut reread = peer.open("/moved", OpenFlags::read_only()).await.unwrap();
+    let mut result = vec![255; END + 2];
+    assert_eq!(reread.read_at(&mut result, 0).await.unwrap(), END + 1);
+    assert_eq!(&result[..4], b"main");
+    assert!(result[4..END].iter().all(|&b| b == 0));
+    assert_eq!(result[END], b'X');
+    reread.close().await.unwrap();
+}
+
 const DELETED: usize = 9080;
 const LIVE: usize = 4;
 const CLIENTS: usize = 10;

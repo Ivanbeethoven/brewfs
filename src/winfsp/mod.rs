@@ -13,11 +13,13 @@ mod security;
 pub mod service;
 pub mod setup;
 
+use crate::winfsp_data as data;
 use std::ffi::{OsStr, c_void};
 use std::io::{self, ErrorKind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use winfsp::filesystem::StreamInfo;
 
 use tokio::runtime::Handle;
 use winfsp::filesystem::{
@@ -39,7 +41,6 @@ use crate::winfsp::monitor::{FsUploadSource, InstanceInfo, PathRegistry, UploadM
 const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
-const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
 
 // Windows create options / access rights used by WinFsp.
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
@@ -97,6 +98,8 @@ fn fsp_from_io(error: io::Error) -> FspError {
         ErrorKind::IsADirectory => FspError::NTSTATUS(STATUS_FILE_IS_A_DIRECTORY as i32),
         ErrorKind::NotADirectory => FspError::NTSTATUS(STATUS_NOT_A_DIRECTORY as i32),
         ErrorKind::DirectoryNotEmpty => FspError::NTSTATUS(STATUS_DIRECTORY_NOT_EMPTY as i32),
+        ErrorKind::FileTooLarge => FspError::NTSTATUS(0xC0000904u32 as i32),
+        ErrorKind::Unsupported => FspError::NTSTATUS(0xC00000BBu32 as i32),
         ErrorKind::StorageFull => FspError::NTSTATUS(STATUS_DISK_FULL as i32),
         ErrorKind::UnexpectedEof => FspError::NTSTATUS(STATUS_END_OF_FILE as i32),
         other => FspError::IO(other),
@@ -127,7 +130,7 @@ fn attributes_for(stat: &FileStat) -> u32 {
     let mut attributes = if stat.is_dir() {
         FILE_ATTRIBUTE_DIRECTORY
     } else {
-        FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_ARCHIVE
+        FILE_ATTRIBUTE_ARCHIVE
     };
     if !stat.is_dir() && stat.mode() & 0o222 == 0 {
         attributes |= FILE_ATTRIBUTE_READONLY;
@@ -151,8 +154,10 @@ fn file_info_from_stat(stat: &FileStat) -> FileInfo {
     }
 }
 
-fn fill_open_file_info(target: &mut OpenFileInfo, stat: &FileStat) {
-    *target.as_mut() = file_info_from_stat(stat);
+fn streams_enabled<S: BlockStore + Send + Sync + 'static>(
+    fs: &FileSystem<S, dyn MetaStore>,
+) -> bool {
+    env_u32("BREWFS_WINFSP_NAMED_STREAMS", 0) == 1 && fs.meta_layer().store().supports_xattr_cas()
 }
 
 /// Convert a WinFsp (UTF-16, backslash separated) path into the POSIX-style
@@ -241,6 +246,9 @@ where
     is_dir: bool,
     dir_buffer: DirBuffer,
     delete_on_close: AtomicBool,
+    stream: Option<data::Stream>,
+    stream_write: bool,
+    attributes: AtomicU32,
     handle: StdMutex<Option<crate::fs::File<S, dyn MetaStore>>>,
 }
 
@@ -280,6 +288,7 @@ where
     fs: Arc<FileSystem<S, dyn MetaStore>>,
     runtime: Handle,
     permissions: u32,
+    streams: bool,
     /// Best-effort inode -> VFS path map for the upload monitor.
     paths: Arc<PathRegistry>,
 }
@@ -295,10 +304,26 @@ where
         paths: Arc<PathRegistry>,
     ) -> Self {
         Self {
+            streams: streams_enabled(&fs),
             fs,
             runtime,
             permissions,
             paths,
+        }
+    }
+
+    // WinFsp's Close and Cleanup callbacks cannot return an error. Preserve
+    // the diagnostic even when the application did not request Flush.
+    fn close_handle(&self, context: &WinFile<S>) {
+        if let Some(mut file) = context.handle.lock().expect("handle lock").take() {
+            if context.stream.is_none()
+                && let Err(error) = self.block(file.flush())
+            {
+                tracing::warn!(ino=context.ino,%error,"WinFsp final flush failed");
+            }
+            if let Err(error) = self.block(file.close()) {
+                tracing::warn!(ino=context.ino,%error,"WinFsp close failed");
+            }
         }
     }
 
@@ -318,9 +343,16 @@ where
         self.runtime.block_on(future)
     }
 
-    fn resolve_name(&self, name: &U16CStr) -> winfsp::Result<String> {
-        self.block(self.fs.winfsp_path(vfs_path(name)))
-            .map_err(fsp_from_io)
+    fn resolve_name(&self, name: &U16CStr) -> winfsp::Result<(String, Option<String>)> {
+        let raw = vfs_path(name);
+        let (base, stream) = data::split(&raw).map_err(fsp_from_io)?;
+        if stream.is_some() && !self.streams {
+            return Err(fsp_from_io(ErrorKind::Unsupported.into()));
+        }
+        let path = self
+            .block(self.fs.winfsp_path(base.to_owned()))
+            .map_err(fsp_from_io)?;
+        Ok((path, stream.map(str::to_owned)))
     }
 
     fn security(&self, directory: bool, buffer: Option<&mut [c_void]>) -> winfsp::Result<u64> {
@@ -382,78 +414,109 @@ where
         Ok(out)
     }
 
-    fn open_file_context(
+    fn attributes(&self, ino: i64) -> winfsp::Result<u32> {
+        let flags = self
+            .block(data::attributes(self.fs.meta_layer(), &[ino]))
+            .map_err(fsp_from_io)?;
+        Ok(flags[0])
+    }
+
+    fn change_attributes(
+        &self,
+        context: &WinFile<S>,
+        bits: u32,
+        replace: bool,
+    ) -> winfsp::Result<()> {
+        let old = self.attributes(context.ino)?;
+        let attrs = (if replace { 0 } else { old }) | (bits & data::MASK);
+        if attrs != old {
+            self.block(data::set_attributes(
+                self.fs.meta_layer(),
+                context.ino,
+                attrs,
+            ))
+            .map_err(fsp_from_io)?;
+        }
+        context.attributes.store(attrs, Ordering::Release);
+        Ok(())
+    }
+
+    fn open_context(
         &self,
         path: String,
-        stat: FileStat,
-        read: bool,
-        write: bool,
+        name: Option<&str>,
+        flags: OpenFlags,
+        creating: Option<u32>,
+        file_info: &mut OpenFileInfo,
     ) -> winfsp::Result<WinFile<S>> {
-        let mut file = None;
-        if !stat.is_dir() {
-            let flags = OpenFlags {
-                read,
-                write,
-                append: false,
-                create: false,
-                truncate: false,
-                exclusive: false,
-                mode: 0,
-            };
-            file = Some(
-                self.block(self.fs.open(&path, flags))
-                    .map_err(fsp_from_io)?,
-            );
-            self.remember_path(stat.inode(), &path);
+        // Named streams use an existing ordinary handle for VFS permission
+        // checks. Never pass create/truncate flags through to the base file.
+        let writable = flags.write;
+        let (stat, file) = match self.block(self.fs.open(&path, flags)) {
+            Ok(file) => (file.info().clone(), Some(file)),
+            Err(e)
+                if !flags.create
+                    && name.is_none()
+                    && matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::IsADirectory) =>
+            {
+                let stat = self.lstat(&path)?;
+                if !stat.is_dir() {
+                    return Err(fsp_from_io(e));
+                }
+                (stat, None)
+            }
+            Err(e) => return Err(fsp_from_io(e)),
+        };
+        let ino = stat.inode();
+        let attrs = match creating {
+            Some(bits) if name.is_none() => {
+                let attrs = if bits == u32::MAX {
+                    0
+                } else {
+                    bits & data::MASK
+                };
+                if attrs != 0 {
+                    self.block(data::set_attributes(self.fs.meta_layer(), ino, attrs))
+                        .map_err(fsp_from_io)?;
+                }
+                attrs
+            }
+            _ => self.attributes(ino)?,
+        };
+        let mut info = file_info_from_stat(&stat);
+        info.file_attributes |= attrs;
+        let stream = if let Some(name) = name {
+            if stat.is_dir() {
+                return Err(fsp_from_io(ErrorKind::IsADirectory.into()));
+            }
+            let (stream, size) = self
+                .block(data::Stream::open(
+                    self.fs.meta_layer(),
+                    ino,
+                    name,
+                    creating.is_some(),
+                ))
+                .map_err(fsp_from_io)?;
+            info.file_size = size;
+            info.allocation_size = size.div_ceil(4096) * 4096;
+            Some(stream)
+        } else {
+            None
+        };
+        *file_info.as_mut() = info;
+        if file.is_some() && stream.is_none() {
+            self.remember_path(ino, &path);
         }
         Ok(WinFile {
             path: StdMutex::new(path),
-            ino: stat.inode(),
+            ino,
             is_dir: stat.is_dir(),
+            stream,
+            stream_write: writable,
+            attributes: AtomicU32::new(attrs),
             dir_buffer: DirBuffer::new(),
             delete_on_close: AtomicBool::new(false),
             handle: StdMutex::new(file),
-        })
-    }
-
-    fn create_file_context(
-        &self,
-        path: String,
-        stat: FileStat,
-        read: bool,
-        write: bool,
-        truncate: bool,
-    ) -> winfsp::Result<WinFile<S>> {
-        if stat.is_dir() {
-            return Ok(WinFile {
-                path: StdMutex::new(path),
-                ino: stat.inode(),
-                is_dir: true,
-                dir_buffer: DirBuffer::new(),
-                delete_on_close: AtomicBool::new(false),
-                handle: StdMutex::new(None),
-            });
-        }
-        let flags = OpenFlags {
-            read,
-            write: true,
-            append: false,
-            create: true,
-            truncate,
-            exclusive: false,
-            mode: 0o644,
-        };
-        let file = self
-            .block(self.fs.open(&path, flags))
-            .map_err(fsp_from_io)?;
-        self.remember_path(stat.inode(), &path);
-        Ok(WinFile {
-            path: StdMutex::new(path),
-            ino: stat.inode(),
-            is_dir: false,
-            dir_buffer: DirBuffer::new(),
-            delete_on_close: AtomicBool::new(false),
-            handle: StdMutex::new(Some(file)),
         })
     }
 }
@@ -485,17 +548,21 @@ where
         security_descriptor: Option<&mut [c_void]>,
         _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> winfsp::Result<FileSecurity> {
-        let path = self.resolve_name(file_name)?;
-        let stat = match self.lstat(&path) {
-            Ok(stat) => stat,
-            Err(error) => {
-                return Err(error);
-            }
-        };
+        let (path, stream) = self.resolve_name(file_name)?;
+        let stat = self.lstat(&path)?;
+        if let Some(name) = stream {
+            self.block(data::Stream::open(
+                self.fs.meta_layer(),
+                stat.inode(),
+                &name,
+                false,
+            ))
+            .map_err(fsp_from_io)?;
+        }
         Ok(FileSecurity {
             reparse: false,
             sz_security_descriptor: self.security(stat.is_dir(), security_descriptor)?,
-            attributes: attributes_for(&stat),
+            attributes: attributes_for(&stat) | self.attributes(stat.inode())?,
         })
     }
 
@@ -507,48 +574,19 @@ where
         file_info: &mut OpenFileInfo,
     ) -> winfsp::Result<Self::FileContext> {
         self.require(permission::READ)?;
-        let path = self.resolve_name(file_name)?;
+        let (path, stream) = self.resolve_name(file_name)?;
         let (read, write) = requested_access(granted_access);
-        let flags = OpenFlags {
-            read,
-            write,
-            append: false,
-            create: false,
-            truncate: false,
-            exclusive: false,
-            mode: 0,
-        };
-        match self.block(self.fs.open(&path, flags)) {
-            Ok(file) => {
-                let stat = file.info().clone();
-                fill_open_file_info(file_info, &stat);
-                self.remember_path(stat.inode(), &path);
-                Ok(WinFile {
-                    path: StdMutex::new(path),
-                    ino: stat.inode(),
-                    is_dir: false,
-                    dir_buffer: DirBuffer::new(),
-                    delete_on_close: AtomicBool::new(false),
-                    handle: StdMutex::new(Some(file)),
-                })
-            }
-            Err(error)
-                if error.kind() == ErrorKind::InvalidInput
-                    || error.kind() == ErrorKind::IsADirectory =>
-            {
-                let stat = self.lstat(&path)?;
-                fill_open_file_info(file_info, &stat);
-                Ok(WinFile {
-                    path: StdMutex::new(path),
-                    ino: stat.inode(),
-                    is_dir: true,
-                    dir_buffer: DirBuffer::new(),
-                    delete_on_close: AtomicBool::new(false),
-                    handle: StdMutex::new(None),
-                })
-            }
-            Err(error) => Err(fsp_from_io(error)),
-        }
+        self.open_context(
+            path,
+            stream.as_deref(),
+            OpenFlags {
+                read,
+                write,
+                ..OpenFlags::read_only()
+            },
+            None,
+            file_info,
+        )
     }
 
     fn create(
@@ -556,7 +594,7 @@ where
         file_name: &U16CStr,
         create_options: u32,
         granted_access: u32,
-        _file_attributes: u32,
+        file_attributes: u32,
         _security_descriptor: Option<&[c_void]>,
         _allocation_size: u64,
         _extra_buffer: Option<&[u8]>,
@@ -564,41 +602,32 @@ where
         file_info: &mut OpenFileInfo,
     ) -> winfsp::Result<Self::FileContext> {
         self.require(permission::CREATE)?;
-        let path = self.resolve_name(file_name)?;
-        let wants_directory = create_options & FILE_DIRECTORY_FILE != 0;
-        if wants_directory {
-            self.block(self.fs.mkdir(&path)).map_err(fsp_from_io)?;
-            let stat = self.stat(&path)?;
-            fill_open_file_info(file_info, &stat);
-            return self.open_file_context(path, stat, true, false);
+        let (path, stream) = self.resolve_name(file_name)?;
+        let directory = create_options & FILE_DIRECTORY_FILE != 0;
+        if directory && stream.is_some() {
+            return Err(fsp_from_io(ErrorKind::InvalidFilename.into()));
         }
-
-        // WinFsp routes overwrites to overwrite(). A concurrent creator
-        // must win the exclusive create without losing its contents.
+        if stream.is_some() {
+            self.require(permission::WRITE)?;
+        }
+        if directory {
+            self.block(self.fs.mkdir(&path)).map_err(fsp_from_io)?;
+        }
         let (read, _) = requested_access(granted_access);
         let flags = OpenFlags {
             read,
-            write: true,
-            append: false,
-            create: true,
-            truncate: false,
-            exclusive: true,
-            mode: 0,
+            write: !directory,
+            create: !directory && stream.is_none(),
+            exclusive: !directory && stream.is_none(),
+            ..OpenFlags::read_only()
         };
-        let file = self
-            .block(self.fs.open(&path, flags))
-            .map_err(fsp_from_io)?;
-        let stat = file.info().clone();
-        fill_open_file_info(file_info, &stat);
-        self.remember_path(stat.inode(), &path);
-        Ok(WinFile {
-            path: StdMutex::new(path),
-            ino: stat.inode(),
-            is_dir: false,
-            dir_buffer: DirBuffer::new(),
-            delete_on_close: AtomicBool::new(false),
-            handle: StdMutex::new(Some(file)),
-        })
+        self.open_context(
+            path,
+            stream.as_deref(),
+            flags,
+            Some(file_attributes),
+            file_info,
+        )
     }
 
     fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
@@ -617,12 +646,11 @@ where
             );
         }
         if should_delete {
-            if let Some(mut file) = context.handle.lock().expect("handle lock").take() {
-                let _ = self.block(file.flush());
-                let _ = self.block(file.close());
-            }
+            self.close_handle(context);
             let path = context.path();
-            let result = if context.is_dir {
+            let result = if let Some(stream) = context.stream {
+                self.block(stream.delete(self.fs.meta_layer()))
+            } else if context.is_dir {
                 self.block(self.fs.rmdir(&path))
             } else {
                 self.block(self.fs.unlink(&path))
@@ -634,10 +662,7 @@ where
     }
 
     fn close(&self, context: Self::FileContext) {
-        if let Some(mut file) = context.handle.lock().expect("handle lock").take() {
-            let _ = self.block(file.flush());
-            let _ = self.block(file.close());
-        }
+        self.close_handle(&context);
     }
 
     fn flush(
@@ -653,12 +678,12 @@ where
         if self.fs.upload_cancelled(context.ino) {
             return Ok(());
         }
-        if let Some(file) = context.handle.lock().expect("handle lock").as_ref() {
+        if context.stream.is_none()
+            && let Some(file) = context.handle.lock().expect("handle lock").as_ref()
+        {
             self.block(file.flush()).map_err(fsp_from_io)?;
         }
-        let stat = self.stat(&context.path())?;
-        *file_info = file_info_from_stat(&stat);
-        Ok(())
+        self.get_file_info(context, file_info)
     }
 
     fn get_file_info(
@@ -667,7 +692,21 @@ where
         file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
         let stat = self.stat(&context.path())?;
+        if context.ino != stat.inode() {
+            return Err(fsp_from_io(ErrorKind::NotFound.into()));
+        }
         *file_info = file_info_from_stat(&stat);
+        let attrs = self.attributes(context.ino)?;
+        context.attributes.store(attrs, Ordering::Release);
+        file_info.file_attributes |= attrs;
+        if let Some(stream) = context.stream {
+            let size = self
+                .block(stream.bytes(self.fs.meta_layer()))
+                .map_err(fsp_from_io)?
+                .len() as u64;
+            file_info.file_size = size;
+            file_info.allocation_size = size.div_ceil(4096) * 4096;
+        }
         Ok(())
     }
 
@@ -691,8 +730,8 @@ where
     fn overwrite(
         &self,
         context: &Self::FileContext,
-        _file_attributes: u32,
-        _replace_file_attributes: bool,
+        file_attributes: u32,
+        replace_file_attributes: bool,
         _allocation_size: u64,
         _extra_buffer: Option<&[u8]>,
         file_info: &mut FileInfo,
@@ -705,8 +744,25 @@ where
         let file = guard
             .as_mut()
             .ok_or(FspError::NTSTATUS(STATUS_INVALID_PARAMETER as i32))?;
-        self.block(file.truncate(0)).map_err(fsp_from_io)?;
-        *file_info = file_info_from_stat(file.info());
+        if let Some(stream) = context.stream {
+            if !context.stream_write {
+                return Err(fsp_from_io(ErrorKind::PermissionDenied.into()));
+            }
+            self.block(stream.resize(self.fs.meta_layer(), 0, false))
+                .map_err(fsp_from_io)?;
+            *file_info = file_info_from_stat(file.info());
+            file_info.file_size = 0;
+            file_info.allocation_size = 0;
+        } else {
+            self.block(file.truncate(0)).map_err(fsp_from_io)?;
+            if file_attributes != u32::MAX
+                && (replace_file_attributes || file_attributes & data::MASK != 0)
+            {
+                self.change_attributes(context, file_attributes, replace_file_attributes)?;
+            }
+            *file_info = file_info_from_stat(file.info());
+        }
+        file_info.file_attributes |= context.attributes.load(Ordering::Acquire);
         Ok(())
     }
 
@@ -724,6 +780,13 @@ where
         if marker.is_none() {
             let path = context.path();
             let entries = self.list_dir(&path)?;
+            let inodes = entries
+                .iter()
+                .map(|(_, stat)| stat.inode())
+                .collect::<Vec<_>>();
+            let attributes = self
+                .block(data::attributes(self.fs.meta_layer(), &inodes))
+                .map_err(fsp_from_io)?;
             let pattern = pattern.map(|p| p.to_string_lossy().to_string());
             // The WinFsp directory buffer is pre-sized from this hint. A
             // directory listing is returned once from this buffer and then
@@ -749,7 +812,7 @@ where
                     }
                 }
                 if !overflow {
-                    for (name, stat) in &entries {
+                    for ((name, stat), attrs) in entries.iter().zip(&attributes) {
                         if let Some(ref pattern) = pattern
                             && !matches_wildcard(pattern, name)
                         {
@@ -760,6 +823,7 @@ where
                             continue;
                         }
                         *info.file_info_mut() = file_info_from_stat(stat);
+                        info.file_info_mut().file_attributes |= *attrs;
                         if lock.write(&mut info).is_err() {
                             overflow = true;
                             break;
@@ -789,8 +853,11 @@ where
     ) -> winfsp::Result<()> {
         self.require(permission::RENAME)?;
         let old_path = context.path();
-        let mut new_path = self.resolve_name(new_file_name)?;
+        let (mut new_path, destination) = self.resolve_name(new_file_name)?;
         let requested = vfs_path(new_file_name);
+        if context.stream.is_some() || destination.is_some() || requested.contains(':') {
+            return Err(fsp_from_io(ErrorKind::Unsupported.into()));
+        }
         let case_only = self.fs.meta_layer().options().case_insensitive
             && old_path == new_path
             && old_path.eq_ignore_ascii_case(&requested)
@@ -820,6 +887,9 @@ where
         file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
         self.require(permission::WRITE)?;
+        if context.stream.is_some() {
+            return Err(fsp_from_io(ErrorKind::Unsupported.into()));
+        }
         let path = context.path();
         let current = self.stat(&path)?;
         let mut request = SetAttrRequest::default();
@@ -847,7 +917,11 @@ where
             .block(self.fs.set_attr(&path, &request, SetAttrFlags::empty()))
             .map_err(fsp_from_io)?;
         let stat = FileStat::new(current.name().to_string(), attr.ino, attr);
+        if file_attributes != u32::MAX {
+            self.change_attributes(context, file_attributes, true)?;
+        }
         *file_info = file_info_from_stat(&stat);
+        file_info.file_attributes |= context.attributes.load(Ordering::Acquire);
         Ok(())
     }
 
@@ -881,10 +955,18 @@ where
         let file = guard
             .as_mut()
             .ok_or(FspError::NTSTATUS(STATUS_INVALID_PARAMETER as i32))?;
-        let eof = self
-            .block(file.set_size_winfsp(new_size, set_allocation_size))
-            .map_err(fsp_from_io)?;
+        let eof = if let Some(stream) = context.stream {
+            if !context.stream_write {
+                return Err(fsp_from_io(ErrorKind::PermissionDenied.into()));
+            }
+            self.block(stream.resize(self.fs.meta_layer(), new_size, set_allocation_size))
+                .map_err(fsp_from_io)?
+        } else {
+            self.block(file.set_size_winfsp(new_size, set_allocation_size))
+                .map_err(fsp_from_io)?
+        };
         *file_info = file_info_from_stat(file.info());
+        file_info.file_attributes |= context.attributes.load(Ordering::Acquire);
         file_info.file_size = eof;
         file_info.allocation_size = eof.div_ceil(4096) * 4096;
         Ok(())
@@ -901,6 +983,15 @@ where
         let Some(file) = guard.as_ref() else {
             return Ok(0);
         };
+        if let Some(stream) = context.stream {
+            let bytes = self
+                .block(stream.bytes(self.fs.meta_layer()))
+                .map_err(fsp_from_io)?;
+            let start = offset.min(bytes.len() as u64) as usize;
+            let n = buffer.len().min(bytes.len() - start);
+            buffer[..n].copy_from_slice(&bytes[start..start + n]);
+            return Ok(n as u32);
+        }
         let read = self
             .block(file.read_at(buffer, offset))
             .map_err(fsp_from_io)?;
@@ -924,10 +1015,24 @@ where
         let Some(file) = guard.as_ref() else {
             return Err(FspError::NTSTATUS(STATUS_INVALID_PARAMETER as i32));
         };
-        let (written, eof) = self
-            .block(file.write_winfsp(buffer, offset, write_to_eof, constrained_io))
-            .map_err(fsp_from_io)?;
+        let (written, eof) = if let Some(stream) = context.stream {
+            if !context.stream_write {
+                return Err(fsp_from_io(ErrorKind::PermissionDenied.into()));
+            }
+            self.block(stream.write(
+                self.fs.meta_layer(),
+                buffer,
+                offset,
+                write_to_eof,
+                constrained_io,
+            ))
+            .map_err(fsp_from_io)?
+        } else {
+            self.block(file.write_winfsp(buffer, offset, write_to_eof, constrained_io))
+                .map_err(fsp_from_io)?
+        };
         let mut info = file_info_from_stat(file.info());
+        info.file_attributes |= context.attributes.load(Ordering::Acquire);
         info.file_size = eof;
         info.allocation_size = eof.div_ceil(4096) * 4096;
         if written != 0 {
@@ -948,10 +1053,29 @@ where
 
     fn get_stream_info(
         &self,
-        _context: &Self::FileContext,
-        _buffer: &mut [u8],
+        context: &Self::FileContext,
+        buffer: &mut [u8],
     ) -> winfsp::Result<u32> {
-        Ok(0)
+        self.require(permission::READ)?;
+        if context.is_dir || !self.streams {
+            return Ok(0);
+        }
+        let stat = self.stat(&context.path())?;
+        let named = self
+            .block(data::list(self.fs.meta_layer(), context.ino))
+            .map_err(fsp_from_io)?;
+        let mut cursor = 0;
+        for (name, size) in std::iter::once((String::new(), stat.size())).chain(named) {
+            let mut info = StreamInfo::<255>::new();
+            info.set_name(OsStr::new(&name))?;
+            info.stream_size = size;
+            info.stream_alloc_size = size.div_ceil(4096) * 4096;
+            if !info.append_to_buffer(buffer, &mut cursor) {
+                return Ok(cursor);
+            }
+        }
+        StreamInfo::<255>::finalize_buffer(buffer, &mut cursor);
+        Ok(cursor)
     }
 }
 
@@ -1045,7 +1169,7 @@ where
         .unicode_on_disk(true)
         .persistent_acls(false)
         .reparse_points(false)
-        .named_streams(false)
+        .named_streams(streams_enabled(&filesystem))
         .extended_attributes(false)
         .read_only_volume(false)
         .supports_posix_unlink_rename(false)

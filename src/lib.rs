@@ -39,6 +39,10 @@ pub mod workspace;
 #[cfg(all(feature = "winfsp", windows))]
 pub mod winfsp;
 
+#[cfg(any(test, all(feature = "winfsp", windows)))]
+#[path = "winfsp/data.rs"]
+pub(crate) mod winfsp_data;
+
 pub(crate) mod tikv_transaction;
 pub(crate) mod utils;
 

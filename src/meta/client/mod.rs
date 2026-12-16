@@ -921,6 +921,25 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
         Ok(())
     }
 
+    pub(crate) async fn compare_exchange_xattr(
+        &self,
+        ino: i64,
+        name: &str,
+        expected: Option<&[u8]>,
+        new: Option<&[u8]>,
+    ) -> Result<bool, MetaError> {
+        self.ensure_writable()?;
+        let changed = self
+            .store
+            .compare_exchange_xattr(ino, name, expected, new)
+            .await?;
+        if changed {
+            self.inode_cache.invalidate_inode(ino).await;
+            self.invalidate_open_file_cache_inode(ino).await;
+        }
+        Ok(changed)
+    }
+
     fn ensure_writable(&self) -> Result<(), MetaError> {
         if self.options.read_only {
             Err(MetaError::NotSupported(

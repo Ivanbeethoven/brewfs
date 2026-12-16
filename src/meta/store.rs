@@ -1403,6 +1403,39 @@ pub trait MetaStore: Send + Sync {
 
     // ---------- Extended attribute & ACL ----------
 
+    /// Read one attribute across a directory page. Missing children can race a listing.
+    async fn get_xattr_batch(
+        &self,
+        inodes: &[i64],
+        name: &str,
+    ) -> Result<Vec<Option<Vec<u8>>>, MetaError> {
+        let mut out = Vec::with_capacity(inodes.len());
+        for &ino in inodes {
+            match self.get_xattr(ino, name).await {
+                Ok(value) => out.push(value),
+                Err(MetaError::NotFound(_)) => out.push(None),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(out)
+    }
+
+    fn supports_xattr_cas(&self) -> bool {
+        false
+    }
+
+    /// Compare and update an attribute on a live inode in one transaction.
+    /// None means absent. A mismatch leaves the value unchanged.
+    async fn compare_exchange_xattr(
+        &self,
+        _ino: i64,
+        _name: &str,
+        _expected: Option<&[u8]>,
+        _new: Option<&[u8]>,
+    ) -> Result<bool, MetaError> {
+        Err(MetaError::NotImplemented)
+    }
+
     async fn set_xattr(
         &self,
         inode: i64,

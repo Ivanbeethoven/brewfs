@@ -1836,6 +1836,17 @@ const SET_XATTR_LUA: &str = r#"
         return cjson.encode({ok=false, error='corrupt_xattr'})
     end
 
+    -- Optional CAS for a read/modify/write operation spanning multiple mounts.
+    -- Keep binary xattr values out of the JSON codec.
+    if ARGV[6] then
+        if node.deleted or node.attr.nlink == 0 then
+            return cjson.encode({ok=false, error='node_not_found'})
+        end
+        local old = redis.call('HGET', KEYS[2], ARGV[1])
+        if (ARGV[6] == 'absent' and old) or (ARGV[6] == 'present' and old ~= ARGV[7]) then
+            return cjson.encode({ok=false, error='changed'})
+        end
+    end
     local exists = redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1
     local create_only = ARGV[3] == '1'
     local replace_only = ARGV[4] == '1'
@@ -1859,7 +1870,11 @@ const SET_XATTR_LUA: &str = r#"
     if replacements ~= 1 then
         return cjson.encode({ok=false, error='corrupt_node'})
     end
-    redis.call('HSET', KEYS[2], ARGV[1], ARGV[2])
+    if ARGV[8] == 'delete' then
+        redis.call('HDEL', KEYS[2], ARGV[1])
+    else
+        redis.call('HSET', KEYS[2], ARGV[1], ARGV[2])
+    end
     redis.call('SET', KEYS[1], updated_node)
     return cjson.encode({ok=true})
 "#;
@@ -3160,6 +3175,67 @@ impl MetaStore for RedisMetaStore {
                 Ok(())
             }
             None => Err(MetaError::Internal("unexpected Lua response".into())),
+        }
+    }
+
+    async fn get_xattr_batch(
+        &self,
+        inodes: &[i64],
+        name: &str,
+    ) -> Result<Vec<Option<Vec<u8>>>, MetaError> {
+        let mut out = Vec::with_capacity(inodes.len());
+        let mut conn = self.conn.clone();
+        for batch in inodes.chunks(512) {
+            let mut pipe = redis::pipe();
+            for &ino in batch {
+                pipe.cmd("HGET").arg(self.xattr_key(ino)).arg(name);
+            }
+            let values: Vec<Option<Vec<u8>>> =
+                pipe.query_async(&mut conn).await.map_err(redis_err)?;
+            out.extend(values);
+        }
+        Ok(out)
+    }
+
+    fn supports_xattr_cas(&self) -> bool {
+        true
+    }
+
+    async fn compare_exchange_xattr(
+        &self,
+        ino: i64,
+        name: &str,
+        expected: Option<&[u8]>,
+        new: Option<&[u8]>,
+    ) -> Result<bool, MetaError> {
+        let result: String = redis::Script::new(SET_XATTR_LUA)
+            .key(self.node_key(ino))
+            .key(self.xattr_key(ino))
+            .arg(name)
+            .arg(new.unwrap_or_default())
+            .arg(0)
+            .arg(0)
+            .arg(current_time())
+            .arg(if expected.is_some() {
+                "present"
+            } else {
+                "absent"
+            })
+            .arg(expected.unwrap_or_default())
+            .arg(if new.is_some() { "set" } else { "delete" })
+            .invoke_async(&mut self.conn.clone())
+            .await
+            .map_err(redis_err)?;
+        let response: LuaResponse =
+            serde_json::from_str(&result).map_err(|e| MetaError::Internal(e.to_string()))?;
+        match response.error.as_deref() {
+            Some("changed") => Ok(false),
+            Some("node_not_found") => Err(MetaError::NotFound(ino)),
+            None if response.ok => {
+                self.invalidate_nodes(&[ino]).await;
+                Ok(true)
+            }
+            error => Err(MetaError::Internal(format!("xattr CAS failed: {error:?}"))),
         }
     }
 
