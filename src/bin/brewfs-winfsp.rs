@@ -34,6 +34,18 @@ enum Command {
     Cancel(CancelArgs),
     /// List or restore retained files from a running mount.
     Trash(TrashArgs),
+    /// Salvage failed upload ranges offline, without overwriting existing data.
+    Recover {
+        /// New local output file. Keep it outside the mounted volume.
+        #[arg(long)]
+        output: std::path::PathBuf,
+        /// Permit zero-filled gaps only if the last recovered range ends at this size.
+        #[arg(long)]
+        sparse_size: Option<u64>,
+        /// Completed .ubc copies from one file and one write session.
+        #[arg(required = true)]
+        inputs: Vec<std::path::PathBuf>,
+    },
 }
 
 fn build_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
@@ -63,5 +75,10 @@ fn main() -> anyhow::Result<()> {
             runtime.block_on(run_cancel(args))
         }
         Command::Trash(args) => build_runtime()?.block_on(run_trash(args)),
+        Command::Recover {
+            output,
+            sparse_size,
+            inputs,
+        } => brewfs::winfsp_recovery::recover(&inputs, &output, sparse_size),
     }
 }

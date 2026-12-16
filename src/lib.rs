@@ -43,6 +43,10 @@ pub mod winfsp;
 #[path = "winfsp/data.rs"]
 pub(crate) mod winfsp_data;
 
+#[cfg(any(test, all(feature = "winfsp", windows)))]
+#[path = "winfsp/recovery.rs"]
+pub mod winfsp_recovery;
+
 pub(crate) mod tikv_transaction;
 pub(crate) mod utils;
 

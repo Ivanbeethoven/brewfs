@@ -433,6 +433,12 @@ async fn redis_report_winfsp_failed_upload_4mib() {
     assert_eq!(header["offset"], 0);
     assert_eq!(header["length"], data.len());
     assert_eq!(Sha256::digest(parts.next().unwrap()), Sha256::digest(&data));
+    let out = cache.path().join("salvaged.bin");
+    crate::winfsp_recovery::recover(std::slice::from_ref(&path), &out, None).unwrap();
+    assert_eq!(
+        Sha256::digest(std::fs::read(out).unwrap()),
+        Sha256::digest(&data)
+    );
     assert!(file.close().await.is_err());
     assert!(path.exists());
 }
@@ -709,6 +715,64 @@ async fn redis_report_winfsp_case_aliases() {
         win.winfsp_path("/Mixed/Case.txt".into()).await.unwrap(),
         "/Mixed/Case.txt"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires a local Redis 7+ binary, only uses private temporary sockets"]
+async fn redis_report_gc_scans_past_protected_pages() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let db = tempfile::tempdir().unwrap();
+    let server = Server::start(db.path(), 1).await;
+    let store = server.connect().await;
+    let mut conn = store.conn.clone();
+    let now = Utc::now();
+    let mut record = crate::meta::trash::ControlTrashMetadata {
+        original_path: "/protected".into(),
+        deleted_at: (now - Duration::days(8)).to_rfc3339(),
+        gc_version: 0,
+    };
+    let protected = serde_json::to_vec(&record).unwrap();
+    let mut pipe = redis::pipe();
+    for ino in 10000..19092 {
+        pipe.cmd("HSET")
+            .arg(DELETED_SET_KEY)
+            .arg(ino)
+            .arg("1")
+            .ignore()
+            .cmd("HSET")
+            .arg(store.xattr_key(ino))
+            .arg(CONTROL_TRASH_XATTR_NAME)
+            .arg(&protected)
+            .ignore();
+    }
+    let _: () = pipe.query_async(&mut conn).await.unwrap();
+    let cfg = BlockGcConfig::default();
+    // Pick a real second-page member instead of assuming a Redis hash order.
+    let (next, _) = store.trash_gc_page(0, cfg.batch_size).await.unwrap();
+    assert_ne!(next, 0);
+    let (_, second) = store.trash_gc_page(next, cfg.batch_size).await.unwrap();
+    let target = second[0].0;
+    record.gc_version = 1;
+    let _: usize = conn
+        .hset(
+            store.xattr_key(target),
+            CONTROL_TRASH_XATTR_NAME,
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .await
+        .unwrap();
+    let visits = Arc::new(AtomicUsize::new(0));
+    let observed = visits.clone();
+    let blocks = Arc::new(crate::chunk::store::InMemoryBlockStore::new());
+    let gc = BlockStoreGC::new(store.clone(), blocks).with_trash_guard(Arc::new(move |ino| {
+        assert_eq!(ino, target, "legacy entry reached the claim guard");
+        observed.fetch_add(1, Ordering::Relaxed);
+        false
+    }));
+    gc.run_gc_cycle_at(&cfg, now).await.unwrap();
+    assert_eq!(visits.load(Ordering::Relaxed), 1);
+    assert_eq!(pending(&store).await, (9092, 0));
 }
 
 async fn pending(store: &RedisMetaStore) -> (usize, usize) {

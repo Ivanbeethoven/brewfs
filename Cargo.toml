@@ -361,7 +361,7 @@ fuse = ["dep:asyncfuse"]
 fuse-io-uring-runtime = ["fuse", "asyncfuse/io-uring-runtime"]
 fuse-tokio-runtime = ["fuse", "asyncfuse/tokio-runtime"]
 # Windows native mount through WinFsp. Independent of the Linux FUSE stack.
-winfsp = ["dep:winfsp", "dep:winfsp-sys"]
+winfsp = ["dep:winfsp", "dep:winfsp-sys", "dep:tempfile"]
 gateway-s3 = ["dep:s3s", "dep:tower"]
 gateway-webdav = ["dep:dav-server", "dep:axum-server", "dep:rustls"]
 hdfs-sdk = []

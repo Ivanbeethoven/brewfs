@@ -133,8 +133,6 @@ try {
 
     if ($PeerRoot) {
         $remoteDir = Join-Path (Get-Item -LiteralPath $PeerRoot).FullName ([IO.Path]::GetFileName($dir))
-        $remote = Join-Path $remoteDir "remote.txt"
-        $probe = Join-Path $dir "remote.txt"
         function Assert-BrewFsVisibility([string]$Name,[bool]$Exists) {
             $timer = [Diagnostics.Stopwatch]::StartNew()
             while ([IO.File]::Exists($Name) -ne $Exists) {
@@ -145,16 +143,27 @@ try {
         }
         Assert-BrewFsVisibility (Join-Path $remoteDir "Case.txt") $true
         $null = Get-ChildItem -LiteralPath $remoteDir
-        Assert-BrewFsVisibility $remote $false
-        try {
-            [IO.File]::WriteAllText($probe,"peer")
-            Assert-BrewFsVisibility $remote $true
-            if ([IO.File]::ReadAllText($remote) -cne "peer") {throw "Wrong contents on peer"}
-            [IO.File]::Delete($probe)
+        for ($round = 1; $round -le 10; $round++) {
+            $name = "remote-$round.txt"
+            $remote = Join-Path $remoteDir $name
+            $probe = Join-Path $dir $name
             Assert-BrewFsVisibility $remote $false
-        } finally {
-            if ([IO.File]::Exists($probe)) { [IO.File]::Delete($probe) }
+            try {
+                [IO.File]::WriteAllText($probe,"peer")
+                $sinceClose = [Diagnostics.Stopwatch]::StartNew()
+                Assert-BrewFsVisibility $remote $true
+                # Read exactly once. Waiting for correct contents would hide a stale EOF.
+                $first = [IO.File]::ReadAllText($remote)
+                if ($first -cne "peer") {
+                    throw "Wrong contents on peer, round $round, first length $($first.Length), $($sinceClose.ElapsedMilliseconds) ms after close"
+                }
+                [IO.File]::Delete($probe)
+                Assert-BrewFsVisibility $remote $false
+            } finally {
+                if ([IO.File]::Exists($probe)) { [IO.File]::Delete($probe) }
+            }
         }
+        Write-Output "PASS all 10 peer first reads"
     }
 } finally {
     if (Test-Path -LiteralPath $path -PathType Leaf) {
