@@ -711,6 +711,11 @@ pub trait MetaStore: Send + Sync {
 
     async fn stat(&self, ino: i64) -> Result<Option<FileAttr>, MetaError>;
 
+    /// Read the current inode when a shared mount must bypass store-local caches.
+    async fn stat_uncached(&self, ino: i64) -> Result<Option<FileAttr>, MetaError> {
+        self.stat(ino).await
+    }
+
     async fn lookup(&self, parent: i64, name: &str) -> Result<Option<i64>, MetaError>;
 
     async fn lookup_with_attr(

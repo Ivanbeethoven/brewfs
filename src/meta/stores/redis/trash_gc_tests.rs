@@ -126,6 +126,15 @@ async fn redis_report_winfsp_attributes_streams_and_sparse_data() {
     assert!(t.delete(&b).await.is_err());
     new.delete(&a).await.unwrap();
     assert!(data::list(&b, ino).await.unwrap().is_empty());
+    let (big, _) = Stream::open(&a, ino, "big", true).await.unwrap();
+    let bytes = vec![b'B'; 65536];
+    big.write(&a, &bytes, 0, false, false).await.unwrap();
+    let error = big.write(&a, b"X", 65536, false, false).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
+    let (reopened, len) = Stream::open(&b, ino, "BIG", false).await.unwrap();
+    assert_eq!(len, 65536);
+    assert_eq!(reopened.bytes(&b).await.unwrap(), bytes);
+    reopened.delete(&b).await.unwrap();
     let peer = mount(test_client(&server, false).await);
     let mut reread = peer.open("/moved", OpenFlags::read_only()).await.unwrap();
     let mut result = vec![255; END + 2];
@@ -134,6 +143,87 @@ async fn redis_report_winfsp_attributes_streams_and_sparse_data() {
     assert!(result[4..END].iter().all(|&b| b == 0));
     assert_eq!(result[END], b'X');
     reread.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn redis_report_winfsp_peer_truncate_regrow() {
+    use crate::{
+        chunk::{layout::ChunkLayout, store::InMemoryBlockStore},
+        fs::{CallerIdentity, FileSystem, FileSystemConfig, OpenFlags},
+    };
+    // Exercise the real adapter when Redis is installed, with no TCP listener.
+    let exe = std::env::var_os("BREWFS_TEST_REDIS_BIN").unwrap_or_else(|| "redis-server".into());
+    if Command::new(exe)
+        .arg("--version")
+        .output()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        eprintln!("redis-server unavailable, skipping private Redis regression");
+        return;
+    }
+    let db = tempfile::tempdir().unwrap();
+    let server = Server::start(db.path(), 1).await;
+    let objects = Arc::new(InMemoryBlockStore::new());
+    let mount = |client| {
+        FileSystem::from_components(
+            ChunkLayout::default(),
+            objects.clone(),
+            client,
+            FileSystemConfig::default().with_caller(CallerIdentity::root()),
+        )
+        .unwrap()
+    };
+    let owner = mount(test_client(&server, false).await);
+    let observer = mount(test_client(&server, false).await);
+    for i in 0..10 {
+        let name = format!("/visible-{i}");
+        let mut writer = owner.create(&name).await.unwrap();
+        // Prime both the path and open caches before the first commit.
+        let mut empty = observer.open(&name, OpenFlags::read_only()).await.unwrap();
+        assert_eq!(empty.info().size(), 0);
+        empty.close().await.unwrap();
+        writer.write_winfsp(b"peer", 0, false, false).await.unwrap();
+        writer.flush().await.unwrap();
+        writer.close().await.unwrap();
+        let mut reader = observer.open(&name, OpenFlags::read_only()).await.unwrap();
+        let mut actual = [0; 5];
+        assert_eq!(reader.info().size(), 4);
+        assert_eq!(reader.read_at(&mut actual, 0).await.unwrap(), 4);
+        assert_eq!(&actual[..4], b"peer");
+        reader.close().await.unwrap();
+    }
+
+    const CUT: usize = 4096;
+    const END: usize = 17080;
+    for offset in [14884usize, 0] {
+        let name = format!("/peer-truncate-{offset}");
+        let first = mount(test_client(&server, false).await);
+        let mut held = first.create(&name).await.unwrap();
+        let peer = mount(test_client(&server, false).await);
+        let mut writer = peer.open(&name, OpenFlags::read_write()).await.unwrap();
+        let data = vec![0x48; END - offset];
+        let (n, _) = writer
+            .write_winfsp(&data, offset as u64, false, false)
+            .await
+            .unwrap();
+        assert_eq!(n, data.len());
+        writer.flush().await.unwrap();
+        writer.close().await.unwrap();
+
+        // The first client may still have the initial zero length cached.
+        held.set_size_winfsp(CUT as u64, false).await.unwrap();
+        held.set_size_winfsp(END as u64, false).await.unwrap();
+        held.close().await.unwrap();
+
+        let fresh = mount(test_client(&server, false).await);
+        let mut reader = fresh.open(&name, OpenFlags::read_only()).await.unwrap();
+        let mut actual = vec![0xff; END + 1];
+        assert_eq!(reader.read_at(&mut actual, 0).await.unwrap(), END);
+        let prefix = if offset == 0 { 0x48 } else { 0 };
+        assert!(actual[..CUT].iter().all(|&b| b == prefix));
+        assert!(actual[CUT..END].iter().all(|&b| b == 0), "offset={offset}");
+        reader.close().await.unwrap();
+    }
 }
 
 const DELETED: usize = 9080;

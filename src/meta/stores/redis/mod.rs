@@ -2388,6 +2388,10 @@ impl RedisMetaStore {
             return Ok(cached);
         }
 
+        self.fetch_node(ino).await
+    }
+
+    async fn fetch_node(&self, ino: i64) -> Result<Option<StoredNode>, MetaError> {
         let mut conn = self.conn.clone();
         let data: Option<Vec<u8>> = conn.get(self.node_key(ino)).await.map_err(redis_err)?;
         let result = if let Some(bytes) = data {
@@ -2869,6 +2873,65 @@ impl RedisMetaStore {
         }
     }
 
+    fn node_cas() -> redis::Script {
+        redis::Script::new(
+            r#"
+            if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+            redis.call('SET', KEYS[1], ARGV[2])
+            return 1
+        "#,
+        )
+    }
+
+    async fn update_size(
+        &self,
+        ino: i64,
+        size: u64,
+        chunk_size: Option<u64>,
+    ) -> Result<(), MetaError> {
+        // A different mount may have extended this file since our last lookup.
+        // A stale length can turn a shrink into a grow and leave its tail live.
+        let key = self.node_key(ino);
+        let mut conn = self.conn.clone();
+        let cas = Self::node_cas();
+        for _ in 0..32 {
+            let raw: Option<Vec<u8>> = conn.get(&key).await.map_err(redis_err)?;
+            let raw = raw.ok_or(MetaError::NotFound(ino))?;
+            let mut node: StoredNode =
+                serde_json::from_slice(&raw).map_err(|e| MetaError::Internal(e.to_string()))?;
+            let old_size = node.attr.size;
+            node.attr.size = size;
+            if size < old_size {
+                if let Some(chunk_size) = chunk_size {
+                    self.prune_slices_for_truncate(ino, size, old_size, chunk_size)
+                        .await?;
+                }
+                node.attr.clamp_blocks_to_size();
+            }
+            let now = current_time();
+            node.attr.mtime = now;
+            node.attr.ctime = now;
+            let data = serde_json::to_vec(&node).map_err(|e| MetaError::Internal(e.to_string()))?;
+            let changed: bool = cas
+                .key(&key)
+                .arg(&raw)
+                .arg(data)
+                .invoke_async(&mut conn)
+                .await
+                .map_err(redis_err)?;
+            self.node_cache.invalidate(&ino).await;
+            if changed {
+                return Ok(());
+            }
+            // Re-read before retrying to preserve a concurrent rename, unlink
+            // or attribute change and re-plan if a peer extended the file.
+            tokio::task::yield_now().await;
+        }
+        Err(MetaError::Internal(
+            "concurrent Redis size updates exceeded retry limit".into(),
+        ))
+    }
+
     async fn prune_slices_for_truncate(
         &self,
         ino: i64,
@@ -3338,6 +3401,10 @@ impl MetaStore for RedisMetaStore {
             self.name(),
         );
         Ok(self.get_node(ino).await?.map(|n| n.as_file_attr()))
+    }
+
+    async fn stat_uncached(&self, ino: i64) -> Result<Option<FileAttr>, MetaError> {
+        Ok(self.fetch_node(ino).await?.map(|n| n.as_file_attr()))
     }
 
     /// Batch stat implementation using Redis MGET for optimal performance
@@ -4195,13 +4262,7 @@ impl MetaStore for RedisMetaStore {
         // must never be recreated from the local cache.
         let key = self.node_key(ino);
         let mut conn = self.conn.clone();
-        let cas = redis::Script::new(
-            r#"
-            if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
-            redis.call('SET', KEYS[1], ARGV[2])
-            return 1
-        "#,
-        );
+        let cas = Self::node_cas();
         for _ in 0..32 {
             let raw: Option<Vec<u8>> = conn.get(&key).await.map_err(redis_err)?;
             let raw = raw.ok_or(MetaError::NotFound(ino))?;
@@ -4299,16 +4360,7 @@ impl MetaStore for RedisMetaStore {
             crate::observability::MetadataOp::SetFileSize,
             self.name(),
         );
-        let mut node = self.get_node(ino).await?.ok_or(MetaError::NotFound(ino))?;
-        let now = current_time();
-        let old_size = node.attr.size;
-        node.attr.size = size;
-        if size < old_size {
-            node.attr.clamp_blocks_to_size();
-        }
-        node.attr.mtime = now;
-        node.attr.ctime = now;
-        self.save_node(&node).await
+        self.update_size(ino, size, None).await
     }
 
     #[tracing::instrument(level = "trace", skip(self), fields(ino, size))]
@@ -4352,18 +4404,7 @@ impl MetaStore for RedisMetaStore {
             crate::observability::MetadataOp::Truncate,
             self.name(),
         );
-        let mut node = self.get_node(ino).await?.ok_or(MetaError::NotFound(ino))?;
-        let old_size = node.attr.size;
-        let now = current_time();
-        self.prune_slices_for_truncate(ino, size, old_size, chunk_size)
-            .await?;
-        node.attr.size = size;
-        if size < old_size {
-            node.attr.clamp_blocks_to_size();
-        }
-        node.attr.mtime = now;
-        node.attr.ctime = now;
-        self.save_node(&node).await
+        self.update_size(ino, size, Some(chunk_size)).await
     }
 
     #[tracing::instrument(

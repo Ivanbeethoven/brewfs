@@ -95,11 +95,28 @@ where
         if limit == 0 || self.chunk_size == 0 {
             return Ok(());
         }
-        let (next, entries) = self
-            .meta_store
-            .trash_gc_page(self.trash_cursor.load(Ordering::Relaxed), limit)
-            .await?;
+        // Protected or young records can fill many pages. Advance over a
+        // bounded number of idle pages without multiplying the delete budget.
+        for _ in 0..4 {
+            if self.expire_trash_page(limit, now).await? {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    /// Stop at the end of a scan or after one page containing cleanup work.
+    async fn expire_trash_page(
+        &self,
+        limit: usize,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, MetaError> {
+        let cursor = self.trash_cursor.load(Ordering::Relaxed);
+        let (next, entries) = self.meta_store.trash_gc_page(cursor, limit).await?;
         self.trash_cursor.store(next, Ordering::Relaxed);
+        let mut attempted = 0usize;
+        let mut busy = 0usize;
         for (ino, raw) in entries {
             // A missing record here denotes a previously claimed, resumable job.
             if let Some(raw) = raw {
@@ -123,9 +140,14 @@ where
                 let Ok(age) = now.signed_duration_since(deleted_at).to_std() else {
                     continue;
                 };
-                if age.as_secs() < retention || !(self.trash_guard)(ino) {
+                if age.as_secs() < retention {
                     continue;
                 }
+                if !(self.trash_guard)(ino) {
+                    busy += 1;
+                    continue;
+                }
+                attempted += 1;
                 match self.meta_store.claim_trash(ino, &raw).await {
                     Ok(true) => {}
                     Ok(false) => continue, // Restore or a newer deletion won.
@@ -134,6 +156,8 @@ where
                         continue;
                     }
                 }
+            } else {
+                attempted += 1;
             }
             if let Err(error) = self
                 .meta_store
@@ -143,7 +167,8 @@ where
                 warn!(ino, %error, "could not queue trash slices, will retry");
             }
         }
-        Ok(())
+        debug!(cursor, next, attempted, busy, "trash GC page");
+        Ok(next == 0 || next == cursor || attempted != 0)
     }
     pub fn start(self, config: BlockGcConfig) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {

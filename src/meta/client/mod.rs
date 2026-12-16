@@ -2191,7 +2191,17 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
 
     #[tracing::instrument(level = "trace", skip(self), fields(ino))]
     async fn stat(&self, ino: i64) -> Result<Option<FileAttr>, MetaError> {
-        self.cached_stat(ino).await
+        let attr = self.cached_stat(ino).await?;
+        // A peer can create an entry before its first data commit. An empty
+        // snapshot must not pin subsequent opens at EOF until cache expiry.
+        if self.options.revalidate_shared_metadata
+            && attr
+                .as_ref()
+                .is_some_and(|a| a.kind == FileType::File && a.size == 0)
+        {
+            return self.stat_fresh(ino).await;
+        }
+        Ok(attr)
     }
 
     #[tracing::instrument(level = "trace", skip(self), fields(ino))]
@@ -2200,7 +2210,11 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
 
         self.metrics.record_open_fresh_stat();
         let _metadata_rpc = self.metadata_rpc_timer();
-        let attr = self.store.stat(inode).await?;
+        let attr = if self.options.revalidate_shared_metadata {
+            self.store.stat_uncached(inode).await?
+        } else {
+            self.store.stat(inode).await?
+        };
         drop(_metadata_rpc);
         match &attr {
             Some(a) => {
@@ -2232,7 +2246,9 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
         let eligible = self.open_file_cache_eligible(read, write, append);
 
         if eligible && let Some(cache) = &self.open_file_cache {
-            if let Some(attr) = cache.attr(inode).await {
+            if let Some(attr) = cache.attr(inode).await
+                && (!self.options.revalidate_shared_metadata || attr.size != 0)
+            {
                 self.metrics.record_open_file_cache_hit();
                 return Ok(Some(attr));
             }

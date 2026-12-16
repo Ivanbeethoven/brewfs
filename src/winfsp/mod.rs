@@ -247,7 +247,8 @@ where
     dir_buffer: DirBuffer,
     delete_on_close: AtomicBool,
     stream: Option<data::Stream>,
-    stream_write: bool,
+    writable: bool,
+    stream_error: StdMutex<Option<ErrorKind>>,
     attributes: AtomicU32,
     handle: StdMutex<Option<crate::fs::File<S, dyn MetaStore>>>,
 }
@@ -256,6 +257,15 @@ impl<S> WinFile<S>
 where
     S: BlockStore + Send + Sync + 'static,
 {
+    // A provider can split one logical stream write into multiple calls.
+    // Report a rejected fragment again on flush, scoped to this handle only.
+    fn stream_result<T>(&self, result: io::Result<T>) -> winfsp::Result<T> {
+        result.map_err(|error| {
+            *self.stream_error.lock().expect("stream error lock") = Some(error.kind());
+            fsp_from_io(error)
+        })
+    }
+
     fn path(&self) -> String {
         self.path.lock().expect("path lock").clone()
     }
@@ -512,7 +522,8 @@ where
             ino,
             is_dir: stat.is_dir(),
             stream,
-            stream_write: writable,
+            writable,
+            stream_error: StdMutex::new(None),
             attributes: AtomicU32::new(attrs),
             dir_buffer: DirBuffer::new(),
             delete_on_close: AtomicBool::new(false),
@@ -645,6 +656,17 @@ where
                 "winfsp cleanup delete denied by role"
             );
         }
+        // Cleanup is the last user handle closing. WinFsp may defer Close
+        // until after a peer has already opened the newly created name.
+        if !requested_delete
+            && context.writable
+            && context.stream.is_none()
+            && !self.fs.upload_cancelled(context.ino)
+            && let Some(file) = context.handle.lock().expect("handle lock").as_ref()
+            && let Err(error) = self.block(file.flush())
+        {
+            tracing::warn!(ino = context.ino, %error, "WinFsp cleanup flush failed");
+        }
         if should_delete {
             self.close_handle(context);
             let path = context.path();
@@ -677,6 +699,11 @@ where
         // copy tool's close path finishes promptly.
         if self.fs.upload_cancelled(context.ino) {
             return Ok(());
+        }
+        if context.stream.is_some()
+            && let Some(error) = context.stream_error.lock().expect("stream error lock").take()
+        {
+            return Err(fsp_from_io(error.into()));
         }
         if context.stream.is_none()
             && let Some(file) = context.handle.lock().expect("handle lock").as_ref()
@@ -745,11 +772,10 @@ where
             .as_mut()
             .ok_or(FspError::NTSTATUS(STATUS_INVALID_PARAMETER as i32))?;
         if let Some(stream) = context.stream {
-            if !context.stream_write {
+            if !context.writable {
                 return Err(fsp_from_io(ErrorKind::PermissionDenied.into()));
             }
-            self.block(stream.resize(self.fs.meta_layer(), 0, false))
-                .map_err(fsp_from_io)?;
+            context.stream_result(self.block(stream.resize(self.fs.meta_layer(), 0, false)))?;
             *file_info = file_info_from_stat(file.info());
             file_info.file_size = 0;
             file_info.allocation_size = 0;
@@ -956,11 +982,14 @@ where
             .as_mut()
             .ok_or(FspError::NTSTATUS(STATUS_INVALID_PARAMETER as i32))?;
         let eof = if let Some(stream) = context.stream {
-            if !context.stream_write {
+            if !context.writable {
                 return Err(fsp_from_io(ErrorKind::PermissionDenied.into()));
             }
-            self.block(stream.resize(self.fs.meta_layer(), new_size, set_allocation_size))
-                .map_err(fsp_from_io)?
+            context.stream_result(self.block(stream.resize(
+                self.fs.meta_layer(),
+                new_size,
+                set_allocation_size,
+            )))?
         } else {
             self.block(file.set_size_winfsp(new_size, set_allocation_size))
                 .map_err(fsp_from_io)?
@@ -1016,17 +1045,16 @@ where
             return Err(FspError::NTSTATUS(STATUS_INVALID_PARAMETER as i32));
         };
         let (written, eof) = if let Some(stream) = context.stream {
-            if !context.stream_write {
+            if !context.writable {
                 return Err(fsp_from_io(ErrorKind::PermissionDenied.into()));
             }
-            self.block(stream.write(
+            context.stream_result(self.block(stream.write(
                 self.fs.meta_layer(),
                 buffer,
                 offset,
                 write_to_eof,
                 constrained_io,
-            ))
-            .map_err(fsp_from_io)?
+            )))?
         } else {
             self.block(file.write_winfsp(buffer, offset, write_to_eof, constrained_io))
                 .map_err(fsp_from_io)?
