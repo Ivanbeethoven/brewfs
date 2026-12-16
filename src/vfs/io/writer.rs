@@ -1862,6 +1862,8 @@ struct Shared<B, M> {
     memory_budget: Option<MemoryBudget>,
     /// Monotonically incremented for dirty-slice ordering.
     write_order: AtomicU64,
+    /// Unique to this file writer, across volumes and restarts. Only allocated on failure.
+    recovery_session: OnceLock<uuid::Uuid>,
     /// Monotonically incremented on each write.  Used together with
     /// `last_flushed_gen` to let `has_pending()` avoid a lock acquisition
     /// when no new data has arrived since the last successful flush.
@@ -2485,6 +2487,7 @@ where
             writeback_cleanup_probe: OnceLock::new(),
             memory_budget,
             write_order: AtomicU64::new(0),
+            recovery_session: OnceLock::new(),
             write_gen: AtomicU64::new(0),
             last_flushed_gen: AtomicU64::new(0),
             recent_pending_upload,

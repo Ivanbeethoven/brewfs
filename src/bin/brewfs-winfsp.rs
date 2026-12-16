@@ -42,6 +42,9 @@ enum Command {
         /// Permit zero-filled gaps only if the last recovered range ends at this size.
         #[arg(long)]
         sparse_size: Option<u64>,
+        /// Match the original whole-file SHA-256 before publishing the output.
+        #[arg(long)]
+        expected_sha256: Option<String>,
         /// Completed .ubc copies from one file and one write session.
         #[arg(required = true)]
         inputs: Vec<std::path::PathBuf>,
@@ -78,7 +81,13 @@ fn main() -> anyhow::Result<()> {
         Command::Recover {
             output,
             sparse_size,
+            expected_sha256,
             inputs,
-        } => brewfs::winfsp_recovery::recover(&inputs, &output, sparse_size),
+        } => brewfs::winfsp_recovery::recover_verified(
+            &inputs,
+            &output,
+            sparse_size,
+            expected_sha256.as_deref(),
+        ),
     }
 }

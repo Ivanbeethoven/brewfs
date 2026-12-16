@@ -7,9 +7,18 @@ use std::path::{Path, PathBuf};
 
 fn persist(
     root: &Path,
-    header: serde_json::Value,
+    mut header: serde_json::Value,
     pages: Vec<(usize, Vec<Bytes>)>,
 ) -> anyhow::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    // This runs on the blocking pool, after freezing the slice and releasing its lock.
+    let mut hash = Sha256::new();
+    for (_, chunks) in &pages {
+        for bytes in chunks {
+            hash.update(bytes);
+        }
+    }
+    header["payload_sha256"] = serde_json::Value::String(hex::encode(hash.finalize()));
     let mut dirs = std::fs::DirBuilder::new();
     dirs.recursive(true);
     #[cfg(unix)]
@@ -63,7 +72,8 @@ where
             let len = s.data.len();
             let blocks = len.div_ceil(u64::from(s.data.block_size())) as usize;
             let header = serde_json::json!({
-                "version": 1, "inode": ino, "chunk_id": s.chunk_id, "slice_id": s.slice_id,
+                "version": 2, "inode": ino, "chunk_id": s.chunk_id, "slice_id": s.slice_id,
+                "writer_session": self.shared.recovery_session.get_or_init(uuid::Uuid::new_v4),
                 "offset": index * self.shared.config.layout.chunk_size + s.offset,
                 "length": len, "write_order": s.write_order, "written_ranges": s.data.written_ranges(),
             });

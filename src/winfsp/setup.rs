@@ -482,6 +482,18 @@ async fn prepare_mount(args: &mut MountConfig, service: bool) -> anyhow::Result<
     let mount_point_str = mount_point.to_string_lossy().into_owned();
 
     namespace_flat_volume_cache(args)?;
+    let copies = args.cache.cache_root.join("failed-uploads");
+    match crate::winfsp_recovery::has_copies(&copies) {
+        Ok(true) => eprintln!(
+            "[brewfs-winfsp] WARNING: previous upload recovery files in {}. Preserve them and inspect completed .ubc files with 'recover --help'. No automatic replay.",
+            copies.display()
+        ),
+        Err(error) => eprintln!(
+            "[brewfs-winfsp] WARNING: cannot check recovery directory {}: {error}",
+            copies.display()
+        ),
+        Ok(false) => {}
+    }
     let layout = ChunkLayout {
         chunk_size: args.chunk_size,
         block_size: args.block_size,

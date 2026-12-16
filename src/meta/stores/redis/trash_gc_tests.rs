@@ -541,9 +541,19 @@ async fn redis_report_winfsp_failed_upload_4mib() {
     assert_eq!(header["inode"], file.inode());
     assert_eq!(header["offset"], 0);
     assert_eq!(header["length"], data.len());
+    assert_eq!(header["version"], 2);
+    assert!(uuid::Uuid::parse_str(header["writer_session"].as_str().unwrap()).is_ok());
+    assert_eq!(header["payload_sha256"], hex::encode(Sha256::digest(&data)));
+    assert!(crate::winfsp_recovery::has_copies(path.parent().unwrap()).unwrap());
     assert_eq!(Sha256::digest(parts.next().unwrap()), Sha256::digest(&data));
     let out = cache.path().join("salvaged.bin");
-    crate::winfsp_recovery::recover(std::slice::from_ref(&path), &out, None).unwrap();
+    crate::winfsp_recovery::recover_verified(
+        std::slice::from_ref(&path),
+        &out,
+        None,
+        Some(&hex::encode(Sha256::digest(&data))),
+    )
+    .unwrap();
     assert_eq!(
         Sha256::digest(std::fs::read(out).unwrap()),
         Sha256::digest(&data)
@@ -857,11 +867,24 @@ async fn redis_report_gc_scans_past_protected_pages() {
     }
     let _: () = pipe.query_async(&mut conn).await.unwrap();
     let cfg = BlockGcConfig::default();
-    // Pick a real second-page member instead of assuming a Redis hash order.
-    let (next, _) = store.trash_gc_page(0, cfg.batch_size).await.unwrap();
-    assert_ne!(next, 0);
-    let (_, second) = store.trash_gc_page(next, cfg.batch_size).await.unwrap();
-    let target = second[0].0;
+    // Choose the last populated HSCAN page of this stable index. The
+    // record update below does not change the deleted-file hash itself.
+    let mut cursor = 0;
+    let mut pages = 0usize;
+    let mut last = None;
+    loop {
+        let (next, page) = store.trash_gc_page(cursor, cfg.batch_size).await.unwrap();
+        pages += 1;
+        if let Some((ino, _)) = page.last() {
+            last = Some((*ino, pages));
+        }
+        if next == 0 {
+            break;
+        }
+        cursor = next;
+    }
+    let (target, last_page) = last.unwrap();
+    assert!(last_page > 4);
     record.gc_version = 1;
     let _: usize = conn
         .hset(
@@ -881,8 +904,17 @@ async fn redis_report_gc_scans_past_protected_pages() {
             observed.fetch_add(1, Ordering::Relaxed);
             false
         }));
-    gc.run_gc_cycle_at(&cfg, now).await.unwrap();
+    let started = std::time::Instant::now();
+    let cycles = last_page.div_ceil(4);
+    for _ in 0..cycles {
+        assert_eq!(visits.load(Ordering::Relaxed), 0);
+        gc.run_gc_cycle_at(&cfg, now).await.unwrap();
+    }
     assert_eq!(visits.load(Ordering::Relaxed), 1);
+    eprintln!(
+        "9091 protected entries: reached busy candidate on page {last_page}/{pages} in {cycles} cycles ({:?} of work)",
+        started.elapsed()
+    );
     assert_eq!(pending(&store).await, (9092, 0));
 }
 

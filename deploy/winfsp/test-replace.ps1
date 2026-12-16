@@ -25,6 +25,8 @@ public static class BrewFSReplaceProbe {
         return SetFileSecurityW(path,4,dacl)?0:Marshal.GetLastWin32Error();
     }
     public static int Replace(string path,string source,string backup) {
+        // PowerShell converts $null to an empty string for a managed string parameter.
+        if (String.IsNullOrEmpty(backup)) backup = null;
         return ReplaceFileW(path,source,backup,0,IntPtr.Zero,IntPtr.Zero)?0:Marshal.GetLastWin32Error();
     }
 }

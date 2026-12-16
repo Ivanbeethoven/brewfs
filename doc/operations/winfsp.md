@@ -168,11 +168,12 @@ Linux 默认构建（`default = fuse-io-uring-runtime + gateway-s3 + gateway-web
   PowerShell `Set-Content -Stream` 可能把一次命令分成多次写入并忽略部分错误。
   之前成功的片段仍然存在。写之前检查编码后的实际字节数和所有流的总量，
   重要数据用普通文件，写完后通过独立句柄核对实际内容。不要依赖脚本的成功提示。
-  Windows PowerShell 用户可在 PowerShell 7 中运行
+  Windows PowerShell 5.1 所用的 .NET Framework 可能拒绝带流名的路径，请在 PowerShell 7 中运行
   `./deploy/winfsp/write-stream.ps1 -LiteralPath Z:\sample.txt -Stream Note -Bytes ([Text.Encoding]::UTF8.GetBytes('note'))`。
   脚本在打开流前检查总量，使用单次写入和显式 Flush，再用独立句柄核对字节。
   同一流请使用单一写入端。写入、调整长度和回读是多个操作，执行失败后应保留原始数据并核对流。
   `-CheckStreams` 在 PowerShell 7 下会调用同目录的该脚本验证容量边界。
+  Windows PowerShell 5.1 下只检查小流，不覆盖容量边界。
 - 文件名保留原始 Unicode 序列，不进行 NFC/NFD 归一化。视觉相同的名称可能是不同文件。
   升级前应按原始名称核对重名条目，避免自动合并或覆盖。
 - 卷不持久化 Windows ACL 或重解析点。

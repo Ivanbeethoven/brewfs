@@ -1,7 +1,8 @@
-//! Offline salvage of version 1 upload-before-commit recovery copies.
+//! Offline salvage of v1 and v2 upload-before-commit recovery copies.
 //! A backup covers failed ranges only. Never replay into a live inode.
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -10,6 +11,8 @@ use std::path::{Path, PathBuf};
 struct Header {
     version: u32,
     inode: i64,
+    writer_session: Option<uuid::Uuid>,
+    payload_sha256: Option<String>,
     offset: u64,
     length: u64,
     written_ranges: Vec<(u64, u64)>,
@@ -22,12 +25,45 @@ struct Range {
     position: u64,
 }
 
+/// Startup only probes this volume's directory. Never replay or delete these files.
+pub fn has_copies(dir: &Path) -> io::Result<bool> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        if matches!(
+            entry.path().extension().and_then(|e| e.to_str()),
+            Some("ubc" | "partial")
+        ) && entry.file_type()?.is_file()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn check_digest(reader: &mut impl Read, expected: &str, label: &str) -> Result<()> {
+    let digest: [u8; 32] = hex::decode(expected)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("expected a 64-character SHA-256"))?;
+    let mut hash = Sha256::new();
+    io::copy(reader, &mut hash)?;
+    ensure!(hash.finalize()[..] == digest, "{label} SHA-256 mismatch");
+    Ok(())
+}
+
 fn open_copy(path: &Path) -> Result<(BufReader<File>, Header, u64)> {
     ensure!(
         path.extension().is_some_and(|ext| ext == "ubc"),
         "expected a completed .ubc copy"
     );
-    let file = File::open(path)?;
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1); // FILE_SHARE_READ
+    let file = options.open(path)?;
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "expected a regular file");
     let mut input = BufReader::new(file);
@@ -37,7 +73,11 @@ fn open_copy(path: &Path) -> Result<(BufReader<File>, Header, u64)> {
         .read_until(b'\n', &mut json)? as u64;
     ensure!(json.last() == Some(&b'\n'), "missing or oversized header");
     let h: Header = serde_json::from_slice(&json)?;
-    ensure!(h.version == 1, "unsupported backup version {}", h.version);
+    match (h.version, h.writer_session, &h.payload_sha256) {
+        (1, None, None) => {}
+        (2, Some(session), Some(_)) if !session.is_nil() => {}
+        _ => anyhow::bail!("unsupported or incomplete v{} recovery header", h.version),
+    }
     ensure!(
         metadata.len().checked_sub(header_len) == Some(h.length),
         "payload length mismatch"
@@ -49,14 +89,28 @@ fn open_copy(path: &Path) -> Result<(BufReader<File>, Header, u64)> {
             .is_some_and(|n| n <= i64::MAX as u64),
         "file offset overflow"
     );
+    if let Some(expected) = &h.payload_sha256 {
+        check_digest(&mut input, expected, "payload")?;
+    }
     Ok((input, h, header_len))
 }
 
 /// Reconstruct the specified independent slices into a new local file.
 /// Supplying a sparse size explicitly accepts zero-filled missing ranges.
 pub fn recover(inputs: &[PathBuf], output: &Path, sparse_size: Option<u64>) -> Result<()> {
+    recover_verified(inputs, output, sparse_size, None)
+}
+
+/// Only publish the new file if it matches the supplied original digest.
+pub fn recover_verified(
+    inputs: &[PathBuf],
+    output: &Path,
+    sparse_size: Option<u64>,
+    expected_sha256: Option<&str>,
+) -> Result<()> {
     ensure!(!inputs.is_empty(), "provide at least one .ubc file");
     let mut inode = None;
+    let mut session = None;
     let mut sources = Vec::new();
     let mut ranges = Vec::new();
     for (source, path) in inputs.iter().enumerate() {
@@ -65,6 +119,10 @@ pub fn recover(inputs: &[PathBuf], output: &Path, sparse_size: Option<u64>) -> R
         ensure!(
             *inode.get_or_insert(h.inode) == h.inode,
             "different inodes in the same recovery"
+        );
+        ensure!(
+            *session.get_or_insert(h.writer_session) == h.writer_session,
+            "different writer sessions or mixed backup versions"
         );
         for (start, end) in h.written_ranges {
             ensure!(start < end && end <= h.length, "invalid written range");
@@ -111,6 +169,10 @@ pub fn recover(inputs: &[PathBuf], output: &Path, sparse_size: Option<u64>) -> R
             "short read during recovery"
         );
     }
+    if let Some(expected) = expected_sha256 {
+        staged.rewind()?;
+        check_digest(&mut staged, expected, "recovered file")?;
+    }
     staged.as_file().sync_all()?;
     staged
         .persist_noclobber(output)
@@ -136,6 +198,50 @@ mod tests {
         });
         fs::write(&path, format!("{h}\n{data}")).unwrap();
         path
+    }
+
+    #[test]
+    fn check_sessions_integrity_and_startup_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(!has_copies(&root.join("absent")).unwrap());
+        fs::write(root.join("readme"), b"other").unwrap();
+        assert!(!has_copies(root).unwrap());
+        fs::write(root.join("interrupted.partial"), b"").unwrap();
+        assert!(has_copies(root).unwrap());
+        fs::remove_file(root.join("interrupted.partial")).unwrap();
+        let write = |name: &str, session: uuid::Uuid, offset: u64| {
+            let header = serde_json::json!({"version":2,"inode":42,"length":3,"offset":offset,
+                "writer_session":session,"written_ranges":[[0,3]],
+                "payload_sha256":hex::encode(Sha256::digest(b"abc"))});
+            let path = root.join(name);
+            fs::write(&path, format!("{header}\nabc")).unwrap();
+            path
+        };
+        let id = uuid::Uuid::new_v4();
+        let a = write("a.ubc", id, 0);
+        assert!(has_copies(root).unwrap());
+        let b = write("b.ubc", uuid::Uuid::new_v4(), 3);
+        let legacy = fixture(root, "old.ubc", 42, 3, "abc");
+        let out = root.join("out");
+        for other in [b, legacy] {
+            assert!(recover(&[a.clone(), other], &out, None).is_err());
+        }
+        let inputs = [a, write("c.ubc", id, 3)];
+        let digest = hex::encode(Sha256::digest(b"abcabc"));
+        assert!(recover_verified(&inputs, &out, None, Some(&"0".repeat(64))).is_err());
+        assert!(!out.exists());
+        recover_verified(&inputs, &out, None, Some(&digest)).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"abcabc");
+        let mut bytes = fs::read(&inputs[1]).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&inputs[1], bytes).unwrap();
+        let rejected = root.join("corrupt");
+        assert!(
+            format!("{:#}", recover(&inputs, &rejected, None).unwrap_err())
+                .contains("payload SHA-256 mismatch")
+        );
+        assert!(!rejected.exists());
     }
 
     #[test]
