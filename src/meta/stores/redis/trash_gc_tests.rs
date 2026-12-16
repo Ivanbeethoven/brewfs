@@ -451,7 +451,7 @@ async fn redis_report_winfsp_parallel_writes_reopen() {
         let mut file = peer.open(&name, OpenFlags::read_only()).await.unwrap();
         let mut actual = vec![0; BLOCK * COUNT + 1];
         assert_eq!(file.read_at(&mut actual, 0).await.unwrap(), BLOCK * COUNT);
-        for (i, block) in actual.chunks_exact(BLOCK).enumerate() {
+        for (i, block) in actual[..BLOCK * COUNT].chunks(BLOCK).enumerate() {
             assert!(
                 block.iter().all(|&b| b == i as u8 + 1),
                 "round={round} block={i}"
