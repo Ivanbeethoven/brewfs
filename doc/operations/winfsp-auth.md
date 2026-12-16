@@ -65,7 +65,7 @@ users:
 | 能力 | 允许的操作 |
 |---|---|
 | `read` | 读取文件、列目录、打开句柄（所有角色都应有） |
-| `write` | 写/截断/覆盖已有文件、修改属性与时间、向普通文件原样复制相同的合成 DACL |
+| `write` | 写入、截断、覆盖已有文件，修改属性与时间，在 Redis 卷上按属主权限设置显式 DACL |
 | `create` | 创建文件/目录 |
 | `delete` | 删除文件/目录，取消上传 |
 | `rename` | 重命名/移动 |
@@ -196,8 +196,12 @@ alice 使用错误 token 挂载失败（`authentication failed`）。
 ## 5. 局限与后续
 
 - 身份是**进程级**：不支持同一挂载进程内多个 Windows 用户的区分；需要每用户一个挂载（推荐）。
-- Windows ACL/SID 与 POSIX mode 的自动双向映射未实现；Windows 只读属性映射了属主写位，
-  复杂权限（ACL、继承、拒绝 ACE）不映射。
+- Windows ACL 与 POSIX mode 不自动转换。Windows 的只读属性映射属主写位。
+  Redis 挂载上显式 DACL 随 inode 持久化，由 WinFsp 对新打开的句柄执行访问检查。
+  设置 DACL 需要 `WRITE_DAC`、角色的 `write` 能力以及对应的 POSIX 属主或 root 身份。
+  移除自身的 `WRITE_DAC` 可能导致无法再次编辑，请先在临时文件中验证规则并备份。
+  已打开句柄保留原先获得的访问权。跨客户端改权时建议沿用持久 DACL 默认的零秒安全描述符缓存。
+  详情见 [WinFsp 权限范围与验收脚本](winfsp.md)。
 - 没有 Windows 侧 `chmod/chown` 命令；权限管理目前通过 Linux FUSE/管理员工具完成。
   若需要 Windows 侧管理，可后续加一个基于同一后端配置的 `brewfs-winfsp chmod` 子命令。
 - token 为明文共享口令；users 文件需通过 Windows ACL 保护。

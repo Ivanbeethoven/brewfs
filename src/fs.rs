@@ -1224,6 +1224,15 @@ where
 
     /// Rename a file or directory.
     pub async fn rename(&self, old_path: &str, new_path: &str) -> io::Result<()> {
+        self.rename_with_policy(old_path, new_path, false).await
+    }
+
+    pub(crate) async fn rename_with_policy(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        noreplace: bool,
+    ) -> io::Result<()> {
         let old = Self::normalize_path(old_path);
         let new = Self::normalize_path(new_path);
         let log_ctx = self.log_context();
@@ -1301,6 +1310,15 @@ where
                 AccessMask::WRITE | AccessMask::EXEC,
                 &new_dir,
             )?;
+            if noreplace {
+                // A prior lookup cannot protect a destination created by a peer.
+                // Retain both parent permission checks and commit with NOREPLACE.
+                return self
+                    .meta_layer()
+                    .rename_noreplace(old_parent_ino, &old_name, new_dir_ino, new_name)
+                    .await
+                    .map_err(|e| meta_error_to_io(&new, e));
+            }
             self.meta_layer()
                 .rename_with_known_attrs(
                     old_parent_ino,
@@ -1503,6 +1521,19 @@ where
         result
     }
 
+    /// Open Windows handles remain bound to their inode when any client
+    /// renames the file or reuses the old name.
+    #[cfg(any(test, all(feature = "winfsp", windows)))]
+    pub(crate) async fn winfsp_handle_stat(&self, ino: i64) -> io::Result<FileStat> {
+        let attr = self
+            .vfs
+            .stat_ino_checked(ino)
+            .await
+            .map_err(io::Error::from)?
+            .ok_or(io::ErrorKind::NotFound)?;
+        Ok(FileStat::new(String::new(), ino, attr))
+    }
+
     /// Set file attributes.
     pub async fn set_attr(
         &self,
@@ -1514,35 +1545,71 @@ where
         let log_ctx = self.log_context();
         let result = async {
             let fi = self.resolve(&path, true).await?;
-            let attr = fi.attr();
-            if req.mode.is_some()
-                || req.uid.is_some()
-                || req.gid.is_some()
-                || flags.contains(SetAttrFlags::CLEAR_SUID)
-                || flags.contains(SetAttrFlags::CLEAR_SGID)
-            {
-                self.check_owner(attr, &path)?;
-            }
-            if req.size.is_some() {
-                self.check_access(attr, AccessMask::WRITE, &path)?;
-            }
-            if (req.atime.is_some()
-                || req.mtime.is_some()
-                || req.ctime.is_some()
-                || flags.contains(SetAttrFlags::SET_ATIME_NOW)
-                || flags.contains(SetAttrFlags::SET_MTIME_NOW))
-                && self.check_owner(attr, &path).is_err()
-            {
-                self.check_access(attr, AccessMask::WRITE, &path)?;
-            }
-            self.vfs
-                .set_attr(fi.inode(), req, flags)
-                .await
-                .map_err(io::Error::from)
+            self.set_attr_for_stat(&fi, &path, req, flags).await
         }
         .await;
         self.log_result(log_ctx.as_ref(), "set_attr", &path, &result);
         result
+    }
+
+    pub(crate) async fn set_attr_for_stat(
+        &self,
+        fi: &FileStat,
+        path: &str,
+        req: &SetAttrRequest,
+        flags: SetAttrFlags,
+    ) -> io::Result<FileAttr> {
+        let attr = fi.attr();
+        if req.mode.is_some()
+            || req.uid.is_some()
+            || req.gid.is_some()
+            || flags.contains(SetAttrFlags::CLEAR_SUID)
+            || flags.contains(SetAttrFlags::CLEAR_SGID)
+        {
+            self.check_owner(attr, path)?;
+        }
+        if req.size.is_some() {
+            self.check_access(attr, AccessMask::WRITE, path)?;
+        }
+        if (req.atime.is_some()
+            || req.mtime.is_some()
+            || req.ctime.is_some()
+            || flags.contains(SetAttrFlags::SET_ATIME_NOW)
+            || flags.contains(SetAttrFlags::SET_MTIME_NOW))
+            && self.check_owner(attr, path).is_err()
+        {
+            self.check_access(attr, AccessMask::WRITE, path)?;
+        }
+        self.vfs
+            .set_attr(fi.inode(), req, flags)
+            .await
+            .map_err(io::Error::from)
+    }
+
+    #[cfg(any(test, all(feature = "winfsp", windows)))]
+    pub(crate) async fn set_winfsp_dacl(
+        &self,
+        ino: i64,
+        permissions: u32,
+        record: &[u8],
+    ) -> io::Result<()> {
+        // Security requests belong to the opened inode, even after rename.
+        let attr = self
+            .meta_layer()
+            .store()
+            .stat_uncached(ino)
+            .await
+            .map_err(|e| meta_error_to_io("set_security", e))?
+            .ok_or(io::ErrorKind::NotFound)?;
+        self.check_owner(&attr, "set_security")?;
+        crate::winfsp_security::write(
+            self.meta_layer(),
+            ino,
+            permissions,
+            attr.kind == FileType::Dir,
+            record,
+        )
+        .await
     }
 
     /// Set an extended attribute on a path.

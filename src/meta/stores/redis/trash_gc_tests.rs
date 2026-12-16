@@ -29,6 +29,147 @@ use std::{
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a local Redis 7+ binary, only uses private temporary sockets"]
+async fn redis_report_winfsp_dacl_and_rename() {
+    use crate::{
+        chunk::{layout::ChunkLayout, store::InMemoryBlockStore},
+        fs::{CallerIdentity, FileSystem, FileSystemConfig},
+        winfsp_security::{self as acl, permission},
+    };
+    use std::io::ErrorKind;
+    let db = tempfile::tempdir().unwrap();
+    let blocks = Arc::new(InMemoryBlockStore::new());
+    let mount = |client, caller| {
+        FileSystem::from_components(
+            ChunkLayout::default(),
+            blocks.clone(),
+            client,
+            FileSystemConfig::default()
+                .with_permissions(true)
+                .with_caller(caller),
+        )
+        .unwrap()
+    };
+    let (ino, dir, expected) = {
+        let server = Server::start(db.path(), 1).await;
+        let a = test_client(&server, false).await;
+        let b = test_client(&server, false).await;
+        let fs = mount(a.clone(), CallerIdentity::root());
+        let peer = mount(b.clone(), CallerIdentity::root());
+        let other = mount(
+            test_client(&server, false).await,
+            CallerIdentity::new(1050, 1050, vec![1050]),
+        );
+        fs.mkdir("/folder").await.unwrap();
+        let dir = fs.stat("/folder").await.unwrap().inode();
+        let ino = fs.create_file("/base").await.unwrap();
+        let mut expected = acl::read(&a, ino, permission::ALL, false).await.unwrap();
+        expected[60] &= !2; // remove FILE_WRITE_DATA
+        let record = acl::encode(4, &expected).unwrap();
+        assert_eq!(
+            fs.set_winfsp_dacl(ino, permission::READ, &record)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            other
+                .set_winfsp_dacl(ino, permission::ALL, &record)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        fs.set_winfsp_dacl(ino, permission::ALL, &record)
+            .await
+            .unwrap();
+        fs.set_winfsp_dacl(dir, permission::ALL, &record)
+            .await
+            .unwrap();
+        assert_eq!(
+            acl::read(&b, ino, permission::ALL, false).await.unwrap(),
+            expected
+        );
+        fs.rename_with_policy("/base", "/folder/new", true)
+            .await
+            .unwrap();
+        assert_eq!(peer.stat("/folder/new").await.unwrap().inode(), ino);
+        fs.unlink("/folder/new").await.unwrap();
+        assert!(matches!(
+            a.restore_trash_for_control(&ino.to_string()).await,
+            ControlResponse::TrashRestored { .. }
+        ));
+        assert_eq!(
+            acl::read(&b, ino, permission::ALL, false).await.unwrap(),
+            expected
+        );
+        let fresh = fs.create_file("/base").await.unwrap();
+        let mut open = fs.create("/open").await.unwrap();
+        let open_ino = open.inode();
+        open.write_winfsp(b"before", 0, false, false).await.unwrap();
+        open.flush().await.unwrap();
+        peer.rename_with_policy("/open", "/folder/open", false)
+            .await
+            .unwrap();
+        let reused = peer.create_file("/open").await.unwrap();
+        open.write_winfsp(b"after", 6, false, false).await.unwrap();
+        open.flush().await.unwrap();
+        assert_eq!(fs.winfsp_handle_stat(open_ino).await.unwrap().size(), 11);
+        assert_eq!(fs.winfsp_handle_stat(reused).await.unwrap().size(), 0);
+        open.close().await.unwrap();
+        assert_ne!(
+            acl::read(&b, fresh, permission::ALL, false).await.unwrap(),
+            expected
+        );
+        assert_eq!(
+            fs.rename_with_policy("/base", "/folder/new", true)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs.stat("/base").await.unwrap().inode(), fresh);
+        for n in 0..16 {
+            let left = format!("/left-{n}");
+            let right = format!("/right-{n}");
+            let dest = format!("/folder/winner-{n}");
+            let one = fs.create_file(&left).await.unwrap();
+            let two = peer.create_file(&right).await.unwrap();
+            let (a, b) = tokio::join!(
+                fs.rename_with_policy(&left, &dest, true),
+                peer.rename_with_policy(&right, &dest, true)
+            );
+            let (winner, loser, path, err) = match (a, b) {
+                (Ok(()), Err(e)) => (one, two, &right, e),
+                (Err(e), Ok(())) => (two, one, &left, e),
+                pair => panic!("expected exactly one winner, got {pair:?}"),
+            };
+            assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+            let store = server.connect().await;
+            assert_eq!(
+                store.lookup(dir, &format!("winner-{n}")).await.unwrap(),
+                Some(winner)
+            );
+            assert_eq!(
+                store.lookup(store.root_ino(), &path[1..]).await.unwrap(),
+                Some(loser)
+            );
+        }
+        (ino, dir, expected)
+    };
+    let server = Server::start(db.path(), 2).await;
+    let c = test_client(&server, false).await;
+    for (id, directory) in [(ino, false), (dir, true)] {
+        assert_eq!(
+            acl::read(&c, id, permission::ALL, directory).await.unwrap(),
+            expected
+        );
+    }
+    assert_eq!(c.store().lookup(dir, "new").await.unwrap(), Some(ino));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local Redis 7+ binary, only uses private temporary sockets"]
 async fn redis_report_winfsp_attributes_streams_and_sparse_data() {
     use crate::{
         chunk::{layout::ChunkLayout, store::InMemoryBlockStore},

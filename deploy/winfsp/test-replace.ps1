@@ -1,7 +1,12 @@
 #requires -Version 5.1
 # Exercise the editor save sequence on a writable BrewFS WinFsp mount.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Root)
+param(
+    [Parameter(Mandatory)][string]$Root,
+    [string]$PeerRoot,
+    [switch]$CheckPersistentAcl,
+    [int]$VisibilityTimeoutMs = 5000
+)
 $ErrorActionPreference = 'Stop'
 if (-not ('BrewFSReplaceProbe' -as [type])) {
 Add-Type -TypeDefinition @'
@@ -78,11 +83,43 @@ try {
     $ace.AccessMask = $ace.AccessMask -band (-bnot 2)
     $bytes = [byte[]]::new($changed.BinaryLength)
     $changed.GetBinaryForm($bytes, 0)
-    if ([BrewFSReplaceProbe]::Copy($dst, $bytes) -eq 0 -or
-        [Convert]::ToBase64String([BrewFSReplaceProbe]::Dacl($dst)) -cne [Convert]::ToBase64String($expected)) {
-        throw 'Changed DACL accepted or applied'
+    $rc = [BrewFSReplaceProbe]::Copy($dst, $bytes)
+    if ($rc -ne 0) {
+        if ($CheckPersistentAcl -or $rc -ne 50 -or
+            [Convert]::ToBase64String([BrewFSReplaceProbe]::Dacl($dst)) -cne [Convert]::ToBase64String($expected)) {
+            throw "SetFileSecurityW changed DACL failed with $rc"
+        }
+        Write-Output 'PASS backend without ACL persistence rejected a DACL change'
+    } else {
+        try {
+            $paths = @($dst)
+            if ($PeerRoot) {
+                $paths += Join-Path (Join-Path $PeerRoot (Split-Path $dir -Leaf)) (Split-Path $dst -Leaf)
+            }
+            foreach ($path in $paths) {
+                $timer = [Diagnostics.Stopwatch]::StartNew()
+                while (-not [IO.File]::Exists($path) -and $timer.ElapsedMilliseconds -lt $VisibilityTimeoutMs) {
+                    Start-Sleep -Milliseconds 25
+                }
+                $actual = [BrewFSReplaceProbe]::Dacl($path)
+                if ([Convert]::ToBase64String($actual) -cne [Convert]::ToBase64String($bytes)) {
+                    throw "Changed DACL missing on $path"
+                }
+                try {
+                    $writer = [IO.File]::Open($path, 'Open', 'Write', 'ReadWrite')
+                    $writer.Dispose()
+                    throw "File still writable after revoking write data on $path"
+                } catch [UnauthorizedAccessException] { }
+            }
+            Write-Output 'PASS changed DACL readback and denial of a new write handle'
+        } finally {
+            $rc = [BrewFSReplaceProbe]::Copy($dst, $expected)
+            if ($rc) { throw "Cannot restore the original DACL (error $rc)" }
+        }
+        [IO.File]::WriteAllText($dst, 'writable again')
+        if ([IO.File]::ReadAllText($dst) -cne 'writable again') { throw 'Write after restore failed' }
+        Write-Output 'PASS restored original DACL and write access'
     }
-    Write-Output 'PASS rejected modified DACL'
 } finally {
     foreach ($path in @($dst,$tmp,$backup)) {
         if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }

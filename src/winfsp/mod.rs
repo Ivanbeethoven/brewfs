@@ -9,7 +9,8 @@
 
 pub mod control;
 pub(crate) mod monitor;
-mod security;
+use crate::winfsp_security as security;
+pub use crate::winfsp_security::permission;
 pub mod service;
 pub mod setup;
 
@@ -276,20 +277,8 @@ where
     }
 }
 
-/// Capability bits granted by a role in the users file.
-///
-/// The WinFsp process runs as one Windows user, so these capabilities apply to
-/// every request handled by this mount. They are enforced in addition to the
-/// normal POSIX permission checks in the BrewFS VFS.
-pub mod permission {
-    pub const READ: u32 = 1 << 0;
-    pub const WRITE: u32 = 1 << 1;
-    pub const CREATE: u32 = 1 << 2;
-    pub const DELETE: u32 = 1 << 3;
-    pub const RENAME: u32 = 1 << 4;
-    pub const TRASH: u32 = 1 << 5;
-    pub const ALL: u32 = READ | WRITE | CREATE | DELETE | RENAME | TRASH;
-}
+// Each Windows user mounts under one role. Windows DACLs supplement
+// the mount capabilities and POSIX checks.
 
 /// WinFsp file system context backed by a BrewFS volume.
 pub struct WinFs<S>
@@ -384,12 +373,26 @@ where
         Ok((path, stream.map(str::to_owned)))
     }
 
-    fn security(&self, directory: bool, buffer: Option<&mut [c_void]>) -> winfsp::Result<u64> {
-        security::copy_descriptor(self.permissions, directory, buffer)
+    fn security(
+        &self,
+        ino: i64,
+        directory: bool,
+        buffer: Option<&mut [c_void]>,
+    ) -> winfsp::Result<u64> {
+        let sd = self
+            .block(security::read(
+                self.fs.meta_layer(),
+                ino,
+                self.permissions,
+                directory,
+            ))
+            .map_err(fsp_from_io)?;
+        security::copy_descriptor(&sd, buffer)
             .ok_or(FspError::NTSTATUS(STATUS_BUFFER_OVERFLOW as i32))
     }
-    fn stat(&self, path: &str) -> winfsp::Result<FileStat> {
-        self.block(self.fs.stat(path)).map_err(fsp_from_io)
+    fn handle_stat(&self, context: &WinFile<S>) -> winfsp::Result<FileStat> {
+        self.block(self.fs.winfsp_handle_stat(context.ino))
+            .map_err(fsp_from_io)
     }
 
     fn lstat(&self, path: &str) -> winfsp::Result<FileStat> {
@@ -592,7 +595,11 @@ where
         }
         Ok(FileSecurity {
             reparse: false,
-            sz_security_descriptor: self.security(stat.is_dir(), security_descriptor)?,
+            sz_security_descriptor: self.security(
+                stat.inode(),
+                stat.is_dir(),
+                security_descriptor,
+            )?,
             attributes: attributes_for(&stat) | self.attributes(stat.inode())?,
         })
     }
@@ -694,6 +701,9 @@ where
             let path = context.path();
             let result = if let Some(stream) = context.stream {
                 self.block(stream.delete(self.fs.meta_layer()))
+            } else if !matches!(self.lstat(&path), Ok(stat) if stat.inode() == context.ino) {
+                // The old path may already refer to a different file.
+                Err(ErrorKind::NotFound.into())
             } else if context.is_dir {
                 self.block(self.fs.rmdir(&path))
             } else {
@@ -744,10 +754,7 @@ where
         context: &Self::FileContext,
         file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
-        let stat = self.stat(&context.path())?;
-        if context.ino != stat.inode() {
-            return Err(fsp_from_io(ErrorKind::NotFound.into()));
-        }
+        let stat = self.handle_stat(context)?;
         *file_info = file_info_from_stat(&stat);
         let attrs = self.attributes(context.ino)?;
         context.attributes.store(attrs, Ordering::Release);
@@ -768,7 +775,7 @@ where
         context: &Self::FileContext,
         security_descriptor: Option<&mut [c_void]>,
     ) -> winfsp::Result<u64> {
-        self.security(context.is_dir, security_descriptor)
+        self.security(context.ino, context.is_dir, security_descriptor)
     }
 
     fn set_security(
@@ -778,17 +785,16 @@ where
         modification_descriptor: winfsp::filesystem::ModificationDescriptor,
     ) -> winfsp::Result<()> {
         self.require(permission::WRITE)?;
-        if !context.is_dir
-            && context.stream.is_none()
-            && security::copy_is_unchanged(
-                self.permissions,
-                security_information,
-                modification_descriptor,
-            )
-        {
-            return Ok(());
+        if context.stream.is_some() {
+            return Err(fsp_from_io(ErrorKind::Unsupported.into()));
         }
-        Err(FspError::NTSTATUS(0xC000_00BBu32 as i32)) // STATUS_NOT_SUPPORTED
+        let record = security::modification(security_information, modification_descriptor)
+            .map_err(fsp_from_io)?;
+        self.block(
+            self.fs
+                .set_winfsp_dacl(context.ino, self.permissions, &record),
+        )
+        .map_err(fsp_from_io)
     }
 
     fn overwrite(
@@ -841,7 +847,21 @@ where
             return Err(FspError::NTSTATUS(STATUS_NOT_A_DIRECTORY as i32));
         }
         if marker.is_none() {
-            let path = context.path();
+            let mut path = context.path();
+            if !matches!(self.lstat(&path), Ok(stat) if stat.inode() == context.ino) {
+                // A directory can move via another handle. Never enumerate
+                // the directory that happened to take its old name.
+                let current = self
+                    .block(self.fs.meta_layer().store().get_paths(context.ino))
+                    .map_err(|e| fsp_from_io(crate::fs::meta_error_to_io(&path, e)))?;
+                path = current
+                    .into_iter()
+                    .find(
+                        |name| matches!(self.lstat(name), Ok(stat) if stat.inode() == context.ino),
+                    )
+                    .ok_or_else(|| fsp_from_io(ErrorKind::NotFound.into()))?;
+                context.set_path(path.clone());
+            }
             let entries = self.list_dir(&path)?;
             let inodes = entries
                 .iter()
@@ -910,12 +930,17 @@ where
     fn rename(
         &self,
         context: &Self::FileContext,
-        _file_name: &U16CStr,
+        file_name: &U16CStr,
         new_file_name: &U16CStr,
         replace_if_exists: bool,
     ) -> winfsp::Result<()> {
         self.require(permission::RENAME)?;
-        let old_path = context.path();
+        // WinFsp supplies the current name, including changes through a
+        // different handle or an ancestor renamed since this handle opened.
+        let (old_path, _) = self.resolve_name(file_name)?;
+        if self.lstat(&old_path)?.inode() != context.ino {
+            return Err(fsp_from_io(ErrorKind::NotFound.into()));
+        }
         let (mut new_path, destination) = self.resolve_name(new_file_name)?;
         let requested = vfs_path(new_file_name);
         if context.stream.is_some() || destination.is_some() || requested.contains(':') {
@@ -929,11 +954,12 @@ where
             let (parent, _) = old_path.rsplit_once('/').unwrap();
             new_path = format!("{parent}/{}", requested.rsplit('/').next().unwrap());
         }
-        if !case_only && !replace_if_exists && self.lstat(&new_path).is_ok() {
-            return Err(FspError::NTSTATUS(STATUS_OBJECT_NAME_COLLISION as i32));
-        }
-        self.block(self.fs.rename(&old_path, &new_path))
-            .map_err(fsp_from_io)?;
+        self.block(self.fs.rename_with_policy(
+            &old_path,
+            &new_path,
+            case_only || !replace_if_exists,
+        ))
+        .map_err(fsp_from_io)?;
         self.paths.rename_prefix(&old_path, &new_path);
         context.set_path(new_path);
         Ok(())
@@ -954,7 +980,7 @@ where
             return Err(fsp_from_io(ErrorKind::Unsupported.into()));
         }
         let path = context.path();
-        let current = self.stat(&path)?;
+        let current = self.handle_stat(context)?;
         let mut request = SetAttrRequest::default();
         if last_access_time != 0 {
             request.atime = Some(filetime_to_unix_nanos(last_access_time));
@@ -977,7 +1003,10 @@ where
             }
         }
         let attr = self
-            .block(self.fs.set_attr(&path, &request, SetAttrFlags::empty()))
+            .block(
+                self.fs
+                    .set_attr_for_stat(&current, &path, &request, SetAttrFlags::empty()),
+            )
             .map_err(fsp_from_io)?;
         let stat = FileStat::new(current.name().to_string(), attr.ino, attr);
         if file_attributes != u32::MAX {
@@ -1125,7 +1154,7 @@ where
         if context.is_dir || !self.streams {
             return Ok(0);
         }
-        let stat = self.stat(&context.path())?;
+        let stat = self.handle_stat(context)?;
         let named = self
             .block(data::list(self.fs.meta_layer(), context.ino))
             .map_err(fsp_from_io)?;
@@ -1258,13 +1287,14 @@ where
 {
     let _init = init_winfsp()?;
 
+    let persistent_acls = filesystem.meta_layer().store().supports_xattr_cas();
     let mut volume = VolumeParams::new();
     volume
         .filesystem_name("BrewFS")
         .case_preserved_names(true)
         .case_sensitive_search(!filesystem.meta_layer().options().case_insensitive)
         .unicode_on_disk(true)
-        .persistent_acls(false)
+        .persistent_acls(persistent_acls)
         .reparse_points(false)
         .named_streams(streams_enabled(&filesystem))
         .extended_attributes(false)
@@ -1290,7 +1320,11 @@ where
     let volume_info_ms = env_u32("BREWFS_WINFSP_VOLUME_INFO_TIMEOUT_MS", 10_000);
     let security_ms = env_u32(
         "BREWFS_WINFSP_SECURITY_TIMEOUT_MS",
-        meta_ttl_ms().min(10_000),
+        if persistent_acls {
+            0
+        } else {
+            meta_ttl_ms().min(10_000)
+        },
     );
     volume.file_info_timeout(file_info_ms);
     // WinFsp's Rust wrapper does not expose the timeout-validity bits and

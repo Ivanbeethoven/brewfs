@@ -57,7 +57,7 @@
 | 命名流 | 默认关闭。启用后每个普通文件最多 16 个命名流，合计 65536 字节。 |
 | 回收站 | 默认永久保留，旧记录不自动清理，扫描周期默认 600 秒。启用期限前核对最老删除时间和存储用量，先在副本演练恢复。 |
 | 稀疏文件与链接 | 支持越过 EOF 写入和空洞读零。WinFsp 2.1 无法处理稀疏标志指令。本版本不支持 junction、符号链接及其他重解析点。 |
-| 权限 | 可查询 Windows ACL。可写挂载上的普通文件可复制完全相同的 DACL。仍不支持改变权限、所有者和继承策略。 |
+| 权限 | Redis 挂载支持文件和目录的显式 Windows DACL。修改需具备 Windows 写 DACL 权限、挂载写入能力和 BrewFS 属主权限。 |
 
 部署前由运维提供并逐机验证实际后端、卷和凭据，禁止使用示例配置连接生产环境。
 WinFsp 作为独立安装的系统依赖，测试包仅含客户端。发布方需另行核实授权，未确认前不随其他产品分发驱动或安装包。
@@ -176,7 +176,7 @@ Linux 默认构建（`default = fuse-io-uring-runtime + gateway-s3 + gateway-web
   Windows PowerShell 5.1 下只检查小流，不覆盖容量边界。
 - 文件名保留原始 Unicode 序列，不进行 NFC/NFD 归一化。视觉相同的名称可能是不同文件。
   升级前应按原始名称核对重名条目，避免自动合并或覆盖。
-- 卷不持久化 Windows ACL 或重解析点。
+- Redis 卷在 inode 的 `system.brewfs.windacl.v1` 扩展属性中持久化显式 DACL。重解析点仍关闭。
 - 每个打开的句柄保存 `WinFile<S>`：路径、inode、`DirBuffer`、是否目录、
   `delete_on_close` 标志、以及一个真正的 BrewFS `File` 句柄（读写直接走它的 `read_at` /
   `write_at`，避免每次按路径重开）；
@@ -338,18 +338,24 @@ PUT 真正完成的窗口。远端窗口取 nginx access log 的 PUT 时间与 R
 - 只支持 `volume_format=flat`；workspace/packed 卷暂未在 Windows 暴露；
 - 目录枚举对每个子项执行一次 `lstat` 以填充 WinFsp `FileInfo`（保证大小/时间正确），
   超大目录首屏会慢一些（可后续用 readdir+ 批量属性优化）；
-- `set_basic_info` 处理时间、只读、隐藏和系统属性。按名称和句柄查询安全描述符会返回反映挂载角色的合成 DACL，
-  实际操作仍受角色与 VFS 权限检查。为兼容编辑器保存已有文件，具有写入权限的挂载在普通文件上
-  提供 `WRITE_DAC`，只接受将当前合成 DACL 原样复制到同一角色下普通文件的请求。
-  例如先用 `GetFileSecurityW` 读取目标的 DACL，再用 `SetFileSecurityW` 把它复制到同卷临时文件，
-  最后用 `ReplaceFileW` 替换目标。该复制无需持久化，不会改变 BrewFS 权限。
-  不接受变更 ACE、继承保护、所有者、组或 SACL 的请求，卷仍不声明支持持久 ACL。
-  替换仍需正常的创建、写入、重命名和删除共享条件。遇到共享冲突时，不要删除原文件后重试。
-  在可写测试挂载运行以下探针，检查 DACL 原样复制、拒绝实际改权、共享冲突时保留两份内容、
-  以及带备份和不带备份的替换。探针只操作新建的临时子目录。
+- `set_basic_info` 处理时间、只读、隐藏和系统属性。Windows 通过 WinFsp 按名称及句柄读取
+  安全描述符。Redis 挂载默认支持用 `SetFileSecurityW` 修改文件和目录的 DACL。
+  系统只会在写入成功后返回成功。普通改名、移入回收站和恢复保留同一 inode 的 DACL。
+  覆盖改名时新文件沿用来源 inode 的权限。需要保留旧目标权限的编辑器可在替换前
+  将目标 DACL 复制到临时文件。遇到共享冲突时保留两个文件，不能删除原件后重试。
+- 尚未设置 DACL 时使用挂载角色生成的默认值。显式 DACL 支持标准允许和拒绝 ACE，重建后的
+  安全描述符最多 8192 字节。拒绝空指针 DACL、对象 ACE、条件 ACE、所有者、组和 SACL 修改。
+  所有者和组仍分别显示为 SYSTEM 和 Administrators。此版本不提供创建时自定义安全描述符、
+  自动向子树传播继承规则或 Windows SID 到 POSIX UID 的映射。命名流读取基础文件的权限。
+- 升级前统一更新所有挂载，备份 Redis 时保留扩展属性。旧版本不读取新权限。
+  FUSE 和直接访问元数据的进程不执行 Windows DACL。部署时仍需保证 POSIX 权限和挂载角色正确。
+  在不支持原子更新扩展属性的后端，仍只允许普通文件原样复制合成 DACL。
+- 在同一卷上使用两个独立的可写测试挂载，分别验证原样复制、实际改权与恢复、带备份和不带备份
+  的替换、共享冲突、打开句柄改名后刷新、旧路径复用及并发改名。脚本在测试根目录下新建独立子目录。
 
   ```powershell
-  .\deploy\winfsp\test-replace.ps1 -Root X:\
+  .\deploy\winfsp\test-replace.ps1 -Root X:\ -PeerRoot Y:\ -CheckPersistentAcl
+  .\deploy\winfsp\test-rename.ps1 -Root X:\ -PeerRoot Y:\ -Rounds 25
   ```
 - 重解析点和硬链接仍关闭。启用小型命名流后，`get_stream_info` 枚举主数据流和命名流。
 - [WinFsp 2.1 的驱动派发](https://github.com/winfsp/winfsp/blob/v2.1/src/sys/fsctl.c)
@@ -359,10 +365,11 @@ PUT 真正完成的窗口。远端窗口取 nginx access log 的 PUT 时间与 R
 - Windows 客户端控制平面（Unix socket）未实现，Windows 侧的 `brewfs gc/info` 管理命令暂不可用；
 - Windows 多客户端并发读写已验证（见 5.1 与 `winfsp-concurrency.md`）；Windows 与 Linux 同时挂载同一卷的跨平台并发锁/缓存一致性专项测试未做；
 - **WinFsp 内核属性缓存**：已实现并在 2026-12-15 管理员会话中验证（默认 `FileInfoTimeout=5s`、
-  `VolumeInfoTimeout=10s`、`SecurityTimeout=5s`，`DirInfoTimeout=0`；可用
+  `VolumeInfoTimeout=10s`、Redis 持久 DACL 的 `SecurityTimeout=0`（其他后端默认 5 秒），`DirInfoTimeout=0`；可用
   `BREWFS_WINFSP_*_TIMEOUT_MS` / `BREWFS_WINFSP_VPARAMS` 调整）。目录缓存
   （DirInfoTimeout ≠ 0）仍会触发大目录截断（QY70 只列 385 / 总 9,465 条），默认关闭；
-  未显式指定时，文件信息、安全信息和打开文件属性缓存分别取元数据 TTL 与 5 s、10 s、30 s 的较小值。
+  未显式指定时，文件信息和打开文件属性缓存分别取元数据 TTL 与 5 s、30 s 的较小值。
+  持久 DACL 的安全描述符默认不缓存，其他后端取元数据 TTL 与 10 s 的较小值。
   可用 `BREWFS_OPEN_FILE_CACHE_TTL_MS` 或挂载参数覆盖打开文件属性 TTL。
   显式配置仍独立生效。历史性能数据使用当时的配置。
 - 多用户鉴权/权限：Windows 登录身份 + users.yaml 映射到 POSIX uid/gid/groups + 可选角色（RBAC
