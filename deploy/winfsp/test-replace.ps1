@@ -37,6 +37,15 @@ public static class BrewFSReplaceProbe {
 }
 '@
 }
+function Test-BrewSameDacl([byte[]]$Left, [byte[]]$Right) {
+    # ReplaceFileW can set SE_DACL_AUTO_INHERITED even when every ACE and
+    # the protection state are unchanged. Ignore only this notification bit.
+    $a = $Left.Clone()
+    $b = $Right.Clone()
+    $a[3] = $a[3] -band 0xfb
+    $b[3] = $b[3] -band 0xfb
+    return [Convert]::ToBase64String($a) -ceq [Convert]::ToBase64String($b)
+}
 $dir = Join-Path (Get-Item -LiteralPath $Root).FullName ('brewfs-replace-' + [Guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $dir
 $dst = Join-Path $dir 'original.txt'
@@ -45,6 +54,20 @@ $backup = Join-Path $dir 'previous.bak'
 try {
     [IO.File]::WriteAllText($dst, 'old contents')
     $expected = [BrewFSReplaceProbe]::Dacl($dst)
+    if ($CheckPersistentAcl) {
+        # Mark the target with a distinct explicit read ACE. Comparing two
+        # identical default descriptors would miss loss of the persisted ACL.
+        $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $access = [Security.AccessControl.RawSecurityDescriptor]::new($expected, 0)
+        $entry = [Security.AccessControl.CommonAce]::new(0, 0, 0x120089, $user, $false, $null)
+        $access.DiscretionaryAcl.InsertAce($access.DiscretionaryAcl.Count, $entry)
+        $expected = [byte[]]::new($access.BinaryLength)
+        $access.GetBinaryForm($expected, 0)
+        $rc = [BrewFSReplaceProbe]::Copy($dst, $expected)
+        if ($rc -or -not (Test-BrewSameDacl ([BrewFSReplaceProbe]::Dacl($dst)) $expected)) {
+            throw "Custom DACL not persisted (error $rc)"
+        }
+    }
     foreach ($withBackup in @($false,$true)) {
         $before = [IO.File]::ReadAllText($dst)
         $after = if ($withBackup) { 'final version' } else { 'edit' }
@@ -71,7 +94,7 @@ try {
             ($withBackup -and [IO.File]::ReadAllText($backup) -cne $before)) {
             throw 'Wrong replacement, temporary file or backup contents'
         }
-        if ([Convert]::ToBase64String([BrewFSReplaceProbe]::Dacl($dst)) -cne [Convert]::ToBase64String($expected)) {
+        if (-not (Test-BrewSameDacl ([BrewFSReplaceProbe]::Dacl($dst)) $expected)) {
             throw 'DACL changed after replacement'
         }
         Write-Output "PASS DACL copy, sharing violation and ReplaceFileW (backup=$withBackup)"
@@ -86,7 +109,7 @@ try {
     $rc = [BrewFSReplaceProbe]::Copy($dst, $bytes)
     if ($rc -ne 0) {
         if ($CheckPersistentAcl -or $rc -ne 50 -or
-            [Convert]::ToBase64String([BrewFSReplaceProbe]::Dacl($dst)) -cne [Convert]::ToBase64String($expected)) {
+            -not (Test-BrewSameDacl ([BrewFSReplaceProbe]::Dacl($dst)) $expected)) {
             throw "SetFileSecurityW changed DACL failed with $rc"
         }
         Write-Output 'PASS backend without ACL persistence rejected a DACL change'

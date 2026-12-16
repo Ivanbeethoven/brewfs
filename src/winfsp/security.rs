@@ -17,6 +17,8 @@ pub mod permission {
 }
 
 const XATTR: &str = "system.brewfs.windacl.v1";
+const OWNER: u32 = 1;
+const GROUP: u32 = 2;
 const DACL: u32 = 4;
 const PROTECTED: u32 = 0x8000_0000;
 const UNPROTECTED: u32 = 0x2000_0000;
@@ -93,7 +95,7 @@ fn checked_acl(bytes: &[u8]) -> io::Result<&[u8]> {
 }
 
 pub(crate) fn encode(information: u32, sd: &[u8]) -> io::Result<Vec<u8>> {
-    if information & !(PROTECTED | UNPROTECTED) != DACL
+    if information & !(PROTECTED | UNPROTECTED | OWNER | GROUP) != DACL
         || information & (PROTECTED | UNPROTECTED) == (PROTECTED | UNPROTECTED)
     {
         return Err(ErrorKind::Unsupported.into());
@@ -106,6 +108,19 @@ pub(crate) fn encode(information: u32, sd: &[u8]) -> io::Result<Vec<u8>> {
     if control & PRESENT_RELATIVE != PRESENT_RELATIVE || offset < 20 || !offset.is_multiple_of(4) {
         // A NULL DACL would implicitly grant everyone all access.
         return Err(ErrorKind::Unsupported.into());
+    }
+    // Some Windows providers resubmit the owner and group together with
+    // the DACL. Never accept a change to either SID, even in a mixed request.
+    if information & (OWNER | GROUP) != 0 {
+        let fixed = descriptor(0, false);
+        for (part, index, sid) in [(OWNER, 4, &fixed[20..32]), (GROUP, 8, &fixed[32..48])] {
+            if information & part != 0 {
+                let start = u32::from_le_bytes(sd[index..index + 4].try_into().unwrap()) as usize;
+                if start < 20 || !sd.get(start..).is_some_and(|bytes| bytes.starts_with(sid)) {
+                    return Err(ErrorKind::Unsupported.into());
+                }
+            }
+        }
     }
     if information & PROTECTED != 0 {
         control |= 0x1000;
@@ -144,7 +159,13 @@ pub(crate) async fn read<M: MetaStore + ?Sized + 'static>(
     {
         return decode(&record);
     }
-    Ok(descriptor(permissions, directory).to_vec())
+    let mut default = descriptor(permissions, directory);
+    if meta.store().supports_xattr_cas() && permissions & permission::WRITE != 0 {
+        // Set-Acl requests WRITE_OWNER to resubmit unchanged owner/group.
+        // encode() accepts only the exact original SIDs alongside a DACL.
+        default[62] |= 8;
+    }
+    Ok(default.to_vec())
 }
 
 pub(crate) async fn write<M: MetaStore + ?Sized + 'static>(
@@ -243,6 +264,13 @@ mod tests {
             decode(&encode(DACL | UNPROTECTED, &protected).unwrap()).unwrap(),
             file
         );
+        let all = OWNER | GROUP | DACL;
+        assert_eq!(decode(&encode(all, &file).unwrap()).unwrap(), file);
+        for i in [28, 44] {
+            let mut changed = file;
+            changed[i] ^= 1;
+            assert!(encode(all, &changed).is_err());
+        }
         for info in [0, 1, 2, 5, 8, 0xa000_0004] {
             assert!(encode(info, &incoming).is_err());
         }
