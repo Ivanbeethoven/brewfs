@@ -503,20 +503,17 @@ async fn prepare_mount(args: &mut MountConfig, service: bool) -> anyhow::Result<
     // Mixed POSIX/Windows volumes may already have case-distinct siblings.
     meta_config.options.case_insensitive = super::env_u32("BREWFS_WINFSP_CASE_INSENSITIVE", 0) == 1;
 
-    // Central-cache friendly TTLs: metadata attributes are cached for a few
-    // seconds per client (instead of the backend's 0.5-10 s default) and the
-    // open-file attribute cache is enabled with a 30 s TTL unless overridden.
-    // Longer TTLs reduce Redis round-trips at the cost of cross-client
-    // staleness; override with BREWFS_META_CACHE_TTL_MS /
-    // BREWFS_OPEN_FILE_CACHE_TTL_MS.
-    let meta_ttl_ms = env_ms("BREWFS_META_CACHE_TTL_MS", 5_000);
+    // Negative results may predate a create on another mount. Avoid stacking
+    // a long-lived open-file cache on top of the selected metadata TTL.
+    meta_config.options.revalidate_shared_metadata = true;
+    let meta_ttl_ms = u64::from(super::meta_ttl_ms());
     meta_config.ttl = CacheTtl {
         inode_ttl: std::time::Duration::from_millis(meta_ttl_ms),
         path_ttl: std::time::Duration::from_millis(meta_ttl_ms),
     };
     let open_file_cache_ttl_ms = args
         .meta_open_file_cache_ttl_ms
-        .unwrap_or_else(|| env_ms("BREWFS_OPEN_FILE_CACHE_TTL_MS", 30_000));
+        .unwrap_or_else(|| env_ms("BREWFS_OPEN_FILE_CACHE_TTL_MS", meta_ttl_ms.min(30_000)));
     meta_config.options.open_file_cache.ttl =
         std::time::Duration::from_millis(open_file_cache_ttl_ms);
     meta_config.options.open_file_cache.capacity = args

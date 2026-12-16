@@ -99,6 +99,9 @@ pub struct MetaClientOptions {
     /// When true, lookups fall back to case-insensitive matching similar to
     /// JuiceFS `CaseInsensi`.
     pub case_insensitive: bool,
+    /// Recheck negative directory snapshots and cap the lifetime of hot
+    /// open-file entries on mounts without cross-client invalidation.
+    pub revalidate_shared_metadata: bool,
     /// Maximum symlink follow depth (POSIX SYMLOOP_MAX).
     pub max_symlinks: usize,
     /// Batch attribute prefetch configuration
@@ -302,6 +305,7 @@ impl Default for MetaClientOptions {
             read_only: false,
             no_background_jobs: false,
             case_insensitive: false,
+            revalidate_shared_metadata: false,
             max_symlinks: 40,
             batch_prefetch: BatchPrefetchConfig::default(),
             open_file_cache: OpenFileCacheConfig::default(),
@@ -434,6 +438,7 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
             Arc::new(OpenFileCache::new(
                 options.open_file_cache.capacity,
                 options.open_file_cache.ttl,
+                options.revalidate_shared_metadata,
             ))
         });
 
@@ -1529,14 +1534,16 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
                     self.metrics.record_lookup_cache_hit();
                     return Ok(Some(ino));
                 }
-                None if !self.options.case_insensitive => {
+                None if !self.options.case_insensitive
+                    && !self.options.revalidate_shared_metadata =>
+                {
                     trace!("MetaClient: complete lookup MISS ({}, '{}')", parent, name);
                     self.metrics.record_lookup_cache_hit();
                     return Ok(None);
                 }
                 None => {
                     trace!(
-                        "MetaClient: complete lookup MISS ({}, '{}'), checking case-insensitive fallback",
+                        "MetaClient: complete lookup MISS ({}, '{}'), revalidating with backend",
                         parent, name
                     );
                 }
@@ -1654,7 +1661,9 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
                         .await;
                     return Ok(Some((ino, attr)));
                 }
-                None if !self.options.case_insensitive => {
+                None if !self.options.case_insensitive
+                    && !self.options.revalidate_shared_metadata =>
+                {
                     self.metrics.record_lookup_cache_hit();
                     self.metrics.record_lookup_attr_fused_hit();
                     return Ok(None);
@@ -2110,6 +2119,12 @@ fn control_meta_error(err: MetaError) -> ControlResponse {
 
 #[async_trait]
 impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
+    /// Slice publication already advances EOF atomically. A later
+    /// timestamp refresh must not set the size from this mount's cache.
+    fn write_commits_size(&self) -> bool {
+        self.store.write_commits_size()
+    }
+
     fn supports_write_coalescing(&self) -> bool {
         self.store.supports_write_coalescing()
     }

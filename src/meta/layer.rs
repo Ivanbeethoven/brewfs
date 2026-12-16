@@ -653,6 +653,12 @@ pub trait MetaLayer: Send + Sync {
 
     async fn next_id(&self, key: &str) -> Result<i64, MetaError>;
 
+    /// Slice publication already advances EOF atomically. A later
+    /// timestamp refresh must not set the size from this mount's cache.
+    fn write_commits_size(&self) -> bool {
+        false
+    }
+
     fn supports_write_coalescing(&self) -> bool {
         false
     }

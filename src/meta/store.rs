@@ -1538,6 +1538,12 @@ pub trait MetaStore: Send + Sync {
         Err(MetaError::NotImplemented)
     }
 
+    /// Slice publication already advances EOF atomically. A later
+    /// timestamp refresh must not set the size from this mount's cache.
+    fn write_commits_size(&self) -> bool {
+        false
+    }
+
     /// Shared objects need durable member retirement and publication fencing.
     fn supports_write_coalescing(&self) -> bool {
         false

@@ -80,6 +80,13 @@ fn env_u32(name: &str, default_value: u32) -> u32 {
         .unwrap_or(default_value)
 }
 
+fn meta_ttl_ms() -> u32 {
+    match env_u32("BREWFS_META_CACHE_TTL_MS", 5000) {
+        0 => 5000,
+        ttl => ttl,
+    }
+}
+
 fn fsp_from_io(error: io::Error) -> FspError {
     match error.kind() {
         ErrorKind::NotFound => FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND as i32),
@@ -1054,10 +1061,16 @@ where
     // particular, keep DirInfoTimeout at 0 by default: with a non-zero value
     // the WinFsp kernel directory cache truncated large directory listings
     // with the current adapter, while file-info caching is safe.
-    let file_info_ms = env_u32("BREWFS_WINFSP_FILE_INFO_TIMEOUT_MS", 5_000);
+    let file_info_ms = env_u32(
+        "BREWFS_WINFSP_FILE_INFO_TIMEOUT_MS",
+        meta_ttl_ms().min(5_000),
+    );
     let dir_info_ms = env_u32("BREWFS_WINFSP_DIR_INFO_TIMEOUT_MS", 0);
     let volume_info_ms = env_u32("BREWFS_WINFSP_VOLUME_INFO_TIMEOUT_MS", 10_000);
-    let security_ms = env_u32("BREWFS_WINFSP_SECURITY_TIMEOUT_MS", 10_000);
+    let security_ms = env_u32(
+        "BREWFS_WINFSP_SECURITY_TIMEOUT_MS",
+        meta_ttl_ms().min(10_000),
+    );
     volume.file_info_timeout(file_info_ms);
     // WinFsp's Rust wrapper does not expose the timeout-validity bits and
     // leaves `VolumeParams.Version` at 0. With Version=0 the WinFsp kernel uses

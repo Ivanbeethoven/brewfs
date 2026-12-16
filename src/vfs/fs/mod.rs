@@ -2827,7 +2827,13 @@ where
         let local_size = self.inode_size_cached(ino);
 
         let req = SetAttrRequest {
-            size: local_size,
+            // A cached EOF is local to this mount. Reapplying it when
+            // publishing timestamps can truncate a different writer's tail.
+            size: if self.meta_layer().write_commits_size() {
+                None
+            } else {
+                local_size
+            },
             mtime: Some(now),
             ctime: Some(now),
             ..Default::default()
@@ -7456,6 +7462,11 @@ where
                     error_debug = ?error,
                     "vfs.flush_handle_failed"
                 );
+                // Flush consumes the dirty bits for every handle. If upload
+                // failed, a later close must still check the shared writer.
+                if dirty_state.dirty {
+                    self.state.handles.mark_write_dirty_for_inode(handle.ino);
+                }
                 return Err(VfsError::from(error));
             }
         };

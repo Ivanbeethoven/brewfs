@@ -132,6 +132,14 @@ async fn objects(dir: &Path, cache: &Path) -> Arc<ObjectBlockStore<LocalFsBacken
 }
 
 async fn test_client(server: &Server, ignore_case: bool) -> Arc<MetaClient<RedisMetaStore>> {
+    make_client(server, ignore_case, true).await
+}
+
+async fn make_client(
+    server: &Server,
+    ignore_case: bool,
+    shared: bool,
+) -> Arc<MetaClient<RedisMetaStore>> {
     let ttl = std::time::Duration::from_millis(300);
     MetaClient::with_options(
         server.connect().await,
@@ -143,9 +151,205 @@ async fn test_client(server: &Server, ignore_case: bool) -> Arc<MetaClient<Redis
         MetaClientOptions {
             no_background_jobs: true,
             case_insensitive: ignore_case,
+            revalidate_shared_metadata: shared,
             ..Default::default()
         },
     )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local Redis 7+ binary, only uses private temporary sockets"]
+async fn redis_report_winfsp_failed_upload_4mib() {
+    use crate::{
+        chunk::{layout::ChunkLayout, store::BlockKey},
+        fs::{CallerIdentity, FileSystem, FileSystemConfig},
+        vfs::{
+            cache::config::{CacheConfig, WriteBackMode},
+            fs::VFS,
+        },
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Offline(AtomicUsize);
+    #[async_trait::async_trait]
+    impl BlockStore for Offline {
+        async fn write_fresh_range(&self, _: BlockKey, _: u64, _: &[u8]) -> anyhow::Result<u64> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("isolated test store offline")
+        }
+        async fn read_range(&self, _: BlockKey, _: u64, _: &mut [u8]) -> anyhow::Result<()> {
+            anyhow::bail!("no committed blocks")
+        }
+        async fn delete_range(&self, _: BlockKey, _: u64) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+    let db = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let server = Server::start(db.path(), 1).await;
+    let store = Arc::new(Offline::default());
+    let vfs = VFS::with_meta_layer_with_cache_config(
+        ChunkLayout::default(),
+        store.clone(),
+        test_client(&server, false).await,
+        Default::default(),
+        CacheConfig {
+            cache_root: cache.path().into(),
+            writeback_mode: WriteBackMode::UploadBeforeCommit,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fs = FileSystem::from_vfs(
+        vfs,
+        FileSystemConfig::default().with_caller(CallerIdentity::root()),
+    );
+    let mut file = fs.create("/offline.bin").await.unwrap();
+    let data = (0..4 * 1024 * 1024)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        file.write_winfsp(&data, 0, false, false).await.unwrap().0,
+        data.len()
+    );
+    let error = tokio::time::timeout(std::time::Duration::from_secs(30), file.flush())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("isolated test store offline"),
+        "{error}"
+    );
+    assert!(store.0.load(Ordering::Relaxed) >= 5);
+    let verify = server.connect().await;
+    assert_eq!(verify.stat(file.inode()).await.unwrap().unwrap().size, 0);
+    let mut files = std::fs::read_dir(cache.path().join("failed-uploads")).unwrap();
+    let path = files.next().unwrap().unwrap().path();
+    assert!(files.next().is_none());
+    assert_eq!(path.extension().unwrap(), "ubc");
+    let bytes = std::fs::read(&path).unwrap();
+    let mut parts = bytes.splitn(2, |b| *b == b'\n');
+    let header: serde_json::Value = serde_json::from_slice(parts.next().unwrap()).unwrap();
+    assert_eq!(header["inode"], file.inode());
+    assert_eq!(header["offset"], 0);
+    assert_eq!(header["length"], data.len());
+    assert_eq!(Sha256::digest(parts.next().unwrap()), Sha256::digest(&data));
+    assert!(file.close().await.is_err());
+    assert!(path.exists());
+}
+
+#[tokio::test]
+#[ignore = "requires a local Redis 7+ binary, only uses private temporary sockets"]
+async fn redis_report_winfsp_shared_namespace() {
+    use crate::meta::layer::MetaLayer;
+    let db = tempfile::tempdir().unwrap();
+    let server = Server::start(db.path(), 1).await;
+    let writer = server.connect().await;
+    let root = writer.root_ino();
+    let mut peers = Vec::new();
+    for i in 1..CLIENTS {
+        let client = test_client(&server, i % 2 == 0).await;
+        assert!(client.readdir(root).await.unwrap().is_empty());
+        peers.push(client);
+    }
+    let original = writer.create_file(root, "first".into()).await.unwrap();
+    for peer in &peers {
+        assert_eq!(peer.lookup(root, "first").await.unwrap(), Some(original));
+    }
+    // Replace the writer connection while every reader has a complete snapshot.
+    drop(writer);
+    let writer = server.connect().await;
+    writer
+        .rename(root, "first", root, "second".into())
+        .await
+        .unwrap();
+    for peer in &peers {
+        assert_eq!(
+            peer.lookup_path_with_attr("/second")
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            original
+        );
+    }
+    writer.unlink(root, "second").await.unwrap();
+    let replacement = writer.create_file(root, "first".into()).await.unwrap();
+    assert_ne!(original, replacement);
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    for peer in &peers {
+        assert_eq!(peer.lookup(root, "second").await.unwrap(), None);
+        assert_eq!(peer.lookup(root, "first").await.unwrap(), Some(replacement));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires a local Redis 7+ binary, only uses private temporary sockets"]
+async fn redis_report_winfsp_parallel_writes_reopen() {
+    use crate::{
+        chunk::{layout::ChunkLayout, store::InMemoryBlockStore},
+        fs::{CallerIdentity, FileSystem, FileSystemConfig, OpenFlags},
+    };
+    const BLOCK: usize = 8192;
+    const COUNT: usize = 40;
+    let db = tempfile::tempdir().unwrap();
+    let server = Server::start(db.path(), 1).await;
+    let objects = Arc::new(InMemoryBlockStore::new());
+    let mount = |client| {
+        FileSystem::from_components(
+            ChunkLayout::default(),
+            objects.clone(),
+            client,
+            FileSystemConfig::default().with_caller(CallerIdentity::root()),
+        )
+        .unwrap()
+    };
+    let fs = mount(test_client(&server, false).await);
+    let mut peers = Vec::new();
+    for _ in 0..CLIENTS {
+        peers.push(mount(test_client(&server, false).await));
+    }
+    for round in 0..6 {
+        let name = format!("/concurrent-{round}");
+        fs.create(&name).await.unwrap().close().await.unwrap();
+        let start = Arc::new(tokio::sync::Barrier::new(CLIENTS));
+        let mut jobs = tokio::task::JoinSet::new();
+        for (i, peer) in peers.iter().enumerate() {
+            // Alternate a shared writer with ten fully separate mounts.
+            let client = if round % 2 == 0 { &fs } else { peer };
+            let mut file = client.open(&name, OpenFlags::read_write()).await.unwrap();
+            let start = start.clone();
+            jobs.spawn(async move {
+                start.wait().await;
+                for block in (i..COUNT).step_by(CLIENTS).rev() {
+                    let data = vec![1 + block as u8; BLOCK];
+                    let (n, _) = file
+                        .write_winfsp(&data, (block * BLOCK) as u64, false, false)
+                        .await
+                        .unwrap();
+                    assert_eq!(n, BLOCK);
+                    tokio::task::yield_now().await;
+                }
+                file.flush().await.unwrap();
+                file.close().await.unwrap();
+            });
+        }
+        while let Some(job) = jobs.join_next().await {
+            job.unwrap();
+        }
+        // A second VFS must read committed objects, never the writer's dirty pages.
+        let peer = mount(test_client(&server, true).await);
+        let mut file = peer.open(&name, OpenFlags::read_only()).await.unwrap();
+        let mut actual = vec![0; BLOCK * COUNT + 1];
+        assert_eq!(file.read_at(&mut actual, 0).await.unwrap(), BLOCK * COUNT);
+        for (i, block) in actual.chunks_exact(BLOCK).enumerate() {
+            assert!(
+                block.iter().all(|&b| b == i as u8 + 1),
+                "round={round} block={i}"
+            );
+        }
+        file.close().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -158,7 +362,7 @@ async fn redis_report_polling_does_not_refresh_directory_snapshot() {
     let root = writer.root_ino();
     let mut clients = vec![];
     for _ in 1..CLIENTS {
-        let client = test_client(&server, false).await;
+        let client = make_client(&server, false, false).await;
         assert!(client.readdir(root).await.unwrap().is_empty());
         clients.push(client);
     }

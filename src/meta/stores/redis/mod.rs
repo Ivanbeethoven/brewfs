@@ -2948,6 +2948,12 @@ impl RedisMetaStore {
 
 #[async_trait]
 impl MetaStore for RedisMetaStore {
+    /// Slice publication already advances EOF atomically. A later
+    /// timestamp refresh must not set the size from this mount's cache.
+    fn write_commits_size(&self) -> bool {
+        true
+    }
+
     fn supports_write_coalescing(&self) -> bool {
         true
     }
@@ -4107,76 +4113,107 @@ impl MetaStore for RedisMetaStore {
             crate::observability::MetadataOp::SetAttr,
             self.name(),
         );
-        let mut node = self.get_node(ino).await?.ok_or(MetaError::NotFound(ino))?;
-        let mut ctime_update = false;
-        let now = current_time();
+        // Another client can append, rename or unlink between GET and SET.
+        // Compare the original bytes (including exact timestamps), then
+        // reapply just the requested fields on conflict. A missing inode
+        // must never be recreated from the local cache.
+        let key = self.node_key(ino);
+        let mut conn = self.conn.clone();
+        let cas = redis::Script::new(
+            r#"
+            if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+            redis.call('SET', KEYS[1], ARGV[2])
+            return 1
+        "#,
+        );
+        for _ in 0..32 {
+            let raw: Option<Vec<u8>> = conn.get(&key).await.map_err(redis_err)?;
+            let raw = raw.ok_or(MetaError::NotFound(ino))?;
+            let mut node: StoredNode =
+                serde_json::from_slice(&raw).map_err(|e| MetaError::Internal(e.to_string()))?;
+            let mut ctime_update = false;
+            let now = current_time();
 
-        if let Some(mode) = req.mode {
-            let kind_bits = node.attr.mode & 0o170000;
-            node.attr.mode = kind_bits | (mode & 0o7777);
-            ctime_update = true;
-        }
-
-        if let Some(uid) = req.uid {
-            node.attr.uid = uid;
-            ctime_update = true;
-        }
-        if let Some(gid) = req.gid {
-            node.attr.gid = gid;
-            ctime_update = true;
-        }
-
-        if flags.contains(SetAttrFlags::CLEAR_SUID) {
-            node.attr.mode &= !0o4000;
-            ctime_update = true;
-        }
-        if flags.contains(SetAttrFlags::CLEAR_SGID) {
-            node.attr.mode &= !0o2000;
-            ctime_update = true;
-        }
-
-        if let Some(size) = req.size {
-            if node.kind != NodeKind::File {
-                return Err(MetaError::NotSupported(
-                    "truncate flag only supported for regular files".into(),
-                ));
+            if let Some(mode) = req.mode {
+                let kind_bits = node.attr.mode & 0o170000;
+                node.attr.mode = kind_bits | (mode & 0o7777);
+                ctime_update = true;
             }
-            let old_size = node.attr.size;
-            if node.attr.size != size {
-                node.attr.size = size;
-                if size < old_size {
-                    node.attr.clamp_blocks_to_size();
+
+            if let Some(uid) = req.uid {
+                node.attr.uid = uid;
+                ctime_update = true;
+            }
+            if let Some(gid) = req.gid {
+                node.attr.gid = gid;
+                ctime_update = true;
+            }
+
+            if flags.contains(SetAttrFlags::CLEAR_SUID) {
+                node.attr.mode &= !0o4000;
+                ctime_update = true;
+            }
+            if flags.contains(SetAttrFlags::CLEAR_SGID) {
+                node.attr.mode &= !0o2000;
+                ctime_update = true;
+            }
+
+            if let Some(size) = req.size {
+                if node.kind != NodeKind::File {
+                    return Err(MetaError::NotSupported(
+                        "truncate flag only supported for regular files".into(),
+                    ));
                 }
-                node.attr.mtime = now;
+                let old_size = node.attr.size;
+                if node.attr.size != size {
+                    node.attr.size = size;
+                    if size < old_size {
+                        node.attr.clamp_blocks_to_size();
+                    }
+                    node.attr.mtime = now;
+                }
+                ctime_update = true;
             }
-            ctime_update = true;
-        }
 
-        if flags.contains(SetAttrFlags::SET_ATIME_NOW) {
-            node.attr.atime = now;
-            ctime_update = true;
-        } else if let Some(atime) = req.atime {
-            node.attr.atime = atime;
-            ctime_update = true;
-        }
+            if flags.contains(SetAttrFlags::SET_ATIME_NOW) {
+                node.attr.atime = now;
+                ctime_update = true;
+            } else if let Some(atime) = req.atime {
+                node.attr.atime = atime;
+                ctime_update = true;
+            }
 
-        if flags.contains(SetAttrFlags::SET_MTIME_NOW) {
-            node.attr.mtime = now;
-            ctime_update = true;
-        } else if let Some(mtime) = req.mtime {
-            node.attr.mtime = mtime;
-            ctime_update = true;
-        }
+            if flags.contains(SetAttrFlags::SET_MTIME_NOW) {
+                node.attr.mtime = now;
+                ctime_update = true;
+            } else if let Some(mtime) = req.mtime {
+                node.attr.mtime = mtime;
+                ctime_update = true;
+            }
 
-        if let Some(ctime) = req.ctime {
-            node.attr.ctime = ctime;
-        } else if ctime_update {
-            node.attr.ctime = now;
-        }
+            if let Some(ctime) = req.ctime {
+                node.attr.ctime = ctime;
+            } else if ctime_update {
+                node.attr.ctime = now;
+            }
 
-        self.node_cache.invalidate(&ino).await;
-        self.save_node(&node).await?;
-        Ok(node.attr.to_file_attr(node.ino, node.kind.into()))
+            let data = serde_json::to_vec(&node).map_err(|e| MetaError::Internal(e.to_string()))?;
+            let changed: bool = cas
+                .key(&key)
+                .arg(&raw)
+                .arg(data)
+                .invoke_async(&mut conn)
+                .await
+                .map_err(redis_err)?;
+            if changed {
+                self.node_cache.invalidate(&ino).await;
+                return Ok(node.as_file_attr());
+            }
+            tokio::task::yield_now().await;
+        }
+        Err(MetaError::Internal(
+            "concurrent Redis inode updates exceeded retry limit".into(),
+        ))
     }
 
     #[tracing::instrument(level = "trace", skip(self), fields(ino, size))]
