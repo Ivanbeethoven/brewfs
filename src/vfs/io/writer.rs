@@ -5081,8 +5081,15 @@ where
                             shared.config.writeback_mode,
                             WriteBackMode::UploadBeforeCommit
                         ) && shared.config.failed_upload_dir.is_some()
-                            && delayed_retries < 3
-                            && handle.with_ref(|s| s.state != SliceStatus::Failed)
+                            && handle.with_ref(|s| {
+                                // Only a live writer with a completed recovery copy may
+                                // continue past the normal 1/2/4-second retry budget.
+                                s.state != SliceStatus::Failed
+                                    && (delayed_retries < 3
+                                        || (shared.config.ubc_extended_retry
+                                            && delayed_retries < 5
+                                            && s.failed_upload.is_some()))
+                            })
                         {
                             // Freeze and archive the entire slice before slower retries. The
                             // original immutable object keys can safely be written again.
@@ -5101,11 +5108,19 @@ where
                             let delay = Duration::from_secs(1 << delayed_retries);
                             #[cfg(test)]
                             let delay = delay / 100;
-                            delayed_retries += 1;
-                            warn!(error = ?err, ?delay, delayed_retries, "retrying UBC upload");
-                            tokio::select! {
-                                _ = wait_for_cancel(&shared) => return,
-                                _ = tokio::time::sleep(delay) => continue,
+                            let wake = tokio::time::Instant::now() + delay;
+                            if wake < deadline {
+                                delayed_retries += 1;
+                                warn!(error = ?err, ?delay, delayed_retries, "retrying UBC upload");
+                                tokio::select! {
+                                    biased;
+                                    _ = wait_for_cancel(&shared) => return,
+                                    _ = tokio::time::sleep_until(wake) => {
+                                        if tokio::time::Instant::now() < deadline {
+                                            continue;
+                                        }
+                                    }
+                                }
                             }
                         }
                         handle.terminal_upload_failure(err).await;
@@ -11247,7 +11262,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_ubc_delayed_retry_retires_backup_on_commit_or_cancel() {
-        for cancel in [false, true] {
+        for (extra_failures, cancel) in [(0, false), (0, true), (4, false), (4, true)] {
             let layout = ChunkLayout {
                 chunk_size: 8192,
                 block_size: 4096,
@@ -11255,7 +11270,7 @@ mod tests {
             let store = Arc::new(BlockingStore::new(true));
             store
                 .failures_left
-                .store(UPLOAD_MAX_RETRIES, Ordering::Release);
+                .store(UPLOAD_MAX_RETRIES + extra_failures, Ordering::Release);
             let meta_handle = create_meta_store_from_url("sqlite::memory:").await.unwrap();
             let meta = meta_handle.layer();
             let backend = Arc::new(Backend::new(store.clone(), meta.clone()));
@@ -11267,6 +11282,7 @@ mod tests {
             let recovery = tempfile::tempdir().unwrap();
             let mut config = test_config(layout);
             Arc::make_mut(&mut config).failed_upload_dir = Some(recovery.path().to_owned());
+            Arc::make_mut(&mut config).ubc_extended_retry = extra_failures > 0;
             let writer = FileWriter::new(
                 Inode::new(ino, 0),
                 config,
@@ -11280,7 +11296,9 @@ mod tests {
             let cid = chunk_id_for(ino, 0).unwrap();
             let intervene = async {
                 loop {
-                    if writer.upload_snapshot().await.staged_bytes == 19 {
+                    if writer.upload_snapshot().await.staged_bytes == 19
+                        && store.failures_left.load(Ordering::Acquire) == 0
+                    {
                         break;
                     }
                     sleep(Duration::from_millis(5)).await;

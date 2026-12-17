@@ -29,6 +29,9 @@ public static class BrewFSReplaceProbe {
     public static int Copy(string path,byte[] dacl) {
         return SetFileSecurityW(path,4,dacl)?0:Marshal.GetLastWin32Error();
     }
+    public static int Protect(string path,byte[] dacl) {
+        return SetFileSecurityW(path,0x80000004u,dacl)?0:Marshal.GetLastWin32Error();
+    }
     public static int Replace(string path,string source,string backup) {
         // PowerShell converts $null to an empty string for a managed string parameter.
         if (String.IsNullOrEmpty(backup)) backup = null;
@@ -63,7 +66,11 @@ try {
         $access.DiscretionaryAcl.InsertAce($access.DiscretionaryAcl.Count, $entry)
         $expected = [byte[]]::new($access.BinaryLength)
         $access.GetBinaryForm($expected, 0)
-        $rc = [BrewFSReplaceProbe]::Copy($dst, $expected)
+        # BF-21. Supply protection via SECURITY_INFORMATION even when the
+        # source descriptor itself is unprotected.
+        $expected[3] = $expected[3] -band 0xef
+        $rc = [BrewFSReplaceProbe]::Protect($dst, $expected)
+        $expected[3] = $expected[3] -bor 0x10
         if ($rc -or -not (Test-BrewSameDacl ([BrewFSReplaceProbe]::Dacl($dst)) $expected)) {
             throw "Custom DACL not persisted (error $rc)"
         }
@@ -72,7 +79,11 @@ try {
         $before = [IO.File]::ReadAllText($dst)
         $after = if ($withBackup) { 'final version' } else { 'edit' }
         [IO.File]::WriteAllText($tmp, $after)
-        $rc = [BrewFSReplaceProbe]::Copy($tmp, $expected)
+        $rc = if ($CheckPersistentAcl) {
+            [BrewFSReplaceProbe]::Protect($tmp, $expected)
+        } else {
+            [BrewFSReplaceProbe]::Copy($tmp, $expected)
+        }
         if ($rc) { throw "SetFileSecurityW(DACL) failed with $rc" }
         # Also test a sharing violation. No delete-and-copy fallback is allowed.
         $lock = [IO.File]::Open($dst,'Open','Read','Read')

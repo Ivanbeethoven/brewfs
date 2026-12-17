@@ -54,7 +54,7 @@ fn check_digest(reader: &mut impl Read, expected: &str, label: &str) -> Result<(
     Ok(())
 }
 
-fn open_copy(path: &Path) -> Result<(BufReader<File>, Header, u64)> {
+fn read_header(path: &Path) -> Result<(BufReader<File>, Header, u64)> {
     ensure!(
         path.extension().is_some_and(|ext| ext == "ubc"),
         "expected a completed .ubc copy"
@@ -89,10 +89,71 @@ fn open_copy(path: &Path) -> Result<(BufReader<File>, Header, u64)> {
             .is_some_and(|n| n <= i64::MAX as u64),
         "file offset overflow"
     );
+    Ok((input, h, header_len))
+}
+
+fn open_copy(path: &Path) -> Result<(BufReader<File>, Header, u64)> {
+    let (mut input, h, header_len) = read_header(path)?;
     if let Some(expected) = &h.payload_sha256 {
         check_digest(&mut input, expected, "payload")?;
     }
     Ok((input, h, header_len))
+}
+
+/// Opt-in local salvage. A contiguous prefix is not proof of a complete file.
+/// Never assume these bytes still belong at the original path or in Redis.
+pub fn salvage_ranges(dir: &Path) -> Result<usize> {
+    let mut groups = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_file() || !path.extension().is_some_and(|ext| ext == "ubc") {
+            continue;
+        }
+        // Only inspect the header here. Recovery checks the payload and the
+        // session again before it publishes any output.
+        let (_, h, _) = match read_header(&path) {
+            Ok(info) => info,
+            Err(error) => {
+                eprintln!(
+                    "Skipping unreadable recovery header {}: {error:#}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        if let Some(session) = h.writer_session {
+            groups
+                .entry((h.inode, session))
+                .or_insert_with(Vec::new)
+                .push(path);
+        }
+    }
+
+    let mut count = 0;
+    for ((inode, session), paths) in groups {
+        let output = dir.join(format!("recovered-{inode}-{session}.ranges"));
+        if output.try_exists()? {
+            continue;
+        }
+        // Each input is held open for the whole reconstruction. Leave large
+        // sets for offline review rather than exhausting the mount's handles.
+        if paths.len() > 256 {
+            eprintln!("Too many copies to auto-salvage inode {inode}, session {session}");
+            continue;
+        }
+        match recover_verified_inner(&paths, &output, None, None, Some((inode, session))) {
+            Ok(()) => {
+                eprintln!(
+                    "Local ranges saved in {}. Verify size and original SHA-256 before use.",
+                    output.display()
+                );
+                count += 1;
+            }
+            Err(error) => eprintln!("Cannot salvage inode {inode}, session {session}: {error:#}"),
+        }
+    }
+    Ok(count)
 }
 
 /// Reconstruct the specified independent slices into a new local file.
@@ -108,6 +169,16 @@ pub fn recover_verified(
     sparse_size: Option<u64>,
     expected_sha256: Option<&str>,
 ) -> Result<()> {
+    recover_verified_inner(inputs, output, sparse_size, expected_sha256, None)
+}
+
+fn recover_verified_inner(
+    inputs: &[PathBuf],
+    output: &Path,
+    sparse_size: Option<u64>,
+    expected_sha256: Option<&str>,
+    expected_writer: Option<(i64, uuid::Uuid)>,
+) -> Result<()> {
     ensure!(!inputs.is_empty(), "provide at least one .ubc file");
     let mut inode = None;
     let mut session = None;
@@ -116,6 +187,12 @@ pub fn recover_verified(
     for (source, path) in inputs.iter().enumerate() {
         let (file, h, header_len) =
             open_copy(path).with_context(|| format!("read {}", path.display()))?;
+        if let Some((ino, writer)) = expected_writer {
+            ensure!(
+                h.inode == ino && h.writer_session == Some(writer),
+                "recovery source changed"
+            );
+        }
         ensure!(
             *inode.get_or_insert(h.inode) == h.inode,
             "different inodes in the same recovery"
@@ -228,6 +305,20 @@ mod tests {
             assert!(recover(&[a.clone(), other], &out, None).is_err());
         }
         let inputs = [a, write("c.ubc", id, 3)];
+        let ranges = root.join(format!("recovered-42-{id}.ranges"));
+        let corrupt = write("corrupt.ubc", uuid::Uuid::new_v4(), 0);
+        let mut bad = fs::read(&corrupt).unwrap();
+        *bad.last_mut().unwrap() ^= 1;
+        fs::write(&corrupt, bad).unwrap();
+        fs::write(root.join("bad-header.ubc"), b"invalid").unwrap();
+        let overlap = uuid::Uuid::new_v4();
+        write("first.ubc", overlap, 0);
+        write("overlap.ubc", overlap, 1);
+        assert_eq!(salvage_ranges(root).unwrap(), 1);
+        assert_eq!(fs::read(&ranges).unwrap(), b"abcabc");
+        fs::write(&ranges, b"existing").unwrap();
+        assert_eq!(salvage_ranges(root).unwrap(), 0);
+        assert_eq!(fs::read(&ranges).unwrap(), b"existing");
         let digest = hex::encode(Sha256::digest(b"abcabc"));
         assert!(recover_verified(&inputs, &out, None, Some(&"0".repeat(64))).is_err());
         assert!(!out.exists());

@@ -60,6 +60,9 @@
 | 权限 | Redis 挂载支持文件和目录的显式 Windows DACL。修改需具备 Windows 写 DACL 权限、挂载写入能力和 BrewFS 属主权限。 |
 
 部署前由运维提供并逐机验证实际后端、卷和凭据，禁止使用示例配置连接生产环境。
+建议按机器签发可单独吊销的 S3 凭据，权限限定到指定卷。Redis 也按部署单元限制账号权限和网络范围。
+不要在通用客户端包中分发共用密钥。部署工具负责向目标进程注入凭据，当前注册脚本的 AWS 参数
+会写入用户环境，不能当作加密存储。未配置实际桶、DB 和授权时应停止上线，不要改为匿名访问。
 WinFsp 作为独立安装的系统依赖，测试包仅含客户端。发布方需另行核实授权，未确认前不随其他产品分发驱动或安装包。
 
 1. 先让所有写入端停止新写，逐个挂载检查 `status --json` 的待上传字节、活动任务和失败记录。
@@ -349,6 +352,11 @@ PUT 真正完成的窗口。远端窗口取 nginx access log 的 PUT 时间与 R
   为此，支持持久化的可写挂载在默认描述符中包含 `WRITE_OWNER`，实际变更 SID 的请求仍会失败。
   所有者和组仍分别显示为 SYSTEM 和 Administrators。此版本不提供创建时自定义安全描述符、
   自动向子树传播继承规则或 Windows SID 到 POSIX UID 的映射。命名流读取基础文件的权限。
+- 编辑器保存时支持 `SetFileSecurityW(DACL | PROTECTED_DACL)`（`0x80000004`），
+  并在读取时返回受保护标志。PowerShell 7.7 的 `Set-Acl` 会同时请求审计信息，本机 WinFsp 2.1
+  返回拒绝访问。仅改 DACL 可使用 `icacls` 或 PowerShell 7 的
+  `[IO.FileSystemAclExtensions]::GetAccessControl($item, [Security.AccessControl.AccessControlSections]::Access)`
+  和 `[IO.FileSystemAclExtensions]::SetAccessControl($item, $acl)`。
 - 升级前统一更新所有挂载，备份 Redis 时保留扩展属性。旧版本不读取新权限。
   FUSE 和直接访问元数据的进程不执行 Windows DACL。部署时仍需保证 POSIX 权限和挂载角色正确。
   在不支持原子更新扩展属性的后端，仍只允许普通文件原样复制合成 DACL。

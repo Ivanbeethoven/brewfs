@@ -484,10 +484,24 @@ async fn prepare_mount(args: &mut MountConfig, service: bool) -> anyhow::Result<
     namespace_flat_volume_cache(args)?;
     let copies = args.cache.cache_root.join("failed-uploads");
     match crate::winfsp_recovery::has_copies(&copies) {
-        Ok(true) => eprintln!(
-            "[brewfs-winfsp] WARNING: previous upload recovery files in {}. Preserve them and inspect completed .ubc files with 'recover --help'. No automatic replay.",
-            copies.display()
-        ),
+        Ok(true) => {
+            eprintln!(
+                "[brewfs-winfsp] WARNING: previous upload recovery files in {}. Preserve them and inspect completed .ubc files with 'recover --help'. No automatic replay.",
+                copies.display()
+            );
+            if std::env::var("BREWFS_WINFSP_AUTO_SALVAGE").as_deref() == Ok("1") {
+                // Only examine the previous session, before this mount starts writing.
+                match tokio::task::spawn_blocking(move || {
+                    crate::winfsp_recovery::salvage_ranges(&copies)
+                })
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => eprintln!("Local salvage failed: {error:#}"),
+                    Err(error) => eprintln!("Local salvage task failed: {error}"),
+                }
+            }
+        }
         Err(error) => eprintln!(
             "[brewfs-winfsp] WARNING: cannot check recovery directory {}: {error}",
             copies.display()

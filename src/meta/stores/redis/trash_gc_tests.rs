@@ -701,6 +701,20 @@ async fn redis_report_winfsp_failed_upload_4mib() {
     );
     assert!(file.close().await.is_err());
     assert!(path.exists());
+    let root = path.parent().unwrap();
+    assert_eq!(crate::winfsp_recovery::salvage_ranges(root).unwrap(), 1);
+    let copy = root.join(format!(
+        "recovered-{}-{}.ranges",
+        file.inode(),
+        header["writer_session"].as_str().unwrap()
+    ));
+    assert_eq!(
+        Sha256::digest(std::fs::read(copy).unwrap()),
+        Sha256::digest(&data)
+    );
+    assert_eq!(crate::winfsp_recovery::salvage_ranges(root).unwrap(), 0);
+    assert!(path.exists());
+    assert_eq!(verify.stat(file.inode()).await.unwrap().unwrap().size, 0);
 }
 
 #[tokio::test]
