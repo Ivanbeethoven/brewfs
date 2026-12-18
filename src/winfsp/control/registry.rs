@@ -104,7 +104,7 @@ pub fn remove_record(pid: u32) {
 pub fn pid_is_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
-        windows_pid::pid_is_alive(pid)
+        windows_pid::matches(pid, 0)
     }
     #[cfg(not(windows))]
     {
@@ -116,6 +116,7 @@ pub fn pid_is_alive(pid: u32) -> bool {
 #[cfg(windows)]
 mod windows_pid {
     use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::FILETIME;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -124,6 +125,13 @@ mod windows_pid {
             b_inherit_handle: i32,
             dw_process_id: u32,
         ) -> *mut c_void;
+        fn GetProcessTimes(
+            process: *mut c_void,
+            creation: *mut FILETIME,
+            exit: *mut FILETIME,
+            kernel: *mut FILETIME,
+            user: *mut FILETIME,
+        ) -> i32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
         fn GetLastError() -> u32;
     }
@@ -131,7 +139,7 @@ mod windows_pid {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const ERROR_ACCESS_DENIED: u32 = 5;
 
-    pub(super) fn pid_is_alive(pid: u32) -> bool {
+    pub(super) fn matches(pid: u32, started_at_ms: i64) -> bool {
         if pid == 0 {
             return false;
         }
@@ -143,8 +151,19 @@ mod windows_pid {
             if handle.is_null() {
                 return GetLastError() == ERROR_ACCESS_DENIED;
             }
+            let mut creation = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            let known = started_at_ms > 0
+                && GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0;
             CloseHandle(handle);
-            true
+            // A crash may leave a record behind. Windows can reuse the PID
+            // even for an unrelated process before the next discovery pass.
+            let ticks =
+                (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+            let created_ms = (ticks / 10_000) as i64 - 11_644_473_600_000;
+            !known || created_ms <= started_at_ms
         }
     }
 }
@@ -174,11 +193,15 @@ pub fn list_instances() -> Vec<InstanceRecord> {
                 continue;
             }
         };
-        if pid_is_alive(record.pid) {
-            records.push(record);
-        } else {
-            let _ = fs::remove_file(&path);
+        #[cfg(windows)]
+        if !windows_pid::matches(record.pid, record.started_at_ms) {
+            // Do not remove a record that the new process may be replacing.
+            if !pid_is_alive(record.pid) {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
         }
+        records.push(record);
     }
     records.sort_by_key(|record| record.pid);
     records
