@@ -78,8 +78,12 @@ python3 archive.py "$cfg" --restore BACKUP_ID --output /srv/restore/new.rdb
 ```
 
 备份从追上主库的副本生成全实例 RDB，校验期间的复制历史与选举代次，运行 `redis-check-rdb`，
-用 GnuPG 加密。数据上传并读回核对 SHA-256 后，发布带 HMAC 的清单，最后更新
-`last-archive.json`。成功时打印 BACKUP_ID。恢复会独立验证清单、密文、明文和 RDB 格式，
+用 GnuPG 加密。密文和带 HMAC 的清单均上传并读回核对 SHA-256 后，原子更新
+`archive_state/last-archive.json` 并打印 BACKUP_ID。该标记与 `archive.lock` 位于同一目录。
+旧配置未指定 `archive_state` 时，两者都放在 `state` 下。切换到独立目录后，旧标记不再更新，
+请同步调整监控路径，保持网关见证目录的原有权限。
+
+恢复会独立验证清单、密文、明文和 RDB 格式，
 仅创建新文件，不写回运行中的 Redis。恢复目录必须仅供管理员访问。
 
 将 [service](brewfs-archive@.service) 和 [timer](brewfs-archive@.timer) 放入 systemd 单元目录。
@@ -93,7 +97,8 @@ systemctl list-timers brewfs-archive@personal-1001.timer
 ```
 
 每半小时触发一次，增加至多一分钟错峰。关机错过的任务在启动后补执行一次。
-失败时隔两分钟重试，15 分钟内最多三次启动。监控最后成功点的时间和日志，
+失败时隔两分钟重试，15 分钟内最多三次启动。监控 `archive_state/last-archive.json`
+（旧配置为 `state/last-archive.json`）的更新时间及服务日志，
 超过 45 分钟预警、60 分钟告警。默认不自动删除归档、历史对象或回收站记录。
 归档范围为元数据。历史文件恢复还需匹配对象版本、上传进度和分配计数器，
 按[恢复设计](../../doc/operations/redis-recovery.md)在隔离的新卷中核对，禁止旧 RDB 直接写原桶。

@@ -132,7 +132,7 @@ def signature(cfg, record):
     return hmac.digest(key, json.dumps(record, sort_keys=True).encode(), "sha256").hex()
 
 
-def backup(cfg, tmp):
+def backup(cfg, root, tmp):
     now = dt.datetime.now(dt.timezone.utc)
     name = cfg["volume"] + now.strftime("-%Y%m%dT%H%M%SZ-") + secrets.token_hex(12)
     plain, blob, index = tmp / "dump.rdb", tmp / "dump.gpg", tmp / "manifest.json"
@@ -145,7 +145,7 @@ def backup(cfg, tmp):
     index.write_text(json.dumps(record, sort_keys=True))
     checked_upload(cfg, name + ".gpg", blob)
     checked_upload(cfg, name + ".json", index)
-    publish(Path(cfg["state"]) / "last-archive.json", index.read_bytes())
+    publish(root / "last-archive.json", index.read_bytes())
     return name
 
 
@@ -188,7 +188,7 @@ def main():
         if args.restore:
             restore(cfg, Path(work), args.restore, args.output)
         else:
-            print(backup(cfg, Path(work)))
+            print(backup(cfg, root, Path(work)))
 
 
 if __name__ == "__main__":

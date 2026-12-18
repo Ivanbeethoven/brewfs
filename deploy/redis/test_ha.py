@@ -123,8 +123,22 @@ class TestHA(unittest.TestCase):
         with contextlib.closing(lab.connect()) as c:
             c.call(b"SET", b"revision", b"first")
             key = backup()
+            first_manifest = (lab.root / "archives" / (key + ".json")).read_bytes()
+            self.assertTrue((lab.root / "archive.lock").is_file())
+            self.assertEqual((lab.root / "last-archive.json").read_bytes(), first_manifest)
+
+            # Splitting the backup account from the gateway must leave its old marker alone.
+            archive_state = lab.root / "backup-state"
+            archive_state.mkdir(mode=0o700)
+            lab.cfg["archive_state"] = str(archive_state)
+            lab.path.write_text(json.dumps(lab.cfg))
             c.call(b"SET", b"revision", b"second")
-            self.assertNotEqual(key, backup())
+            latest = backup()
+            self.assertNotEqual(key, latest)
+            self.assertTrue((archive_state / "archive.lock").is_file())
+            self.assertEqual((archive_state / "last-archive.json").read_bytes(),
+                             (lab.root / "archives" / (latest + ".json")).read_bytes())
+            self.assertEqual((lab.root / "last-archive.json").read_bytes(), first_manifest)
             blob = lab.root / "archives" / (key + ".gpg")
             output = lab.root / "dump.rdb"
             backup("--restore", key, "--output", output)
