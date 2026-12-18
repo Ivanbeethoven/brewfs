@@ -7,15 +7,15 @@
 
 ```
 租户 Tenant
- ├── 卷 Volume × N          （独立 S3 bucket/prefix + 独立 Redis DB/命名空间）
+ ├── 卷 Volume × N          （严格隔离时使用独立 S3 bucket 和独立 Redis 实例组）
  │    ├── 用户 User × N     （Windows 账户 -> POSIX uid/gid/groups）
  │    │    └── 角色 Role    （能力集合：read/write/create/delete/rename/trash + POSIX mode）
  │    └── 适配器进程 × N    （每个 Windows 用户/会话一个 brewfs-winfsp.exe）
  └── 权限策略 users.yaml    （每租户/每主机一份，受 Windows ACL 保护）
 ```
 
-- **租户隔离**：不同租户使用不同的对象存储 bucket（或 prefix）、不同的元数据 DB/命名空间，
-  以及不同的 S3 access key。不要在同一 bucket 内仅靠文件名做租户隔离。
+- **租户隔离**　需要严格隔离且客户端直连后端时，使用独立的 Redis 实例组、独立的对象桶和按卷授权的凭据。
+  Redis DB 号与挂载子目录只区分逻辑视图。部署与恢复边界见[个人盘和 Redis 容灾设计](redis-recovery.md)。
 - **用户**：一个 Windows 账户对应一个 BrewFS `uid/gid/groups`（POSIX 身份）。
 - **角色**：一组能力（operation capabilities），在 WinFsp 适配器入口强制执行。
 - **文件级权限**：仍由 BrewFS/POSIX 的 owner/group/world mode 决定；角色能力不能绕过它。
@@ -83,10 +83,10 @@ Windows 适配器还实现了只读属性 ↔ 属主写位的映射；完整 ACL
 
 | 资源 | 隔离方式 | 卷删除/重建时 |
 |---|---|---|
-| 元数据 | 每租户/卷独立 Redis DB（或表/命名空间） | 清空该 DB；不与其他租户共享 |
-| 对象 | 每租户/卷独立 bucket（或 prefix），bucket 名不复用 | 删除 bucket 并用新名字重建，或清空对象 |
+| 元数据 | 每个私有卷独立 Redis 实例组 | 新实例先验证恢复，保留旧实例直到确认回退窗口结束 |
+| 对象 | 每个私有卷独立 bucket | 新桶使用新名字，历史对象按备份引用保留 |
 | 中央 S3 代理 | 每次请求由对象存储鉴权，关闭共享缓存 | 更新旧配置后检查每次读取均回源 |
-| 客户端本地缓存 | `cache.root` 按租户/卷/用户隔离 | 删除对应 `cache.root`（中央缓存无法清它） |
+| 客户端本地缓存 | `cache.root` 按租户/卷/用户隔离 | 新卷使用新目录，保留旧目录中的未提交文件和恢复副本 |
 | WinFsp 挂载 | 每 Windows 用户一个进程 | 重新挂载（旧进程退出后 token/角色配置重载） |
 
 推荐生产规则：
@@ -107,7 +107,7 @@ Windows 适配器还实现了只读属性 ↔ 属主写位的映射；完整 ACL
   - 如需服务端强制鉴权，应在 Linux 侧增加一个网关/RPC 层（暂未实现）。
 - 身份是**进程级**：WinFsp 回调不带每请求 Windows SID；推荐每用户/会话一个适配器进程。
   不要用一个挂载进程给多个 Windows 用户共享。
-- Windows ACL / SID 与 POSIX mode 尚未双向映射；ACL 继承/拒绝 ACE 不支持。
+- Windows SID 与 POSIX 身份分别管理。Redis 卷支持标准允许和拒绝 ACE，以及新建子项时继承。完整限制见 [WinFsp 操作说明](winfsp.md)。
 - token 为明文；生产应换哈希/短时凭证。
 
 ## 6. 角色能力测试矩阵（2026-12-15 已补测）

@@ -1,9 +1,11 @@
 # Operations Documents
 
 This directory contains deployment, runtime, observability, and operator-facing
-- [trash-gc.md](trash-gc.md): deleted-file retention, WinFsp restore and migration policy.
 guidance. Keep user-facing operational behavior here instead of mixing it into
 architecture or performance notes.
+
+- [redis-recovery.md](redis-recovery.md) covers private volumes, Redis persistence, Sentinel failover, scheduled archives and a local restore drill.
+- [trash-gc.md](trash-gc.md) covers deleted-file retention, WinFsp restore and migration policy.
 
 - [configuration.md](configuration.md): runtime configuration and tuning knobs.
 - [binary-deployment.md](binary-deployment.md): binary installation, systemd, and single-node deployment.
