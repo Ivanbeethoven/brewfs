@@ -1,5 +1,7 @@
 # BrewFS Windows 原生挂载（WinFsp）实现报告
 
+首次安装、日常使用和故障处理请先阅读 [Windows 客户端使用与运维指南](windows-client.md)。下文保留历史测试配置和测量结果。
+
 > 分支：`feature/winfsp`（**未合并到 main**，仅本地/实验分支）
 > 版本基线：`b5ca6bd`
 > 日期：2026-12-14
