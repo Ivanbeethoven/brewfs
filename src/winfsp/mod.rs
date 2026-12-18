@@ -33,6 +33,7 @@ use winfsp::{FspError, U16CStr};
 use crate::chunk::store::BlockStore;
 use crate::fs::{FileStat, FileSystem, OpenFlags};
 use crate::meta::MetaStore;
+use crate::meta::layer::MetaLayer;
 use crate::meta::store::{FileAttr, FileType, SetAttrFlags, SetAttrRequest};
 use crate::winfsp::control::protocol::default_pipe_name;
 use crate::winfsp::control::server::ControlHandler;
@@ -136,6 +137,9 @@ fn attributes_for(stat: &FileStat) -> u32 {
     if !stat.is_dir() && stat.mode() & 0o222 == 0 {
         attributes |= FILE_ATTRIBUTE_READONLY;
     }
+    if stat.attr().kind == FileType::File && stat.attr().blocks < stat.size().div_ceil(512) {
+        attributes |= 0x200; // FILE_ATTRIBUTE_SPARSE_FILE
+    }
     attributes
 }
 
@@ -143,7 +147,13 @@ fn file_info_from_stat(stat: &FileStat) -> FileInfo {
     FileInfo {
         file_attributes: attributes_for(stat),
         reparse_tag: 0,
-        allocation_size: stat.size().div_ceil(4096) * 4096,
+        allocation_size: stat
+            .attr()
+            .blocks
+            .saturating_mul(512)
+            .min(stat.size())
+            .div_ceil(4096)
+            * 4096,
         file_size: stat.size(),
         creation_time: unix_nanos_to_filetime(stat.attr().ctime),
         last_access_time: unix_nanos_to_filetime(stat.attr().atime),
@@ -152,6 +162,13 @@ fn file_info_from_stat(stat: &FileStat) -> FileInfo {
         index_number: stat.inode().max(0) as u64,
         hard_links: stat.nlink(),
         ea_size: 0,
+    }
+}
+
+fn apply_attributes(info: &mut FileInfo, attrs: u32) {
+    info.file_attributes |= attrs;
+    if attrs & data::REPARSE != 0 {
+        info.reparse_tag = data::LINK_TAG;
     }
 }
 
@@ -453,6 +470,18 @@ where
         Ok(flags[0])
     }
 
+    fn copy_link(&self, ino: i64, buffer: &mut [u8]) -> winfsp::Result<u64> {
+        let link = self
+            .block(data::link(self.fs.meta_layer(), ino))
+            .map_err(fsp_from_io)?
+            .ok_or(FspError::NTSTATUS(0xc0000275u32 as i32))?;
+        let out = buffer
+            .get_mut(..link.len())
+            .ok_or(FspError::NTSTATUS(STATUS_BUFFER_OVERFLOW as i32))?;
+        out.copy_from_slice(&link);
+        Ok(link.len() as u64)
+    }
+
     fn change_attributes(
         &self,
         context: &WinFile<S>,
@@ -460,7 +489,7 @@ where
         replace: bool,
     ) -> winfsp::Result<()> {
         let old = self.attributes(context.ino)?;
-        let attrs = (if replace { 0 } else { old }) | (bits & data::MASK);
+        let attrs = (if replace { 0 } else { old }) | (bits & data::MASK) | (old & data::REPARSE);
         if attrs != old {
             self.block(data::set_attributes(
                 self.fs.meta_layer(),
@@ -516,7 +545,7 @@ where
             _ => self.attributes(ino)?,
         };
         let mut info = file_info_from_stat(&stat);
-        info.file_attributes |= attrs;
+        apply_attributes(&mut info, attrs);
         let stream = if let Some(name) = name {
             if stat.is_dir() {
                 return Err(fsp_from_io(ErrorKind::IsADirectory.into()));
@@ -580,10 +609,27 @@ where
         &self,
         file_name: &U16CStr,
         security_descriptor: Option<&mut [c_void]>,
-        _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
+        reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> winfsp::Result<FileSecurity> {
+        // PowerShell first requests SACL access. As on NTFS, report the
+        // missing privilege separately from a rejected file access check.
+        // SAFETY: WinFsp owns the request during this synchronous callback.
+        // Only access Create after checking the active union discriminator.
+        if unsafe {
+            self.with_operation_request(|request| {
+                request.Kind == winfsp_sys::FspFsctlTransactCreateKind as u32
+                    && request.Req.Create.DesiredAccess & 0x0100_0000 != 0
+            })
+        }
+        .unwrap_or(false)
+        {
+            return Err(FspError::NTSTATUS(0xc0000061u32 as i32));
+        }
         let (path, stream) = self.resolve_name(file_name)?;
-        let stat = self.lstat(&path)?;
+        let stat = match self.lstat(&path) {
+            Ok(stat) => stat,
+            Err(e) => return reparse_point_resolver(file_name).ok_or(e),
+        };
         if let Some(name) = stream {
             self.block(data::Stream::open(
                 self.fs.meta_layer(),
@@ -758,7 +804,7 @@ where
         *file_info = file_info_from_stat(&stat);
         let attrs = self.attributes(context.ino)?;
         context.attributes.store(attrs, Ordering::Release);
-        file_info.file_attributes |= attrs;
+        apply_attributes(file_info, attrs);
         if let Some(stream) = context.stream {
             let size = self
                 .block(stream.bytes(self.fs.meta_layer()))
@@ -767,6 +813,68 @@ where
             file_info.file_size = size;
             file_info.allocation_size = size.div_ceil(4096) * 4096;
         }
+        Ok(())
+    }
+
+    fn get_reparse_point_by_name(
+        &self,
+        file_name: &U16CStr,
+        _is_directory: bool,
+        buffer: &mut [u8],
+    ) -> winfsp::Result<u64> {
+        let (path, _) = self.resolve_name(file_name)?;
+        self.copy_link(self.lstat(&path)?.inode(), buffer)
+    }
+
+    fn get_reparse_point(
+        &self,
+        context: &Self::FileContext,
+        _name: &U16CStr,
+        buffer: &mut [u8],
+    ) -> winfsp::Result<u64> {
+        self.copy_link(context.ino, buffer)
+    }
+
+    fn set_reparse_point(
+        &self,
+        context: &Self::FileContext,
+        _name: &U16CStr,
+        buffer: &[u8],
+    ) -> winfsp::Result<()> {
+        self.require(permission::WRITE)?;
+        if context.stream.is_some()
+            || context.ino == self.fs.meta_layer().root_ino()
+            || self.handle_stat(context)?.size() != 0 && !context.is_dir
+        {
+            return Err(fsp_from_io(ErrorKind::InvalidInput.into()));
+        }
+        self.block(data::set_link(
+            self.fs.meta_layer(),
+            context.ino,
+            Some(buffer),
+        ))
+        .map_err(fsp_from_io)?;
+        context.attributes.fetch_or(data::REPARSE, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn delete_reparse_point(
+        &self,
+        context: &Self::FileContext,
+        _name: &U16CStr,
+        buffer: &[u8],
+    ) -> winfsp::Result<()> {
+        self.require(permission::WRITE)?;
+        if context.stream.is_some()
+            || buffer.get(..4) != Some(data::LINK_TAG.to_le_bytes().as_slice())
+        {
+            return Err(fsp_from_io(ErrorKind::Unsupported.into()));
+        }
+        self.block(data::set_link(self.fs.meta_layer(), context.ino, None))
+            .map_err(fsp_from_io)?;
+        context
+            .attributes
+            .fetch_and(!data::REPARSE, Ordering::AcqRel);
         Ok(())
     }
 
@@ -831,7 +939,7 @@ where
             }
             *file_info = file_info_from_stat(file.info());
         }
-        file_info.file_attributes |= context.attributes.load(Ordering::Acquire);
+        apply_attributes(file_info, context.attributes.load(Ordering::Acquire));
         Ok(())
     }
 
@@ -852,7 +960,7 @@ where
                 // A directory can move via another handle. Never enumerate
                 // the directory that happened to take its old name.
                 let current = self
-                    .block(self.fs.meta_layer().store().get_paths(context.ino))
+                    .block(self.fs.meta_layer().get_paths(context.ino))
                     .map_err(|e| fsp_from_io(crate::fs::meta_error_to_io(&path, e)))?;
                 path = current
                     .into_iter()
@@ -906,7 +1014,7 @@ where
                             continue;
                         }
                         *info.file_info_mut() = file_info_from_stat(stat);
-                        info.file_info_mut().file_attributes |= *attrs;
+                        apply_attributes(info.file_info_mut(), *attrs);
                         if lock.write(&mut info).is_err() {
                             overflow = true;
                             break;
@@ -1013,7 +1121,7 @@ where
             self.change_attributes(context, file_attributes, true)?;
         }
         *file_info = file_info_from_stat(&stat);
-        file_info.file_attributes |= context.attributes.load(Ordering::Acquire);
+        apply_attributes(file_info, context.attributes.load(Ordering::Acquire));
         Ok(())
     }
 
@@ -1061,7 +1169,7 @@ where
                 .map_err(fsp_from_io)?
         };
         *file_info = file_info_from_stat(file.info());
-        file_info.file_attributes |= context.attributes.load(Ordering::Acquire);
+        apply_attributes(file_info, context.attributes.load(Ordering::Acquire));
         file_info.file_size = eof;
         file_info.allocation_size = eof.div_ceil(4096) * 4096;
         Ok(())
@@ -1126,7 +1234,7 @@ where
                 .map_err(fsp_from_io)?
         };
         let mut info = file_info_from_stat(file.info());
-        info.file_attributes |= context.attributes.load(Ordering::Acquire);
+        apply_attributes(&mut info, context.attributes.load(Ordering::Acquire));
         info.file_size = eof;
         info.allocation_size = eof.div_ceil(4096) * 4096;
         if written != 0 {
@@ -1295,7 +1403,7 @@ where
         .case_sensitive_search(!filesystem.meta_layer().options().case_insensitive)
         .unicode_on_disk(true)
         .persistent_acls(persistent_acls)
-        .reparse_points(false)
+        .reparse_points(persistent_acls)
         .named_streams(streams_enabled(&filesystem))
         .extended_attributes(false)
         .read_only_volume(false)

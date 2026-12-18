@@ -88,6 +88,13 @@ pub trait MetaLayer: Send + Sync {
     fn posix_acl_capability(&self) -> PosixAclCapability {
         PosixAclCapability::Unsupported
     }
+
+    /// Workspace setattr also truncates data in its metadata transaction.
+    /// Flat stores must keep using the separate chunk-tail truncate path.
+    fn atomic_permission_truncate(&self) -> bool {
+        self.posix_acl_capability() == PosixAclCapability::ReadWrite
+    }
+
     /// The FUSE mount is the sole metadata writer under a live exclusive lease.
     /// Only then can Linux's cached ownership authorize a timestamp request
     /// whose original NOW/explicit distinction was lost by writeback.

@@ -56,8 +56,8 @@
 | 属性缓存 | WinFsp 默认 5000 毫秒。需要快速感知跨客户端变化的 Redis 共享卷可统一设为 500 毫秒，监测 Redis 请求量和时延。 |
 | 命名流 | 默认关闭。启用后每个普通文件最多 16 个命名流，合计 65536 字节。 |
 | 回收站 | 默认永久保留，旧记录不自动清理，扫描周期默认 600 秒。启用期限前核对最老删除时间和存储用量，先在副本演练恢复。 |
-| 稀疏文件与链接 | 支持越过 EOF 写入和空洞读零。WinFsp 2.1 无法处理稀疏标志指令。本版本不支持 junction、符号链接及其他重解析点。 |
-| 权限 | Redis 挂载支持文件和目录的显式 Windows DACL。修改需具备 Windows 写 DACL 权限、挂载写入能力和 BrewFS 属主权限。 |
+| 稀疏文件与链接 | 支持越过 EOF 写入、空洞读零和按已分配块报告占用。WinFsp 2.1 不支持显式设置稀疏标志。Redis 卷支持相对符号链接，限制见下文。 |
+| 权限 | Redis 挂载支持文件和目录的 Windows DACL 及创建时继承。修改需具备 Windows 写 DACL 权限、挂载写入能力和 BrewFS 属主权限。 |
 
 部署前由运维提供并逐机验证实际后端、卷和凭据，禁止使用示例配置连接生产环境。
 建议按机器签发可单独吊销的 S3 凭据，权限限定到指定卷。Redis 也按部署单元限制账号权限和网络范围。
@@ -179,7 +179,7 @@ Linux 默认构建（`default = fuse-io-uring-runtime + gateway-s3 + gateway-web
   Windows PowerShell 5.1 下只检查小流，不覆盖容量边界。
 - 文件名保留原始 Unicode 序列，不进行 NFC/NFD 归一化。视觉相同的名称可能是不同文件。
   升级前应按原始名称核对重名条目，避免自动合并或覆盖。
-- Redis 卷在 inode 的 `system.brewfs.windacl.v1` 扩展属性中持久化显式 DACL。重解析点仍关闭。
+- Redis 卷在 inode 的 `system.brewfs.windacl.v1` 扩展属性中持久化 DACL。
 - 每个打开的句柄保存 `WinFile<S>`：路径、inode、`DirBuffer`、是否目录、
   `delete_on_close` 标志、以及一个真正的 BrewFS `File` 句柄（读写直接走它的 `read_at` /
   `write_at`，避免每次按路径重开）；
@@ -350,16 +350,35 @@ PUT 真正完成的窗口。远端窗口取 nginx access log 的 PUT 时间与 R
   安全描述符最多 8192 字节。拒绝空指针 DACL、对象 ACE、条件 ACE、所有者、组和 SACL 修改。
   Windows 工具若在更新 DACL 时同时提交属主和组，必须与当前返回的两个 SID 完全一致。
   为此，支持持久化的可写挂载在默认描述符中包含 `WRITE_OWNER`，实际变更 SID 的请求仍会失败。
-  所有者和组仍分别显示为 SYSTEM 和 Administrators。此版本不提供创建时自定义安全描述符、
-  自动向子树传播继承规则或 Windows SID 到 POSIX UID 的映射。命名流读取基础文件的权限。
+  所有者和组仍分别显示为 SYSTEM 和 Administrators。Windows SID 和 POSIX UID 分别管理。
+  新文件和目录按父目录的 OI、CI、IO、NP 标志继承标准 ACE。继承结果与创建目录项一起
+  写入 Redis。已存在的子项不会被后台递归改权。命名流读取基础文件的权限。
 - 编辑器保存时支持 `SetFileSecurityW(DACL | PROTECTED_DACL)`（`0x80000004`），
-  并在读取时返回受保护标志。PowerShell 7.7 的 `Set-Acl` 会同时请求审计信息，本机 WinFsp 2.1
-  返回拒绝访问。仅改 DACL 可使用 `icacls` 或 PowerShell 7 的
+  并在读取时返回受保护标志。请求审计特权时返回 `ERROR_PRIVILEGE_NOT_HELD`，
+  供 PowerShell `Set-Acl` 按普通 DACL 方式重试。也可使用 `icacls` 或 PowerShell 7 的
   `[IO.FileSystemAclExtensions]::GetAccessControl($item, [Security.AccessControl.AccessControlSections]::Access)`
   和 `[IO.FileSystemAclExtensions]::SetAccessControl($item, $acl)`。
 - 升级前统一更新所有挂载，备份 Redis 时保留扩展属性。旧版本不读取新权限。
   FUSE 和直接访问元数据的进程不执行 Windows DACL。部署时仍需保证 POSIX 权限和挂载角色正确。
   在不支持原子更新扩展属性的后端，仍只允许普通文件原样复制合成 DACL。
+
+### 子目录挂载和权限边界
+
+- 在普通卷的挂载命令后加 `--subdir /projects/reports`，或在 YAML 顶层写
+  `subdir: /projects/reports`。Linux FUSE 和 Windows 使用相同参数。
+  目录必须已存在，逐级查找时拒绝符号链接、相对路径、空路径段与 `.`、`..`。
+  省略参数或传入 `/` 挂载整卷。子树独立区分本地缓存，禁止从该视图操作整卷回收站。
+  这只改变挂载视图。拥有 Redis 或对象存储凭据的进程仍有后端赋予的权限。
+- Linux 上的 Redis 普通卷支持 `setfacl`、`getfacl`、目录默认 ACL、ACL mask
+  与文件模式同步。默认 ACL 存在时用请求模式限制继承权限，否则应用 umask。
+  SGID 目录传递组，新建子目录继续设置 SGID。sticky 目录限制删除和覆盖改名。
+  挂载保留内核的 `nosuid` 策略，文件属性中记录的 setuid 和 setgid 位不会启用提权执行。
+- Windows 相对链接使用 inode 的 `system.brewfs.winattrs`，只支持普通的卷内相对目标，
+  例如 `nested\file.txt`。不接受绝对目标、父目录跳转、junction、跨盘目标或流名。
+  仅可在空文件或空目录上设置。创建链接需要 Windows 授予相应权限。
+  该记录由 Windows 解释，Linux 挂载只会看到占位文件或目录。不要混用旧版写客户端。
+- 用 `deploy/winfsp/test-inheritance.ps1 -Root X:\ -PeerRoot Y:\` 在两个隔离测试挂载
+  验证 DACL 继承。具备创建符号链接的权限时追加 `-CheckLinks`。
 - 在同一卷上使用两个独立的可写测试挂载，分别验证原样复制、实际改权与恢复、带备份和不带备份
   的替换、共享冲突、打开句柄改名后刷新、旧路径复用及并发改名。脚本在测试根目录下新建独立子目录。
 

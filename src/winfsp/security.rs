@@ -16,14 +16,13 @@ pub mod permission {
     pub const ALL: u32 = READ | WRITE | CREATE | DELETE | RENAME | TRASH;
 }
 
-const XATTR: &str = "system.brewfs.windacl.v1";
+use crate::meta::windacl::{XATTR, checked_acl};
 const OWNER: u32 = 1;
 const GROUP: u32 = 2;
 const DACL: u32 = 4;
 const PROTECTED: u32 = 0x8000_0000;
 const UNPROTECTED: u32 = 0x2000_0000;
 const DACL_OFFSET: usize = 48;
-const MAX_DESCRIPTOR: usize = 8192;
 const PRESENT_RELATIVE: u16 = 0x8004;
 const DACL_FLAGS: u16 = 0x1508; // defaulted, auto-inherit request, auto-inherited, protected
 
@@ -61,37 +60,6 @@ fn descriptor(permissions: u32, directory: bool) -> [u8; 76] {
     ];
     bytes[60..64].copy_from_slice(&mask.to_le_bytes());
     bytes
-}
-
-// Store just DACL-related control bits and the ACL, never owner, group,
-// SACL, or pointers. Check framing before passing persisted data to Windows.
-fn checked_acl(bytes: &[u8]) -> io::Result<&[u8]> {
-    let invalid = || io::Error::from(ErrorKind::InvalidData);
-    if bytes.len() < 8 || !matches!(bytes[0], 2 | 4) {
-        return Err(invalid());
-    }
-    let size = usize::from(u16::from_le_bytes([bytes[2], bytes[3]]));
-    if size > MAX_DESCRIPTOR - DACL_OFFSET {
-        return Err(ErrorKind::FileTooLarge.into());
-    }
-    if size < 8 || !size.is_multiple_of(4) || bytes.len() < size {
-        return Err(invalid());
-    }
-    let acl = &bytes[..size];
-    let mut rest = &acl[8..];
-    for _ in 0..u16::from_le_bytes([acl[4], acl[5]]) {
-        // Support standard allow and deny ACEs with a complete SID. Object,
-        // conditional and audit ACEs require semantics outside this adapter.
-        if rest.len() < 16 || !matches!(rest[0], 0 | 1) || rest[8] != 1 || rest[9] > 15 {
-            return Err(invalid());
-        }
-        let len = usize::from(u16::from_le_bytes([rest[2], rest[3]]));
-        if len != 16 + 4 * usize::from(rest[9]) || len > rest.len() {
-            return Err(invalid());
-        }
-        rest = &rest[len..];
-    }
-    Ok(acl)
 }
 
 pub(crate) fn encode(information: u32, sd: &[u8]) -> io::Result<Vec<u8>> {

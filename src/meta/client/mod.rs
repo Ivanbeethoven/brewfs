@@ -693,6 +693,9 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
     }
 
     pub(crate) async fn list_trash_for_control(&self) -> ControlResponse {
+        if self.root() != self.store.root_ino() {
+            return control_invalid_request("volume trash unavailable on a subtree mount");
+        }
         let deleted_files = match self.store.get_deleted_files().await {
             Ok(inodes) => inodes,
             Err(err) => return control_meta_error(err),
@@ -743,6 +746,9 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
     }
 
     pub(crate) async fn restore_trash_for_control(&self, entry_id: &str) -> ControlResponse {
+        if self.root() != self.store.root_ino() {
+            return control_invalid_request("volume trash unavailable on a subtree mount");
+        }
         if let Err(err) = self.ensure_writable() {
             return control_meta_error(err);
         }
@@ -788,6 +794,9 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
     }
 
     async fn delete_trash_for_control(&self, entry_id: &str) -> ControlResponse {
+        if self.root() != self.store.root_ino() {
+            return control_invalid_request("volume trash unavailable on a subtree mount");
+        }
         if let Err(err) = self.ensure_writable() {
             return control_meta_error(err);
         }
@@ -880,17 +889,39 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
         self.invalidate_open_file_cache_inode(inode).await;
     }
 
-    /// Update the logical root inode. All subsequent metadata lookups treat
-    /// `ROOT_INODE` as an alias for `inode`.
-    #[allow(dead_code)]
+    /// Resolve a mount view before exposing the client. Do not populate
+    /// mount-relative caches with any paths outside the new root.
+    pub async fn mount_subdir(&self, path: &str) -> Result<(), MetaError> {
+        let mut root = self.store.root_ino();
+        if path != "/" {
+            let rest = path.strip_prefix('/').ok_or(MetaError::InvalidFilename)?;
+            for name in rest.split('/') {
+                Self::validate_entry_name(name)?;
+                if matches!(name, "." | "..") || name.contains('\\') {
+                    return Err(MetaError::InvalidFilename);
+                }
+                let (ino, attr) = self
+                    .store
+                    .lookup_with_attr(root, name)
+                    .await?
+                    .ok_or(MetaError::NotFound(root))?;
+                if attr.kind != FileType::Dir {
+                    return Err(MetaError::NotDirectory(ino));
+                }
+                root = ino;
+            }
+        }
+        self.chroot(root);
+        Ok(())
+    }
+
     pub fn chroot(&self, inode: i64) {
         self.root.store(inode, Ordering::SeqCst);
     }
 
     fn check_root(&self, inode: i64) -> i64 {
         match inode {
-            0 => ROOT_INODE,
-            ROOT_INODE => self.root(),
+            0 | ROOT_INODE => self.root(),
             _ => inode,
         }
     }
@@ -929,6 +960,7 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
         new: Option<&[u8]>,
     ) -> Result<bool, MetaError> {
         self.ensure_writable()?;
+        let ino = self.check_root(ino);
         let changed = self
             .store
             .compare_exchange_xattr(ino, name, expected, new)
@@ -1436,16 +1468,7 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
                     let resolved_target = if target.starts_with('/') {
                         target
                     } else {
-                        let parent_path = MetaLayer::get_paths(self, current_ino)
-                            .await?
-                            .into_iter()
-                            .next()
-                            .unwrap_or_else(|| "/".to_string());
-                        if parent_path == "/" {
-                            format!("/{}", target)
-                        } else {
-                            format!("{}/{}", parent_path, target)
-                        }
+                        format!("/{}/{}", segments[..idx].join("/"), target)
                     };
 
                     current_path = if remaining.is_empty() {
@@ -2169,6 +2192,76 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
         MetaClient::set_request_observation(self, observation);
     }
 
+    fn atomic_permission_truncate(&self) -> bool {
+        false
+    }
+
+    fn posix_acl_capability(&self) -> crate::meta::layer::PosixAclCapability {
+        use crate::meta::layer::PosixAclCapability;
+        if self.store.supports_posix_acl() {
+            PosixAclCapability::ReadWrite
+        } else {
+            PosixAclCapability::Unsupported
+        }
+    }
+
+    fn permission_snapshot_answers_access(&self) -> bool {
+        self.store.supports_posix_acl()
+    }
+
+    async fn inode_permissions(
+        &self,
+        ino: i64,
+    ) -> Result<Option<crate::meta::layer::InodePermissions>, MetaError> {
+        let ino = self.check_root(ino);
+        if self.store.supports_posix_acl() {
+            return self.store.permission_snapshot(ino).await;
+        }
+        let Some(attr) = self.stat_fresh(ino).await? else {
+            return Ok(None);
+        };
+        Ok(Some(crate::meta::layer::InodePermissions {
+            attr,
+            access_acl: None,
+            control_acl: self
+                .get_xattr(ino, "system.brewfs.acl")
+                .await
+                .ok()
+                .flatten(),
+        }))
+    }
+
+    async fn update_posix_acl(
+        &self,
+        ino: i64,
+        name: &str,
+        value: Option<&[u8]>,
+        uid: u32,
+        groups: &[u32],
+    ) -> Result<(), MetaError> {
+        self.update_posix_acl_with_flags(ino, name, value, 0, uid, groups)
+            .await
+    }
+
+    async fn update_posix_acl_with_flags(
+        &self,
+        ino: i64,
+        name: &str,
+        value: Option<&[u8]>,
+        flags: u32,
+        uid: u32,
+        groups: &[u32],
+    ) -> Result<(), MetaError> {
+        self.ensure_writable()?;
+        let ino = self.check_root(ino);
+        self.store
+            .store_posix_acl(ino, name, value, flags, uid, groups)
+            .await?;
+        self.inode_cache.invalidate_inode(ino).await;
+        self.invalidate_open_file_cache_inode(ino).await;
+        Ok(())
+    }
+
     fn root_ino(&self) -> i64 {
         self.root()
     }
@@ -2573,6 +2666,21 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
         gid: u32,
         rdev: u32,
     ) -> Result<CreateEntryResult, MetaError> {
+        self.create_node_with_umask(parent, name, kind, mode, 0, uid, gid, rdev)
+            .await
+    }
+
+    async fn create_node_with_umask(
+        &self,
+        parent: i64,
+        name: String,
+        kind: FileType,
+        mode: u32,
+        umask: u32,
+        uid: u32,
+        gid: u32,
+        rdev: u32,
+    ) -> Result<CreateEntryResult, MetaError> {
         self.ensure_writable()?;
         let parent = self.check_root(parent);
         Self::validate_entry_name(&name)?;
@@ -2580,7 +2688,7 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
         let _metadata_rpc = self.metadata_rpc_timer();
         let created = self
             .store
-            .create_node_with_attr(parent, name.clone(), kind, mode, uid, gid, rdev)
+            .create_node_with_umask(parent, name.clone(), kind, mode, umask, uid, gid, rdev)
             .await?;
         drop(_metadata_rpc);
         let ino = created.ino;
@@ -3075,7 +3183,21 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
         }
 
         let _metadata_rpc = self.metadata_rpc_timer();
-        self.store.get_paths(inode).await
+        let paths = self.store.get_paths(inode).await?;
+        if self.root() == self.store.root_ino() {
+            return Ok(paths);
+        }
+        let roots = self.store.get_paths(self.root()).await?;
+        Ok(paths
+            .into_iter()
+            .filter_map(|p| {
+                roots.iter().find_map(|r| {
+                    p.strip_prefix(r)
+                        .filter(|s| s.starts_with('/'))
+                        .map(str::to_owned)
+                })
+            })
+            .collect())
     }
 
     #[tracing::instrument(level = "trace", skip(self), fields(ino))]
@@ -3394,6 +3516,7 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
         flags: u32,
     ) -> Result<(), MetaError> {
         self.ensure_writable()?;
+        let inode = self.check_root(inode);
         let _metadata_rpc = self.metadata_rpc_timer();
         self.store.set_xattr(inode, name, value, flags).await?;
         drop(_metadata_rpc);
@@ -3402,17 +3525,20 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
     }
 
     async fn get_xattr(&self, inode: i64, name: &str) -> Result<Option<Vec<u8>>, MetaError> {
+        let inode = self.check_root(inode);
         let _metadata_rpc = self.metadata_rpc_timer();
         self.store.get_xattr(inode, name).await
     }
 
     async fn list_xattr(&self, inode: i64) -> Result<Vec<String>, MetaError> {
+        let inode = self.check_root(inode);
         let _metadata_rpc = self.metadata_rpc_timer();
         self.store.list_xattr(inode).await
     }
 
     async fn remove_xattr(&self, inode: i64, name: &str) -> Result<(), MetaError> {
         self.ensure_writable()?;
+        let inode = self.check_root(inode);
         let _metadata_rpc = self.metadata_rpc_timer();
         self.store.remove_xattr(inode, name).await?;
         drop(_metadata_rpc);

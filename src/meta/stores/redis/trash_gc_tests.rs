@@ -29,6 +29,172 @@ use std::{
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a local Redis 7+ binary, only uses private temporary sockets"]
+async fn redis_report_posix_inheritance_and_subdir() {
+    use super::acl::{ACCESS, DEFAULT};
+    use crate::meta::{
+        layer::MetaLayer,
+        store::{FileType, SetAttrFlags, SetAttrRequest},
+        windacl,
+    };
+    use crate::winfsp_security::{self as security, permission};
+    let db = tempfile::tempdir().unwrap();
+    let server = Server::start(db.path(), 1).await;
+    let a = test_client(&server, false).await;
+    let b = test_client(&server, false).await;
+    let parent = a
+        .create_node_with_umask(1, "project".into(), FileType::Dir, 0o2777, 0, 99, 123, 0)
+        .await
+        .unwrap()
+        .ino;
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (1u16, 7u16, u32::MAX),
+        (2, 4, 1005),
+        (4, 0, u32::MAX),
+        (16, 5, u32::MAX),
+        (32, 0, u32::MAX),
+    ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    assert!(
+        a.update_posix_acl(parent, DEFAULT, Some(&acl), 1005, &[])
+            .await
+            .is_err()
+    );
+    a.update_posix_acl(parent, DEFAULT, Some(&acl), 99, &[123])
+        .await
+        .unwrap();
+    let mut sd = security::read(&a, parent, permission::ALL, true)
+        .await
+        .unwrap();
+    sd[57] = 3;
+    a.set_xattr(
+        parent,
+        windacl::XATTR,
+        &security::encode(4, &sd).unwrap(),
+        0,
+    )
+    .await
+    .unwrap();
+    for bad in [
+        "project",
+        "/project/..",
+        "/project//other",
+        "/project/.",
+        "/missing",
+    ] {
+        assert!(b.mount_subdir(bad).await.is_err());
+        assert_eq!(b.root(), 1);
+    }
+    b.mount_subdir("/project").await.unwrap();
+    assert_eq!(b.root(), parent);
+    assert_eq!(b.get_xattr(1, DEFAULT).await.unwrap(), Some(acl.clone()));
+    let dir = b
+        .create_node_with_umask(1, "nested".into(), FileType::Dir, 0o777, 0o077, 99, 77, 0)
+        .await
+        .unwrap()
+        .ino;
+    assert_eq!(a.get_xattr(dir, DEFAULT).await.unwrap(), Some(acl.clone()));
+    assert_eq!(
+        a.stat_fresh(dir).await.unwrap().unwrap().mode & 0o7777,
+        0o2750
+    );
+    assert_eq!(
+        security::read(&a, dir, permission::ALL, true)
+            .await
+            .unwrap()[57],
+        0x13
+    );
+    let file = b
+        .create_node_with_umask(dir, "item".into(), FileType::File, 0o666, 0o077, 99, 77, 0)
+        .await
+        .unwrap()
+        .ino;
+    assert_eq!(b.get_paths(file).await.unwrap(), vec!["/nested/item"]);
+    assert_eq!(
+        a.get_paths(file).await.unwrap(),
+        vec!["/project/nested/item"]
+    );
+    assert_eq!(
+        security::read(&b, file, permission::ALL, false)
+            .await
+            .unwrap()[57],
+        0x10
+    );
+    let p = a.inode_permissions(file).await.unwrap().unwrap();
+    assert_eq!((p.attr.mode & 0o7777, p.attr.gid), (0o640, 123));
+    assert!(
+        super::acl::decode(&p.access_acl.unwrap())
+            .unwrap()
+            .allows_access(99, 123, 1005, &[], 4)
+    );
+    b.set_attr(
+        file,
+        &SetAttrRequest {
+            mode: Some(0o600),
+            ..Default::default()
+        },
+        SetAttrFlags::empty(),
+    )
+    .await
+    .unwrap();
+    let p = a.inode_permissions(file).await.unwrap().unwrap();
+    assert!(
+        !super::acl::decode(&p.access_acl.unwrap())
+            .unwrap()
+            .allows_access(99, 123, 1005, &[], 4)
+    );
+    assert!(
+        a.update_posix_acl(file, DEFAULT, Some(&acl), 99, &[])
+            .await
+            .is_err()
+    );
+    a.update_posix_acl(file, ACCESS, None, 99, &[])
+        .await
+        .unwrap();
+    assert!(b.get_xattr(file, ACCESS).await.unwrap().is_none());
+    assert!(matches!(
+        b.list_trash_for_control().await,
+        ControlResponse::Error { .. }
+    ));
+    use crate::winfsp_data as data;
+    let link = |name: &str| {
+        let mut buf = vec![0u8; 20];
+        buf[..4].copy_from_slice(&data::LINK_TAG.to_le_bytes());
+        buf[16] = 1;
+        let n = (name.encode_utf16().count() * 2) as u16;
+        buf[4..6].copy_from_slice(&(n + 12).to_le_bytes());
+        buf[10..12].copy_from_slice(&n.to_le_bytes());
+        buf.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+        buf
+    };
+    for bad in [
+        "",
+        "..\\other",
+        "X:\\file",
+        "\\share",
+        "name:stream",
+        ".. \\other",
+    ] {
+        assert!(data::validate_link(&link(bad)).is_err());
+    }
+    let buf = link("nested\\item");
+    assert!(data::set_link(&a, parent, Some(&buf)).await.is_err());
+    data::set_link(&a, file, Some(&link("peer"))).await.unwrap();
+    data::set_attributes(&b, file, 2).await.unwrap();
+    assert_eq!(
+        data::attributes(&a, &[file]).await.unwrap(),
+        [data::REPARSE | 2]
+    );
+    assert_eq!(data::link(&b, file).await.unwrap(), Some(link("peer")));
+    data::set_link(&b, file, None).await.unwrap();
+    assert_eq!(data::attributes(&a, &[file]).await.unwrap(), [2]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local Redis 7+ binary, only uses private temporary sockets"]
 async fn redis_report_winfsp_dacl_and_rename() {
     use crate::{
         chunk::{layout::ChunkLayout, store::InMemoryBlockStore},

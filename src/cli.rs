@@ -1796,6 +1796,9 @@ where
         .initialize()
         .await
         .map_err(anyhow::Error::from)?;
+    if let Some(path) = &args.subdir {
+        meta_client.mount_subdir(path).await?;
+    }
     tracing::info!("mount startup meta client initialize complete");
     tracing::info!("mount startup control plane begin");
     meta_client

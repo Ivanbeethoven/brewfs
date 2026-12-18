@@ -5178,8 +5178,7 @@ where
         // the lock during a potentially long upload wait (see truncate_inode for the
         // full rationale). A second drain below orders writes admitted in that gap
         // before the truncate while the mutation lock excludes ordinary writers.
-        let atomic_permissions = self.meta_layer().posix_acl_capability()
-            == crate::meta::layer::PosixAclCapability::ReadWrite;
+        let atomic_permissions = self.meta_layer().atomic_permission_truncate();
         let _guards = if let Some(size) = req.size {
             self.flush_before_truncate(ino, size, "set_attr").await?;
 
@@ -5302,7 +5301,10 @@ where
         }
 
         self.state.handles.update_attr_for_inode(ino, &attr);
-        if atomic_permissions && (req.mode.is_some() || req.uid.is_some() || req.gid.is_some()) {
+        if self.meta_layer().posix_acl_capability()
+            == crate::meta::layer::PosixAclCapability::ReadWrite
+            && (req.mode.is_some() || req.uid.is_some() || req.gid.is_some())
+        {
             self.notify_kernel_invalidate_inode_all_and_wait(ino).await;
         } else if req.size.is_some() && notify_kernel {
             self.notify_kernel_invalidate_inode_all(ino);

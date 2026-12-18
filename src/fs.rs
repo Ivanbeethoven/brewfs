@@ -628,7 +628,8 @@ where
         };
         let (dir, name) = Self::split_dir_file(&path);
         let parent = self.stat(&dir).await?;
-        self.check_access(parent.attr(), AccessMask::WRITE | AccessMask::EXEC, &dir)?;
+        self.check_access(parent.attr(), AccessMask::WRITE | AccessMask::EXEC, &dir)
+            .await?;
         self.vfs.cancel_upload(ino, parent.inode(), &name).await
     }
 
@@ -740,11 +741,41 @@ where
         }
     }
 
-    fn check_access(&self, attr: &FileAttr, mask: AccessMask, path: &str) -> io::Result<()> {
+    async fn check_access(&self, attr: &FileAttr, mask: AccessMask, path: &str) -> io::Result<()> {
         if !self.config.enforce_permissions {
             return Ok(());
         }
         let caller = &self.config.caller;
+        let snapshot = if caller.uid != 0 && self.meta_layer().store().supports_posix_acl() {
+            let p = self
+                .meta_layer()
+                .inode_permissions(attr.ino)
+                .await
+                .map_err(|e| meta_error_to_io(path, e))?
+                .ok_or(io::ErrorKind::NotFound)?;
+            if let Some(bytes) = &p.access_acl {
+                let acl = crate::meta::posix_acl::PosixAcl::decode(bytes)
+                    .map_err(|_| io::ErrorKind::InvalidData)?;
+                let requested = u32::from(mask.contains(AccessMask::READ)) * 4
+                    + u32::from(mask.contains(AccessMask::WRITE)) * 2
+                    + u32::from(mask.contains(AccessMask::EXEC));
+                return if acl.allows_access(
+                    p.attr.uid,
+                    p.attr.gid,
+                    caller.uid,
+                    &caller.groups,
+                    requested,
+                ) {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                };
+            }
+            Some(p.attr)
+        } else {
+            None
+        };
+        let attr = snapshot.as_ref().unwrap_or(attr);
         let perm = Self::permission_for(attr);
         if mask.contains(AccessMask::READ) && !perm.can_read(caller.uid, &caller.groups) {
             return Err(io::Error::new(
@@ -857,7 +888,7 @@ where
                 access |= AccessMask::WRITE;
             }
             if !access.is_empty() {
-                self.check_access(fi.attr(), access, &path)?;
+                self.check_access(fi.attr(), access, &path).await?;
             }
 
             // Handle truncate
@@ -920,7 +951,7 @@ where
                 access |= AccessMask::WRITE;
             }
             if !access.is_empty() {
-                self.check_access(fi.attr(), access, &path)?;
+                self.check_access(fi.attr(), access, &path).await?;
             }
 
             let fh = self
@@ -1058,7 +1089,8 @@ where
             if parent_attr.kind != FileType::Dir {
                 return Err(io::Error::new(io::ErrorKind::NotADirectory, dir));
             }
-            self.check_access(&parent_attr, AccessMask::WRITE | AccessMask::EXEC, &dir)?;
+            self.check_access(&parent_attr, AccessMask::WRITE | AccessMask::EXEC, &dir)
+                .await?;
 
             if let Some(ino) = self
                 .meta_layer()
@@ -1101,6 +1133,34 @@ where
     }
 
     /// Remove a file (unlink).
+    async fn check_removal(&self, parent: i64, target: &FileAttr, path: &str) -> io::Result<()> {
+        if !self.config.enforce_permissions {
+            return Ok(());
+        }
+        let dir = self
+            .meta_layer()
+            .stat_fresh(parent)
+            .await
+            .map_err(|e| meta_error_to_io(path, e))?
+            .ok_or(io::ErrorKind::NotFound)?;
+        self.check_access(&dir, AccessMask::WRITE | AccessMask::EXEC, path)
+            .await?;
+        self.check_sticky(&dir, target)
+    }
+
+    fn check_sticky(&self, dir: &FileAttr, target: &FileAttr) -> io::Result<()> {
+        let uid = self.config.caller.uid;
+        if self.config.enforce_permissions
+            && dir.mode & 0o1000 != 0
+            && uid != 0
+            && uid != dir.uid
+            && uid != target.uid
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
     pub async fn unlink(&self, path: &str) -> io::Result<()> {
         let path = Self::normalize_path(path);
         let log_ctx = self.log_context();
@@ -1133,6 +1193,7 @@ where
                 .await
                 .map_err(|e| meta_error_to_io(&path, e))?
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.clone()))?;
+            self.check_removal(parent_ino, &attr, &path).await?;
             if attr.kind == FileType::Dir {
                 return Err(io::Error::new(io::ErrorKind::IsADirectory, path.clone()));
             }
@@ -1186,6 +1247,7 @@ where
                 .await
                 .map_err(|e| meta_error_to_io(&path, e))?
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.clone()))?;
+            self.check_removal(parent_ino, &attr, &path).await?;
             if attr.kind != FileType::Dir {
                 return Err(io::Error::new(io::ErrorKind::NotADirectory, path.clone()));
             }
@@ -1267,7 +1329,8 @@ where
                 &old_parent_attr,
                 AccessMask::WRITE | AccessMask::EXEC,
                 &old_dir,
-            )?;
+            )
+            .await?;
 
             let src_ino = self
                 .meta_layer()
@@ -1281,6 +1344,7 @@ where
                 .await
                 .map_err(|e| meta_error_to_io(&old, e))?
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, old.clone()))?;
+            self.check_sticky(&old_parent_attr, &src_attr)?;
 
             let new_dir_ino = if &new_dir == "/" {
                 self.meta_layer().root_ino()
@@ -1309,7 +1373,19 @@ where
                 &new_parent_attr,
                 AccessMask::WRITE | AccessMask::EXEC,
                 &new_dir,
-            )?;
+            )
+            .await?;
+            if !noreplace
+                && self.config.enforce_permissions
+                && new_parent_attr.mode & 0o1000 != 0
+                && let Some((_, target)) = self
+                    .meta_layer()
+                    .lookup_with_attr(new_dir_ino, &new_name)
+                    .await
+                    .map_err(|e| meta_error_to_io(&new, e))?
+            {
+                self.check_sticky(&new_parent_attr, &target)?;
+            }
             if noreplace {
                 // A prior lookup cannot protect a destination created by a peer.
                 // Retain both parent permission checks and commit with NOREPLACE.
@@ -1392,7 +1468,8 @@ where
                 &parent_attr,
                 AccessMask::WRITE | AccessMask::EXEC,
                 &parent_path,
-            )?;
+            )
+            .await?;
 
             if self
                 .meta_layer()
@@ -1509,7 +1586,8 @@ where
             if fi.file_type() != FileType::File {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, path.clone()));
             }
-            self.check_access(fi.attr(), AccessMask::WRITE, &path)?;
+            self.check_access(fi.attr(), AccessMask::WRITE, &path)
+                .await?;
             self.vfs
                 .truncate_inode(fi.inode(), size)
                 .await
@@ -1569,7 +1647,7 @@ where
             self.check_owner(attr, path)?;
         }
         if req.size.is_some() {
-            self.check_access(attr, AccessMask::WRITE, path)?;
+            self.check_access(attr, AccessMask::WRITE, path).await?;
         }
         if (req.atime.is_some()
             || req.mtime.is_some()
@@ -1578,7 +1656,7 @@ where
             || flags.contains(SetAttrFlags::SET_MTIME_NOW))
             && self.check_owner(attr, path).is_err()
         {
-            self.check_access(attr, AccessMask::WRITE, path)?;
+            self.check_access(attr, AccessMask::WRITE, path).await?;
         }
         self.vfs
             .set_attr(fi.inode(), req, flags)
@@ -1623,6 +1701,21 @@ where
         let path = Self::normalize_path(path);
         let fi = self.resolve(&path, false).await?;
         self.check_owner(fi.attr(), &path)?;
+        if matches!(name, "system.posix_acl_access" | "system.posix_acl_default") {
+            let caller = &self.config.caller;
+            return self
+                .meta_layer()
+                .update_posix_acl_with_flags(
+                    fi.inode(),
+                    name,
+                    Some(value),
+                    flags,
+                    caller.uid,
+                    &caller.groups,
+                )
+                .await
+                .map_err(|e| meta_error_to_io(&path, e));
+        }
         self.vfs
             .set_xattr_ino(fi.inode(), name, value, flags)
             .await
@@ -1654,6 +1747,14 @@ where
         let path = Self::normalize_path(path);
         let fi = self.resolve(&path, false).await?;
         self.check_owner(fi.attr(), &path)?;
+        if matches!(name, "system.posix_acl_access" | "system.posix_acl_default") {
+            let caller = &self.config.caller;
+            return self
+                .meta_layer()
+                .update_posix_acl_with_flags(fi.inode(), name, None, 0, caller.uid, &caller.groups)
+                .await
+                .map_err(|e| meta_error_to_io(&path, e));
+        }
         self.vfs
             .remove_xattr_ino(fi.inode(), name)
             .await
@@ -1674,7 +1775,8 @@ where
             if attr.kind != FileType::Dir {
                 return Err(io::Error::new(io::ErrorKind::NotADirectory, path.clone()));
             }
-            self.check_access(&attr, AccessMask::READ | AccessMask::EXEC, &path)?;
+            self.check_access(&attr, AccessMask::READ | AccessMask::EXEC, &path)
+                .await?;
             self.meta_layer()
                 .readdir(ino)
                 .await
@@ -1691,7 +1793,8 @@ where
         let log_ctx = self.log_context();
         let result = async {
             let fi = self.resolve(&path, true).await?;
-            self.check_access(fi.attr(), AccessMask::READ, &path)?;
+            self.check_access(fi.attr(), AccessMask::READ, &path)
+                .await?;
             read_inode(&self.vfs, fi.inode(), fi.attr().clone(), offset, len, &path).await
         }
         .await;
@@ -1705,7 +1808,8 @@ where
         let log_ctx = self.log_context();
         let result = async {
             let fi = self.resolve(&path, true).await?;
-            self.check_access(fi.attr(), AccessMask::WRITE, &path)?;
+            self.check_access(fi.attr(), AccessMask::WRITE, &path)
+                .await?;
             write_inode(
                 &self.vfs,
                 fi.inode(),
@@ -1807,7 +1911,8 @@ where
                     if attr.kind != FileType::Dir {
                         return Err(io::Error::new(io::ErrorKind::NotADirectory, cur_path));
                     }
-                    self.check_access(&attr, AccessMask::EXEC, &cur_path)?;
+                    self.check_access(&attr, AccessMask::EXEC, &cur_path)
+                        .await?;
                     cur_ino = ino;
                     cur_attr = attr;
                 }
@@ -1816,7 +1921,8 @@ where
                         &cur_attr,
                         AccessMask::WRITE | AccessMask::EXEC,
                         &parent_path,
-                    )?;
+                    )
+                    .await?;
                     let ino = self
                         .meta_layer()
                         .mkdir(cur_ino, part.to_string())
@@ -1873,7 +1979,8 @@ where
         if parent_attr.kind != FileType::Dir {
             return Err(io::Error::new(io::ErrorKind::NotADirectory, dir));
         }
-        self.check_access(&parent_attr, AccessMask::WRITE | AccessMask::EXEC, &dir)?;
+        self.check_access(&parent_attr, AccessMask::WRITE | AccessMask::EXEC, &dir)
+            .await?;
 
         if let Some(existing) = self
             .meta_layer()

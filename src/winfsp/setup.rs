@@ -562,6 +562,9 @@ async fn prepare_mount(args: &mut MountConfig, service: bool) -> anyhow::Result<
         .await
         .map_err(anyhow::Error::from)
         .context("initialize metadata client")?;
+    if let Some(path) = &args.subdir {
+        meta_client.mount_subdir(path).await?;
+    }
 
     Ok(PreparedMount {
         layout,

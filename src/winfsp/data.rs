@@ -9,6 +9,113 @@ use uuid::Uuid;
 const FLAGS: &str = "system.brewfs.winattrs";
 const STREAMS: &str = "system.brewfs.streams.v1";
 pub const MASK: u32 = 0x02 | 0x04; // HIDDEN | SYSTEM
+pub const REPARSE: u32 = 0x400;
+pub const LINK_TAG: u32 = 0xa000_000c;
+fn display_flags(record: &[u8]) -> u32 {
+    let flags = u32::from(record.first().copied().unwrap_or_default()) & MASK;
+    if record.len() > 1 {
+        flags | REPARSE
+    } else {
+        flags
+    }
+}
+
+// Persist only Windows relative symbolic links with an unambiguous target.
+// Both strings are offsets from PathBuffer, not the beginning of the record.
+pub fn validate_link(buf: &[u8]) -> io::Result<()> {
+    let invalid = || io::Error::from(ErrorKind::InvalidData);
+    if buf.len() < 20 || buf.len() > 16 * 1024 || !buf.len().is_multiple_of(2) {
+        return Err(invalid());
+    }
+    let word = |i: usize| usize::from(u16::from_le_bytes([buf[i], buf[i + 1]]));
+    if buf[..4] != LINK_TAG.to_le_bytes() || buf[16..20] != 1u32.to_le_bytes() {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    if word(4) + 8 != buf.len() {
+        return Err(invalid());
+    }
+    let name = |i: usize| -> io::Result<String> {
+        let off = 20 + word(i);
+        let len = word(i + 2);
+        if !off.is_multiple_of(2) || !len.is_multiple_of(2) {
+            return Err(invalid());
+        }
+        let raw = buf.get(off..off + len).ok_or_else(invalid)?;
+        let units: Vec<_> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|w| u16::from_le_bytes([w[0], w[1]]))
+            .collect();
+        String::from_utf16(&units).map_err(|_| invalid())
+    };
+    let target = name(8)?;
+    let print = name(12)?;
+    if (!print.is_empty() && target != print)
+        || target.contains([':', '/', '\0'])
+        || target.split('\\').any(|part| {
+            part.is_empty()
+                || part.trim_end_matches(['.', ' ']).is_empty()
+                || part.ends_with(['.', ' '])
+        })
+    {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    Ok(())
+}
+
+pub async fn link<M: MetaStore + ?Sized + 'static>(
+    meta: &MetaClient<M>,
+    ino: i64,
+) -> io::Result<Option<Vec<u8>>> {
+    let raw = meta
+        .get_xattr(ino, FLAGS)
+        .await
+        .map_err(|e| meta_error_to_io(FLAGS, e))?;
+    if let Some(mut record) = raw
+        && record.len() > 1
+    {
+        validate_link(&record[1..])?;
+        return Ok(Some(record.split_off(1)));
+    }
+    Ok(None)
+}
+
+pub async fn set_link<M: MetaStore + ?Sized + 'static>(
+    meta: &MetaClient<M>,
+    ino: i64,
+    link: Option<&[u8]>,
+) -> io::Result<()> {
+    if !meta.store().supports_xattr_cas() {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    if let Some(buf) = link {
+        validate_link(buf)?;
+    }
+    let old = meta
+        .get_xattr(ino, FLAGS)
+        .await
+        .map_err(|e| meta_error_to_io(FLAGS, e))?;
+    let prev = old.as_deref().unwrap_or_default();
+    if prev.len() > 1 && link.is_some() {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    if prev.len() <= 1 && link.is_none() {
+        return Err(ErrorKind::NotFound.into());
+    }
+    let mut record = vec![(display_flags(prev) & MASK) as u8];
+    if let Some(buf) = link {
+        record.extend_from_slice(buf);
+    }
+    if !meta
+        .compare_exchange_xattr(ino, FLAGS, old.as_deref(), Some(&record))
+        .await
+        .map_err(|e| meta_error_to_io(FLAGS, e))?
+    {
+        return Err(ErrorKind::WouldBlock.into());
+    }
+    Ok(())
+}
 const MAX_BYTES: usize = 64 * 1024;
 const MAX_STREAMS: usize = 16;
 
@@ -26,7 +133,7 @@ pub async fn attributes<M: MetaStore + ?Sized + 'static>(
         .map_err(|e| meta_error_to_io(FLAGS, e))?;
     Ok(values
         .iter()
-        .map(|v| u32::from(v.as_deref().and_then(|b| b.first()).copied().unwrap_or(0)) & MASK)
+        .map(|v| display_flags(v.as_deref().unwrap_or_default()))
         .collect())
 }
 
@@ -35,9 +142,33 @@ pub async fn set_attributes<M: MetaStore + ?Sized + 'static>(
     ino: i64,
     attrs: u32,
 ) -> io::Result<()> {
-    meta.set_xattr(ino, FLAGS, &[(attrs & MASK) as u8], 0)
-        .await
-        .map_err(|e| meta_error_to_io(FLAGS, e))
+    let bits = (attrs & MASK) as u8;
+    if !meta.store().supports_xattr_cas() {
+        return meta
+            .set_xattr(ino, FLAGS, &[bits], 0)
+            .await
+            .map_err(|e| meta_error_to_io(FLAGS, e));
+    }
+    for _ in 0..8 {
+        let old = meta
+            .get_xattr(ino, FLAGS)
+            .await
+            .map_err(|e| meta_error_to_io(FLAGS, e))?;
+        let mut next = old.clone().unwrap_or_default();
+        if next.is_empty() {
+            next.push(bits)
+        } else {
+            next[0] = bits
+        }
+        if meta
+            .compare_exchange_xattr(ino, FLAGS, old.as_deref(), Some(&next))
+            .await
+            .map_err(|e| meta_error_to_io(FLAGS, e))?
+        {
+            return Ok(());
+        }
+    }
+    Err(ErrorKind::WouldBlock.into())
 }
 
 /// Parse only the final component. Never map an unsupported stream to

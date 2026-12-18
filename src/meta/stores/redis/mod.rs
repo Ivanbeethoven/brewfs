@@ -1209,6 +1209,15 @@ const CREATE_ENTRY_LUA: &str = r#"
         return cjson.encode({ok=false, error="already_exists"})
     end
 
+    -- Compare both parent ACLs before publishing the child. The common
+    -- no-ACL case uses just this script and no additional round trip.
+    local parent_acl = redis.call('HGET',KEYS[4],'system.posix_acl_default')
+    local parent_dacl = redis.call('HGET',KEYS[4],'system.brewfs.windacl.v1')
+    if (parent_acl or '') ~= ARGV[9] or (parent_dacl or '') ~= ARGV[10]
+        or parent_acl == '' or parent_dacl == '' then
+        return cjson.encode({ok=false,error="acl_changed"})
+    end
+
     -- Allocate new inode atomically
     local new_ino = redis.call('INCR', counter_key)
 
@@ -1216,6 +1225,7 @@ const CREATE_ENTRY_LUA: &str = r#"
     local final_mode = default_mode
     if bit.band(parent_node.attr.mode, 1024) ~= 0 then
         final_gid = parent_node.attr.gid
+        if kind == 'Dir' then final_mode = bit.bor(final_mode,1024) end
     end
 
     -- Determine nlink based on kind
@@ -1246,6 +1256,10 @@ const CREATE_ENTRY_LUA: &str = r#"
 
     -- Save new node
     redis.call('SET', 'i' .. new_ino, cjson.encode(new_node))
+    local child_x = 'x' .. new_ino
+    if ARGV[11] ~= '' then redis.call('HSET',child_x,'system.posix_acl_access',ARGV[11]) end
+    if kind == 'Dir' and parent_acl then redis.call('HSET',child_x,'system.posix_acl_default',parent_acl) end
+    if ARGV[12] ~= '' then redis.call('HSET',child_x,'system.brewfs.windacl.v1',ARGV[12]) end
 
     -- Add directory entry
     redis.call('HSET', parent_dir_key, name, new_ino)
@@ -1266,7 +1280,7 @@ const CREATE_ENTRY_LUA: &str = r#"
     parent_node.attr.ctime = timestamp
     redis.call('SET', parent_node_key, cjson.encode(parent_node))
 
-    return cjson.encode({ok=true, ino=new_ino, gid=final_gid})
+    return cjson.encode({ok=true, ino=new_ino, gid=final_gid, mode=final_mode})
 "#;
 
 // Lua script for atomically renaming file or directory with POSIX overwrite semantics.
@@ -1843,6 +1857,15 @@ const SET_XATTR_LUA: &str = r#"
             return cjson.encode({ok=false, error='node_not_found'})
         end
         local old = redis.call('HGET', KEYS[2], ARGV[1])
+        -- The optional Win32 link follows the flags byte. Never convert a
+        -- nonempty or shared file, a populated directory or a volume root.
+        if ARGV[1] == 'system.brewfs.winattrs' and string.len(ARGV[2])>1 and (not old or string.len(old)<=1) then
+            if KEYS[1] == 'i1' or redis.call('HEXISTS',KEYS[2],'system.brewfs.streams.v1') == 1
+               or not ((node.kind=='File' and node.attr.size==0 and node.attr.nlink==1)
+                    or (node.kind=='Dir' and redis.call('HLEN', KEYS[3])==0)) then
+                return cjson.encode({ok=false,error='not_empty'})
+            end
+        end
         if (ARGV[6] == 'absent' and old) or (ARGV[6] == 'present' and old ~= ARGV[7]) then
             return cjson.encode({ok=false, error='changed'})
         end
@@ -1980,6 +2003,8 @@ struct LuaResponse {
     error: Option<String>,
     #[serde(default)]
     gid: Option<u32>,
+    #[serde(default)]
+    mode: Option<u32>,
     #[serde(default)]
     attr: Option<serde_json::Value>,
     #[serde(default)]
@@ -2532,7 +2557,7 @@ impl RedisMetaStore {
         } else {
             kind.mode_type_bits() | 0o644
         };
-        self.create_entry_with_attrs(parent, name, kind, default_mode, 0, 0, 0)
+        self.create_entry_with_attrs(parent, name, kind, default_mode, 0, 0, 0, 0)
             .await
     }
 
@@ -2546,6 +2571,7 @@ impl RedisMetaStore {
         uid: u32,
         gid: u32,
         rdev: u32,
+        umask: u32,
     ) -> Result<CreateEntryResult, MetaError> {
         let parent_dir_key = self.dir_key(parent);
         let parent_node_key = self.node_key(parent);
@@ -2560,83 +2586,119 @@ impl RedisMetaStore {
             FileType::CharDevice => "CharDevice",
             FileType::BlockDevice => "BlockDevice",
         };
-        let mode = kind.mode_type_bits() | (mode & 0o7777);
+        let requested = kind.mode_type_bits() | (mode & 0o7777);
         let now = current_time();
 
         let script = redis::Script::new(CREATE_ENTRY_LUA);
-        let result: String = script
-            .key(&parent_dir_key) // KEYS[1]
-            .key(&parent_node_key) // KEYS[2]
-            .key(counter_key) // KEYS[3]
-            .arg(&name) // ARGV[1]
-            .arg(kind_str) // ARGV[2]
-            .arg(now) // ARGV[3]
-            .arg(parent) // ARGV[4]
-            .arg(mode) // ARGV[5]
-            .arg(uid) // ARGV[6]
-            .arg(gid) // ARGV[7]
-            .arg(rdev) // ARGV[8]
-            .invoke_async(&mut self.conn.clone())
-            .await
-            .map_err(redis_err)?;
-
-        let response: LuaResponse = serde_json::from_str(&result)
-            .map_err(|e| MetaError::Internal(format!("Lua response parse error: {e}")))?;
-
-        match response.error.as_deref() {
-            Some("parent_not_found") => Err(MetaError::ParentNotFound(parent)),
-            Some("parent_not_directory") => Err(MetaError::NotDirectory(parent)),
-            Some("already_exists") => Err(MetaError::AlreadyExists { parent, name }),
-            Some("corrupt_node") => Err(MetaError::Internal("corrupt parent node".into())),
-            Some(other) => Err(MetaError::Internal(format!("Lua error: {other}"))),
-            None if response.ok => {
-                let new_ino = response
-                    .ino
-                    .ok_or_else(|| MetaError::Internal("missing ino in response".into()))?;
-                let final_gid = response
-                    .gid
-                    .ok_or_else(|| MetaError::Internal("missing gid in create response".into()))?;
-
-                let nlink = if kind == FileType::Dir { 2 } else { 1 };
-                let node_kind = NodeKind::from(kind);
-                let new_node = StoredNode {
-                    ino: new_ino,
-                    parent,
-                    name,
-                    kind: node_kind,
-                    attr: StoredAttr {
-                        size: 0,
-                        blocks: Some(0),
-                        mode,
-                        rdev,
-                        uid,
-                        gid: final_gid,
-                        atime: now,
-                        mtime: now,
-                        ctime: now,
-                        nlink,
-                    },
-                    symlink_target: None,
-                    deleted: false,
-                };
-
-                if let Some(Some(mut parent_node)) = self.node_cache.get(&parent).await {
-                    if kind == FileType::Dir {
-                        parent_node.attr.nlink = parent_node.attr.nlink.saturating_add(1);
+        let mut parent_acl: Option<Vec<u8>> = None;
+        let mut parent_dacl: Option<Vec<u8>> = None;
+        for _ in 0..32 {
+            let mut mode = requested & !(umask & 0o777);
+            let mut access = Vec::new();
+            let mut inherited = Vec::new();
+            if kind != FileType::Symlink {
+                if let Some(bytes) = &parent_acl {
+                    let acl = acl::decode(bytes)?.inherited_access(requested);
+                    mode = (requested & !0o777) | acl.mode_bits();
+                    if acl.is_extended() {
+                        access = acl.encode();
                     }
-                    parent_node.attr.mtime = now;
-                    parent_node.attr.ctime = now;
-                    self.node_cache.insert(parent, Some(parent_node)).await;
                 }
-                let attr = new_node.as_file_attr();
-                self.node_cache.insert(new_ino, Some(new_node)).await;
-                Ok(CreateEntryResult {
-                    ino: new_ino,
-                    attr: Some(attr),
-                })
+                if let Some(bytes) = &parent_dacl {
+                    inherited = crate::meta::windacl::inherit(bytes, kind == FileType::Dir)?
+                        .unwrap_or_default();
+                }
             }
-            None => Err(MetaError::Internal("unexpected Lua response".into())),
+            let result: String = script
+                .key(&parent_dir_key) // KEYS[1]
+                .key(&parent_node_key) // KEYS[2]
+                .key(counter_key) // KEYS[3]
+                .key(self.xattr_key(parent))
+                .arg(&name) // ARGV[1]
+                .arg(kind_str) // ARGV[2]
+                .arg(now) // ARGV[3]
+                .arg(parent) // ARGV[4]
+                .arg(mode) // ARGV[5]
+                .arg(uid) // ARGV[6]
+                .arg(gid) // ARGV[7]
+                .arg(rdev) // ARGV[8]
+                .arg(parent_acl.as_deref().unwrap_or_default())
+                .arg(parent_dacl.as_deref().unwrap_or_default())
+                .arg(access)
+                .arg(inherited)
+                .invoke_async(&mut self.conn.clone())
+                .await
+                .map_err(redis_err)?;
+
+            let response: LuaResponse = serde_json::from_str(&result)
+                .map_err(|e| MetaError::Internal(format!("Lua response parse error: {e}")))?;
+
+            if response.error.as_deref() == Some("acl_changed") {
+                (parent_acl, parent_dacl) = redis::cmd("HMGET")
+                    .arg(self.xattr_key(parent))
+                    .arg(acl::DEFAULT)
+                    .arg(crate::meta::windacl::XATTR)
+                    .query_async(&mut self.conn.clone())
+                    .await
+                    .map_err(redis_err)?;
+                continue;
+            }
+            return match response.error.as_deref() {
+                Some("parent_not_found") => Err(MetaError::ParentNotFound(parent)),
+                Some("parent_not_directory") => Err(MetaError::NotDirectory(parent)),
+                Some("already_exists") => Err(MetaError::AlreadyExists { parent, name }),
+                Some("corrupt_node") => Err(MetaError::Internal("corrupt parent node".into())),
+                Some(other) => Err(MetaError::Internal(format!("Lua error: {other}"))),
+                None if response.ok => {
+                    let new_ino = response
+                        .ino
+                        .ok_or_else(|| MetaError::Internal("missing ino in response".into()))?;
+                    let final_gid = response.gid.ok_or_else(|| {
+                        MetaError::Internal("missing gid in create response".into())
+                    })?;
+
+                    let nlink = if kind == FileType::Dir { 2 } else { 1 };
+                    let node_kind = NodeKind::from(kind);
+                    let new_node = StoredNode {
+                        ino: new_ino,
+                        parent,
+                        name,
+                        kind: node_kind,
+                        attr: StoredAttr {
+                            size: 0,
+                            blocks: Some(0),
+                            mode: response.mode.unwrap_or(mode),
+                            rdev,
+                            uid,
+                            gid: final_gid,
+                            atime: now,
+                            mtime: now,
+                            ctime: now,
+                            nlink,
+                        },
+                        symlink_target: None,
+                        deleted: false,
+                    };
+
+                    if let Some(Some(mut parent_node)) = self.node_cache.get(&parent).await {
+                        if kind == FileType::Dir {
+                            parent_node.attr.nlink = parent_node.attr.nlink.saturating_add(1);
+                        }
+                        parent_node.attr.mtime = now;
+                        parent_node.attr.ctime = now;
+                        self.node_cache.insert(parent, Some(parent_node)).await;
+                    }
+                    let attr = new_node.as_file_attr();
+                    self.node_cache.insert(new_ino, Some(new_node)).await;
+                    Ok(CreateEntryResult {
+                        ino: new_ino,
+                        attr: Some(attr),
+                    })
+                }
+                None => Err(MetaError::Internal("unexpected Lua response".into())),
+            };
         }
+        Err(MetaError::MaxRetriesExceeded)
     }
     async fn alloc_id(&self, key: &str) -> Result<i64, MetaError> {
         let mut conn = self.conn.clone();
@@ -3260,6 +3322,29 @@ impl MetaStore for RedisMetaStore {
         Ok(out)
     }
 
+    fn supports_posix_acl(&self) -> bool {
+        true
+    }
+
+    async fn permission_snapshot(
+        &self,
+        ino: i64,
+    ) -> Result<Option<crate::meta::layer::InodePermissions>, MetaError> {
+        self.acl_snapshot(ino).await
+    }
+
+    async fn store_posix_acl(
+        &self,
+        ino: i64,
+        name: &str,
+        value: Option<&[u8]>,
+        flags: u32,
+        uid: u32,
+        groups: &[u32],
+    ) -> Result<(), MetaError> {
+        self.update_acl(ino, name, value, flags, uid, groups).await
+    }
+
     fn supports_xattr_cas(&self) -> bool {
         true
     }
@@ -3274,6 +3359,7 @@ impl MetaStore for RedisMetaStore {
         let result: String = redis::Script::new(SET_XATTR_LUA)
             .key(self.node_key(ino))
             .key(self.xattr_key(ino))
+            .key(self.dir_key(ino))
             .arg(name)
             .arg(new.unwrap_or_default())
             .arg(0)
@@ -3293,6 +3379,7 @@ impl MetaStore for RedisMetaStore {
             serde_json::from_str(&result).map_err(|e| MetaError::Internal(e.to_string()))?;
         match response.error.as_deref() {
             Some("changed") => Ok(false),
+            Some("not_empty") => Err(MetaError::Io(std::io::ErrorKind::InvalidInput.into())),
             Some("node_not_found") => Err(MetaError::NotFound(ino)),
             None if response.ok => {
                 self.invalidate_nodes(&[ino]).await;
@@ -3739,7 +3826,7 @@ impl MetaStore for RedisMetaStore {
         }
 
         Ok(self
-            .create_entry_with_attrs(parent, name, kind, mode, uid, gid, rdev)
+            .create_entry_with_attrs(parent, name, kind, mode, uid, gid, rdev, 0)
             .await?
             .ino)
     }
@@ -3767,7 +3854,25 @@ impl MetaStore for RedisMetaStore {
             )));
         }
 
-        self.create_entry_with_attrs(parent, name, kind, mode, uid, gid, rdev)
+        self.create_entry_with_attrs(parent, name, kind, mode, uid, gid, rdev, 0)
+            .await
+    }
+
+    async fn create_node_with_umask(
+        &self,
+        parent: i64,
+        name: String,
+        kind: FileType,
+        mode: u32,
+        umask: u32,
+        uid: u32,
+        gid: u32,
+        rdev: u32,
+    ) -> Result<CreateEntryResult, MetaError> {
+        if kind.is_symlink() {
+            return Err(MetaError::NotSupported("use symlink".into()));
+        }
+        self.create_entry_with_attrs(parent, name, kind, mode, uid, gid, rdev, umask)
             .await
     }
 
@@ -4334,14 +4439,35 @@ impl MetaStore for RedisMetaStore {
                 node.attr.ctime = now;
             }
 
-            let data = serde_json::to_vec(&node).map_err(|e| MetaError::Internal(e.to_string()))?;
-            let changed: bool = cas
-                .key(&key)
-                .arg(&raw)
-                .arg(data)
-                .invoke_async(&mut conn)
-                .await
-                .map_err(redis_err)?;
+            let changed: bool = if req.mode.is_some() {
+                let old: Option<Vec<u8>> = conn
+                    .hget(self.xattr_key(ino), acl::ACCESS)
+                    .await
+                    .map_err(redis_err)?;
+                let next = old
+                    .as_deref()
+                    .map(acl::decode)
+                    .transpose()?
+                    .map(|acl| acl.chmod(node.attr.mode).encode());
+                self.cas_acl(
+                    ino,
+                    &raw,
+                    &node,
+                    acl::ACCESS,
+                    old.as_deref(),
+                    next.as_deref(),
+                )
+                .await?
+            } else {
+                let data =
+                    serde_json::to_vec(&node).map_err(|e| MetaError::Internal(e.to_string()))?;
+                cas.key(&key)
+                    .arg(&raw)
+                    .arg(data)
+                    .invoke_async(&mut conn)
+                    .await
+                    .map_err(redis_err)?
+            };
             if changed {
                 self.node_cache.invalidate(&ino).await;
                 return Ok(node.as_file_attr());
@@ -6676,6 +6802,8 @@ fn current_time() -> i64 {
 fn redis_err(err: redis::RedisError) -> MetaError {
     MetaError::Internal(format!("Redis error: {err}"))
 }
+
+mod acl;
 
 #[cfg(test)]
 mod tests;

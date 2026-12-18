@@ -771,6 +771,21 @@ pub trait MetaStore: Send + Sync {
         let attr = self.stat(ino).await.ok().flatten();
         Ok(CreateEntryResult { ino, attr })
     }
+    #[allow(clippy::too_many_arguments)]
+    async fn create_node_with_umask(
+        &self,
+        parent: i64,
+        name: String,
+        kind: FileType,
+        mode: u32,
+        umask: u32,
+        uid: u32,
+        gid: u32,
+        rdev: u32,
+    ) -> Result<CreateEntryResult, MetaError> {
+        self.create_node_with_attr(parent, name, kind, mode & !(umask & 0o777), uid, gid, rdev)
+            .await
+    }
 
     async fn rmdir(&self, parent: i64, name: &str) -> Result<(), MetaError>;
 
@@ -1423,6 +1438,29 @@ pub trait MetaStore: Send + Sync {
             }
         }
         Ok(out)
+    }
+
+    fn supports_posix_acl(&self) -> bool {
+        false
+    }
+
+    async fn permission_snapshot(
+        &self,
+        _ino: i64,
+    ) -> Result<Option<crate::meta::layer::InodePermissions>, MetaError> {
+        Err(MetaError::NotImplemented)
+    }
+
+    async fn store_posix_acl(
+        &self,
+        _ino: i64,
+        _name: &str,
+        _value: Option<&[u8]>,
+        _flags: u32,
+        _uid: u32,
+        _groups: &[u32],
+    ) -> Result<(), MetaError> {
+        Err(MetaError::NotSupported("POSIX ACL".into()))
     }
 
     fn supports_xattr_cas(&self) -> bool {
