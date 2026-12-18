@@ -7,6 +7,8 @@ param(
     [switch]$CheckCaseAliases,
     [switch]$CheckStreams,
     [switch]$CheckConcurrentWrites,
+    # Only for two mounts with BREWFS_WINFSP_SINGLE_WRITER=0.
+    [switch]$AllowPeerWriters,
     [string]$PeerRoot,
     [ValidateRange(1,60000)][int]$VisibilityTimeoutMs = 12000
 )
@@ -244,6 +246,11 @@ try {
             $local = Join-Path $dir $name
             $remote = Join-Path $remoteDir $name
             $owner = [IO.File]::Open($local,"CreateNew","ReadWrite","ReadWrite")
+            if (!$AllowPeerWriters) {
+                $owner.Dispose()
+                $owner = [IO.File]::Open($local,"Open","Read","ReadWrite")
+                if ($owner.Length -ne 0) { throw 'Initial peer truncate EOF mismatch' }
+            }
             try {
                 try {
                     Assert-BrewFsVisibility $remote $true
@@ -254,6 +261,12 @@ try {
                         $peer.Write($data,0,$data.Length)
                         $peer.Flush($true)
                     } finally { $peer.Dispose() }
+                    if (!$AllowPeerWriters) {
+                        # Reopen for write after the peer hands off its reservation.
+                        $reader = $owner
+                        try { $owner = [IO.File]::Open($local,"Open","ReadWrite","ReadWrite") }
+                        finally { $reader.Dispose() }
+                    }
                     $owner.SetLength(4096)
                     $owner.SetLength(17080)
                     $owner.Flush($true)

@@ -13,6 +13,7 @@ use crate::winfsp_security as security;
 pub use crate::winfsp_security::permission;
 pub mod service;
 pub mod setup;
+mod writers;
 
 use crate::winfsp_data as data;
 use std::ffi::{OsStr, c_void};
@@ -46,6 +47,7 @@ const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
 
 // Windows create options / access rights used by WinFsp.
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
 const FILE_READ_DATA: u32 = 0x0000_0001;
 const FILE_WRITE_DATA: u32 = 0x0000_0002;
 const FILE_APPEND_DATA: u32 = 0x0000_0004;
@@ -63,6 +65,7 @@ const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
 const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
 const STATUS_OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
 const STATUS_ACCESS_DENIED: u32 = 0xC000_0022;
+const STATUS_SHARING_VIOLATION: u32 = 0xC000_0043;
 const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
 const STATUS_FILE_IS_A_DIRECTORY: u32 = 0xC000_00BA;
 const STATUS_NOT_A_DIRECTORY: u32 = 0xC000_0103;
@@ -266,6 +269,7 @@ where
     delete_on_close: AtomicBool,
     stream: Option<data::Stream>,
     writable: bool,
+    writer: StdMutex<Option<writers::Permit>>,
     stream_error: StdMutex<Option<ErrorKind>>,
     pending_cleanup: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     attributes: AtomicU32,
@@ -306,6 +310,7 @@ where
     runtime: Handle,
     permissions: u32,
     streams: bool,
+    writers: Option<Arc<writers::Writers>>,
     /// Best-effort inode -> VFS path map for the upload monitor.
     paths: Arc<PathRegistry>,
 }
@@ -320,13 +325,36 @@ where
         permissions: u32,
         paths: Arc<PathRegistry>,
     ) -> Self {
+        let store = fs.meta_layer().store();
+        let writers = (store.name() == "redis-meta-store"
+            && env_u32("BREWFS_WINFSP_SINGLE_WRITER", 1) != 0)
+            .then(|| Arc::new(writers::Writers::new(store)));
         Self {
+            writers,
             streams: streams_enabled(&fs),
             fs,
             runtime,
             permissions,
             paths,
         }
+    }
+
+    fn reserve_writer(&self, ino: i64) -> winfsp::Result<Option<writers::Permit>> {
+        let Some(writers) = &self.writers else {
+            return Ok(None);
+        };
+        self.block(writers.acquire(ino))
+            .map_err(|error| match error {
+                crate::meta::store::MetaError::LockConflict { .. } => {
+                    FspError::NTSTATUS(STATUS_SHARING_VIOLATION as i32)
+                }
+                other => fsp_from_io(crate::fs::meta_error_to_io("writer lock", other)),
+            })?;
+        Ok(Some(writers::Permit::new(
+            writers.clone(),
+            self.runtime.clone(),
+            ino,
+        )))
     }
 
     // WinFsp's Close and Cleanup callbacks cannot return an error. Preserve
@@ -338,7 +366,9 @@ where
                 // The handle is still registered while publication is pending.
                 // Running a second synchronous flush here defeats the Cleanup
                 // deadline and can tie up all WinFsp dispatcher threads.
+                let writer = context.writer.lock().expect("writer lock").take();
                 self.runtime.spawn(async move {
+                    let _writer = writer;
                     if let Err(error) = upload.await {
                         tracing::warn!(ino, %error, "WinFsp cleanup task failed");
                     }
@@ -507,6 +537,7 @@ where
         path: String,
         name: Option<&str>,
         flags: OpenFlags,
+        delete_on_close: bool,
         creating: Option<u32>,
         file_info: &mut OpenFileInfo,
     ) -> winfsp::Result<WinFile<S>> {
@@ -529,6 +560,13 @@ where
             Err(e) => return Err(fsp_from_io(e)),
         };
         let ino = stat.inode();
+        // Open itself does not truncate. Acquire before any overwrite,
+        // stream creation or attribute mutation is allowed.
+        let writer = if file.is_some() && (writable || delete_on_close) {
+            self.reserve_writer(ino)?
+        } else {
+            None
+        };
         let attrs = match creating {
             Some(bits) if name.is_none() => {
                 let attrs = if bits == u32::MAX {
@@ -574,6 +612,7 @@ where
             is_dir: stat.is_dir(),
             stream,
             writable,
+            writer: StdMutex::new(writer),
             stream_error: StdMutex::new(None),
             pending_cleanup: StdMutex::new(None),
             attributes: AtomicU32::new(attrs),
@@ -653,7 +692,7 @@ where
     fn open(
         &self,
         file_name: &U16CStr,
-        _create_options: u32,
+        create_options: u32,
         granted_access: u32,
         file_info: &mut OpenFileInfo,
     ) -> winfsp::Result<Self::FileContext> {
@@ -668,6 +707,7 @@ where
                 write,
                 ..OpenFlags::read_only()
             },
+            create_options & FILE_DELETE_ON_CLOSE != 0,
             None,
             file_info,
         )
@@ -709,6 +749,7 @@ where
             path,
             stream.as_deref(),
             flags,
+            create_options & FILE_DELETE_ON_CLOSE != 0,
             Some(file_attributes),
             file_info,
         )
@@ -758,6 +799,16 @@ where
             if let Err(error) = result {
                 tracing::warn!(path, %error, "winfsp cleanup delete failed");
             }
+        }
+        // Last user handle, not eventual kernel Close, ends the reservation.
+        // A deferred upload transfers its reservation to close_handle.
+        if context
+            .pending_cleanup
+            .lock()
+            .expect("cleanup lock")
+            .is_none()
+        {
+            context.writer.lock().expect("writer lock").take();
         }
     }
 
@@ -1062,6 +1113,31 @@ where
             let (parent, _) = old_path.rsplit_once('/').unwrap();
             new_path = format!("{parent}/{}", requested.rsplit('/').next().unwrap());
         }
+        // Editors often replace a file via a temporary sibling. Hold the
+        // source and the current target through the namespace operation.
+        let _source = if !context.is_dir {
+            self.reserve_writer(context.ino)?
+        } else {
+            None
+        };
+        let _destination = if self.writers.is_some() && replace_if_exists && !case_only {
+            let (parent, name) = new_path.rsplit_once('/').expect("absolute path");
+            let meta = self.fs.meta_layer();
+            let target = self
+                .block(async {
+                    let dir = meta
+                        .resolve_path_follow(if parent.is_empty() { "/" } else { parent })
+                        .await?;
+                    meta.store().lookup(dir, name).await
+                })
+                .map_err(|error| fsp_from_io(crate::fs::meta_error_to_io(&new_path, error)))?;
+            match target {
+                Some(ino) if ino != context.ino => self.reserve_writer(ino)?,
+                _ => None,
+            }
+        } else {
+            None
+        };
         self.block(self.fs.rename_with_policy(
             &old_path,
             &new_path,
@@ -1133,6 +1209,14 @@ where
     ) -> winfsp::Result<()> {
         if delete_file {
             self.require(permission::DELETE)?;
+            if !context.is_dir {
+                let mut writer = context.writer.lock().expect("writer lock");
+                if writer.is_none() {
+                    *writer = self.reserve_writer(context.ino)?;
+                }
+            }
+        } else if !context.writable {
+            context.writer.lock().expect("writer lock").take();
         }
         context
             .delete_on_close

@@ -48,7 +48,7 @@ BrewFS 的共享状态在 Linux 侧：元数据后端（Redis/PG/etcd/TiKV）与
 
 - 元数据主库：Redis（内存型，天然是中央缓存/主存储）；SQL 类后端建议用 Redis 做元数据层，或至少把 TTL 调长；
 - Windows 客户端的元数据缓存默认如下
-  - `BREWFS_META_CACHE_TTL_MS`（默认 `5000`）：inode/path 属性缓存 5 秒（原来是 Redis 后端默认 500ms）；
+  - WinFsp 使用 Redis 时，inode 和路径缓存默认 100 毫秒。可设置 `BREWFS_WINFSP_NAMESPACE_TTL_MS`，未指定时服从显式设置的 `BREWFS_META_CACHE_TTL_MS`。
   - 只读打开文件属性缓存容量为 `65536`，未显式配置 `BREWFS_OPEN_FILE_CACHE_TTL_MS` 或挂载参数时，使用元数据 TTL 与 30 秒中的较小值，默认 5 秒。
   - Windows WinFsp 默认关闭文件信息缓存（`FileInfoTimeout=0`），避免远程截断后读到旧长度。
     `VolumeInfoTimeout=10s`、Redis 持久 DACL 的 `SecurityTimeout=0`（通过当前 `FSP_FSCTL_VOLUME_PARAMS` 布局和

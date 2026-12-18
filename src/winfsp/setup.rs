@@ -533,9 +533,20 @@ async fn prepare_mount(args: &mut MountConfig, service: bool) -> anyhow::Result<
     // a long-lived open-file cache on top of the selected metadata TTL.
     meta_config.options.revalidate_shared_metadata = true;
     let meta_ttl_ms = u64::from(super::meta_ttl_ms());
+    // A path hit and a positive directory child can each hide an unlink.
+    // Bound both for shared Redis mounts without shortening the separate
+    // open-file cache or changing any read/write data-cache settings.
+    let namespace_ms = if matches!(args.meta_backend, MetaBackendKind::Redis) {
+        env_ms(
+            "BREWFS_WINFSP_NAMESPACE_TTL_MS",
+            env_ms("BREWFS_META_CACHE_TTL_MS", 100),
+        )
+    } else {
+        meta_ttl_ms
+    };
     meta_config.ttl = CacheTtl {
-        inode_ttl: std::time::Duration::from_millis(meta_ttl_ms),
-        path_ttl: std::time::Duration::from_millis(meta_ttl_ms),
+        inode_ttl: std::time::Duration::from_millis(namespace_ms),
+        path_ttl: std::time::Duration::from_millis(namespace_ms),
     };
     let open_file_cache_ttl_ms = args
         .meta_open_file_cache_ttl_ms
