@@ -32,6 +32,8 @@ enum Command {
     Status(StatusArgs),
     /// Show local writer reservations and recent conflicts on this mount.
     Locks(LocksArgs),
+    /// Preview desktop alerts or attach the built-in tray to a service mount.
+    Tray(brewfs::winfsp::tray::TrayArgs),
     /// Cancel an in-progress upload, removing its unfinished data and metadata.
     Cancel(CancelArgs),
     /// List or restore retained files from a running mount.
@@ -76,6 +78,7 @@ fn main() -> anyhow::Result<()> {
             runtime.block_on(run_status(args))
         }
         Command::Locks(args) => build_runtime()?.block_on(run_locks(args)),
+        Command::Tray(args) => brewfs::winfsp::tray::run(args),
         Command::Cancel(args) => {
             let runtime = build_runtime()?;
             runtime.block_on(run_cancel(args))

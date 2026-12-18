@@ -77,8 +77,8 @@ try {
     $released = Wait-BrewLockState 'released'
     if ($released.event -ne $blocked.event) { throw 'Unexpected release' }
     [IO.File]::Open($b,'Open','Write',$share).Dispose()
-    & pwsh.exe -NoProfile -STA -File "$PSScriptRoot\brewfs-tray.ps1" -SelfTest -Replay $log
-    if ($LASTEXITCODE) { throw 'WinForms replay failed' }
+    & $ClientPath tray --replay $log
+    if ($LASTEXITCODE) { throw 'Native tray replay failed' }
     'PASS writer status, silent read, label, conflict coalescing, release and handoff'
 } finally {
     if ($watcher) {

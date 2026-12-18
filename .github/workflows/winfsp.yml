@@ -61,15 +61,15 @@ jobs:
           Get-FileHash -LiteralPath $exe -Algorithm SHA256 | Format-List
       - name: Exercise the Windows tray with mock conflict and release events
         run: |
-          pwsh.exe -NoLogo -NoProfile -STA -File deploy/winfsp/brewfs-tray.ps1 -SelfTest
+          & target\debug\brewfs-winfsp.exe tray --self-test
           if ($LASTEXITCODE -ne 0) { throw 'Tray self-test failed' }
-          Copy-Item deploy/winfsp/brewfs-tray.ps1 target/debug/brewfs-tray.ps1
+          Copy-Item deploy/winfsp/demo-tray.cmd target/debug/demo-tray.cmd
       - name: Keep the test executable for native mount validation
         uses: actions/upload-artifact@v4
         with:
           name: brewfs-winfsp-test
           path: |
             target/debug/brewfs-winfsp.exe
-            target/debug/brewfs-tray.ps1
+            target/debug/demo-tray.cmd
           if-no-files-found: error
           retention-days: 1

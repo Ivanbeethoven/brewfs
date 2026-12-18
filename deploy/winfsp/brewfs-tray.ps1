@@ -1,5 +1,6 @@
 #requires -Version 7.0
-# Run in the signed-in user's desktop, separately from the mount service.
+# Legacy client only. Current desktop mounts already include a native tray.
+# Do not start a second watcher alongside the built-in tray.
 [CmdletBinding()]
 param(
     [string]$ClientPath = (Join-Path $PSScriptRoot 'brewfs-winfsp.exe'),

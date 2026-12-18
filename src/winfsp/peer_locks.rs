@@ -145,6 +145,7 @@ struct Record {
 
 #[derive(Default)]
 pub(super) struct Conflicts {
+    pub(super) wake: Arc<tokio::sync::Notify>,
     queue: Mutex<VecDeque<Record>>,
     last_probe: tokio::sync::Mutex<Option<Instant>>,
     sequence: std::sync::atomic::AtomicU64,
@@ -152,7 +153,10 @@ pub(super) struct Conflicts {
 
 impl Conflicts {
     pub(super) fn record(&self, ino: i64, path: &str) {
+        // Notify coalesces retries. An older conflict may be dormant after
+        // a local handoff, so retries must also wake a sleeping observer.
         let mut rows = self.queue.lock().expect("lock history");
+        self.wake.notify_one();
         let revision = self
             .sequence
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)

@@ -14,6 +14,7 @@ use crate::winfsp_security as security;
 pub use crate::winfsp_security::permission;
 pub mod service;
 pub mod setup;
+pub mod tray;
 mod writers;
 
 use crate::winfsp_data as data;
@@ -1391,6 +1392,7 @@ where
     host: FileSystemHost<WinFs<S>, FineGuard>,
     monitor: Arc<UploadMonitor>,
     control: Option<crate::winfsp::control::server::ControlServerHandle>,
+    tray: Option<tray::Tray>,
     record: crate::winfsp::control::registry::InstanceRecord,
     runtime: Handle,
     pid: u32,
@@ -1407,6 +1409,9 @@ where
     /// Tear down the mount: stop the control channel, remove the instance
     /// record, stop the monitor, then unmount the WinFsp host.
     pub(crate) async fn shutdown(&mut self) {
+        if let Some(tray) = self.tray.take() {
+            tray.shutdown().await;
+        }
         if let Some(control) = self.control.take() {
             drop(control);
         }
@@ -1632,7 +1637,9 @@ where
         );
     }
 
+    let tray = tray::Tray::start(monitor.clone());
     Ok(MountedWinFs {
+        tray,
         mount_point: mount_point.to_string(),
         host,
         monitor,

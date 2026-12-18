@@ -16,19 +16,29 @@
 
 ### 文件占用与桌面通知
 
-在已登录的用户桌面运行 PowerShell 7。Windows 工作流的测试包同时提供
-`brewfs-winfsp.exe` 和 `brewfs-tray.ps1`。把两者放在同一目录，挂载后在该目录执行下列命令。
-每个托盘实例对应一个挂载。挂载作为服务运行时，桌面用户也需要能访问该挂载的本机控制通道和实例记录。
+在交互式 Windows 桌面执行 `brewfs-winfsp.exe mount` 后，挂载成功时自动显示原生托盘图标。
+卸载会同时移除图标。只需客户端 EXE 和已安装的 WinFsp 运行时，无须运行 PowerShell。
+双击图标或点击通知打开文件列表，选中文件可复制路径或打开所在目录。右键可暂停提醒或退出托盘。
+关闭列表只会收起窗口。退出托盘或托盘启动失败均不影响挂载与写锁。
 
-```powershell
-.\brewfs-winfsp.exe locks --mount X:
-.\brewfs-winfsp.exe locks --mount X: --json --watch
-pwsh.exe -NoProfile -STA -WindowStyle Hidden -File .\brewfs-tray.ps1 -Mount X:
+在挂载前设置环境变量 `BREWFS_WINFSP_TRAY=0` 可关闭自动托盘。若曾单独运行
+旧版 `brewfs-tray.ps1`，升级时请从旧图标菜单退出，避免重复提醒。
+没有交互桌面的服务无法在会话 0 显示图标。新版注册脚本在登录启动项中使用同一个 EXE 的
+`tray --mount X:` 模式连接服务，要求当前用户可读取实例记录并访问本机控制管道。
+已有服务部署需要更新原登录启动项。该模式等待挂载最多 45 秒，挂载结束时退出。
+不会将服务身份切换为登录用户。
+
+**本地演示**　解压 Windows 工作流测试包后，双击与 EXE 同目录的 `demo-tray.cmd`。
+演示只使用虚构数据，不挂载磁盘、不访问 Redis 或 S3。每六秒切换一种提醒。
+窗口内可以暂停、前后切换和重放。若 Windows 的“请勿打扰”隐藏系统气泡，窗口内仍会显示相同的提醒文字。
+
+```text
+brewfs-winfsp.exe tray --demo
+brewfs-winfsp.exe tray --self-test
+brewfs-winfsp.exe locks --mount X:
+brewfs-winfsp.exe locks --mount X: --json --watch
 ```
 
-也可用 `-MountPid 1234` 选择进程，或用 `-ClientPath` 指定客户端 EXE 的完整路径。
-托盘不会注册开机自启。双击图标或点击提醒打开列表，可复制文件路径和打开所在目录。
-右键可以暂停通知或退出托盘，挂载和文件锁继续运行。Windows 的“请勿打扰”设置可能隐藏气泡。
 应用需要自行选择只读重试。收到释放提醒后先保留本地草稿，再重新打开最新版本。
 释放只是一次观察，其他客户端仍可能再次抢先获得写锁。
 
@@ -39,18 +49,13 @@ pwsh.exe -NoProfile -STA -WindowStyle Hidden -File .\brewfs-tray.ps1 -Mount X:
   `$env:BREWFS_WINFSP_LOCK_LABEL = '小林'`。显示名只作提示，不参与权限判断。
   仅显式设置时通过 `winfsp:label:<session-id>` 发布，4 分钟刷新一次，10 分钟过期。
   不自动发布 Windows 用户名或文件路径。缺少显示信息时仍保留冲突提示。
-- 托盘每 2 秒读取本机控制管道。无冲突时不查询远端锁，普通读写不增加 Redis 往返。
-  有冲突时按 inode 批量读取 `flock`，不扫描共享盘。最多显示 128 个本机写锁和 64 个本机冲突。
-  冲突在最后一次尝试后最多跟踪 24 小时，已释放记录保留 60 秒。列表不代表全卷的编辑状态。
-- 在源码目录运行本地演示或测试。演示只用虚构数据，自动测试不会发送桌面通知。
-  最后一条使用两个已挂载的隔离测试盘，会创建并删除一个随机命名的测试文件。
-  如 EXE 位于其他目录，需给测试脚本补充 `-ClientPath`。
-
-```powershell
-pwsh.exe -NoProfile -STA -File .\deploy\winfsp\brewfs-tray.ps1 -Mock
-pwsh.exe -NoProfile -STA -File .\deploy\winfsp\brewfs-tray.ps1 -SelfTest
-.\deploy\winfsp\test-lock-tray.ps1 -Root X:\ -PeerRoot Y:\
-```
+- 交互式挂载的托盘在进程内读取快照。列表隐藏且没有待确认的冲突时，监控任务等待新事件。
+  正常打开成功、读取和写入均不会唤醒该任务或为其增加 Redis 请求。仅打开列表或跟踪冲突期间
+  每两秒刷新一次，按 inode 批量查询冲突，不扫描共享盘。服务桌面伴随模式每两秒查询本机管道。
+  最多显示 128 个本机写锁和 64 个本机冲突，冲突最多跟踪 24 小时，已释放记录保留 60 秒。
+  列表不代表全卷的编辑状态。
+- 在两个空闲的独立测试挂载上执行 `deploy/winfsp/test-lock-tray.ps1 -Root X:\ -PeerRoot Y:\`
+  可以用真实事件验证提醒序列。该测试创建并删除一个随机命名的文件。
 
 ### Windows 验收
 

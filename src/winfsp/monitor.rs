@@ -610,6 +610,13 @@ impl UploadMonitor {
         })
     }
 
+    pub(super) fn tray_wake(&self) -> Arc<tokio::sync::Notify> {
+        self.writers
+            .as_ref()
+            .map(|w| w.conflicts.wake.clone())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn info(&self) -> &InstanceInfo {
         &self.info
     }

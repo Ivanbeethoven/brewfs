@@ -124,10 +124,15 @@ $startupEntry = Join-Path ([Environment]::GetFolderPath('Startup')) 'BrewFS WinF
 if (-not $NoAutoStart) {
     $startupDir = Split-Path -Parent $startupEntry
     New-Item -ItemType Directory -Force -Path $startupDir | Out-Null
+    # A non-interactive service cannot draw on the signed-in user's desktop.
+    # The native companion checks for an existing in-process tray first.
+    $trayExe = $Executable.Replace('%','%%')
+    $trayMount = $MountPoint.TrimEnd('\').Replace('%','%%')
     $lines = @(
         '@echo off',
         'rem Start the BrewFS WinFsp service instance at logon (normal user token).',
         "`"$launchctl`" start $ServiceName $InstanceName >nul 2>&1",
+        "start `"`" `"$trayExe`" tray --mount `"$trayMount`"",
         'exit /b 0'
     )
     Set-Content -LiteralPath $startupEntry -Value $lines -Encoding ASCII
@@ -157,6 +162,7 @@ while ((Get-Date) -lt $deadline) {
 }
 if (Test-Path -LiteralPath $MountPoint) {
     Write-Host "Mounted: $MountPoint"
+    Start-Process -FilePath $Executable -ArgumentList @('tray','--mount',('"' + $MountPoint.TrimEnd('\') + '"')) -WindowStyle Hidden
     $exe = $Executable
     & $exe status 2>&1 | Out-String | Write-Host
 } else {
