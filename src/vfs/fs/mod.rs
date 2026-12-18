@@ -7028,6 +7028,8 @@ where
         );
         let fresh_ino = attr.is_none();
         let shared_multi_mount = self.meta_layer().shared_multi_mount();
+        let refresh_peer = refresh_attr && self.meta_layer().revalidate_shared_metadata();
+        let authoritative_size = shared_multi_mount || refresh_peer;
         let mut shared_keep_cache = true;
 
         // Cached callers retain their attr path; only a requested refresh or
@@ -7072,7 +7074,11 @@ where
                 Some(attr) if !refresh_attr => attr,
                 _ => match crate::observe_hot_path!(
                     OpenStat,
-                    self.meta_stat_for_open(ino, read, write, append).await
+                    if refresh_peer {
+                        self.meta_stat_fresh(ino).await
+                    } else {
+                        self.meta_stat_for_open(ino, read, write, append).await
+                    }
                 ) {
                     Ok(Some(fresh)) => fresh,
                     Ok(None) => {
@@ -7093,10 +7099,19 @@ where
             });
         }
 
-        // Preserve the original refresh-only dirty-size adjustment before
-        // record_open. Cached/fresh-ino attrs keep their original ordering.
+        // A previous read handle can outlive Cleanup on WinFsp. Its old
+        // high water mark must not override a committed shrink by a peer.
+        // Preserve local in-flight extensions if there is a writer.
+        if refresh_peer
+            && !self.state.handles.has_write_handle(ino)
+            && self
+                .inode_size_cached(ino)
+                .is_some_and(|size| size != latest_attr.size)
+        {
+            self.state.reader.invalidate_all(ino as u64).await;
+        }
         if refresh_attr
-            && (!shared_multi_mount || self.state.handles.has_write_handle(ino))
+            && (!authoritative_size || self.state.handles.has_write_handle(ino))
             && let Some(inode) = self.state.inodes.get(&ino)
             && inode.file_size() > latest_attr.size
         {
@@ -7115,11 +7130,14 @@ where
             let guard = self
                 .lock_inode(ino)
                 .or_insert_with(|| Inode::new(ino, latest_attr.size));
-            if shared_multi_mount && !self.state.handles.has_write_handle(ino) {
+            if authoritative_size && !self.state.handles.has_write_handle(ino) {
                 if guard.file_size() != latest_attr.size {
                     guard.set_size(latest_attr.size);
                     guard.set_committed_size(latest_attr.size);
                     guard.invalidate_allocated_blocks();
+                    if refresh_peer {
+                        guard.bump_data_epoch();
+                    }
                 }
             } else if latest_attr.size > guard.file_size() {
                 guard.extend_size(latest_attr.size);

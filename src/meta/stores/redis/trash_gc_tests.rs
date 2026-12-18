@@ -564,9 +564,54 @@ async fn redis_report_winfsp_peer_truncate_regrow() {
         assert_eq!(&actual[..4], b"peer");
         reader.close().await.unwrap();
     }
-
     const CUT: usize = 4096;
     const END: usize = 17080;
+    // WinFsp can defer Close after Cleanup. A previous reader must not pin
+    // a larger EOF when the next open follows a peer's truncate and flush.
+    let name = "/reopen-after-shrink";
+    let mut writer = owner.create(name).await.unwrap();
+    writer
+        .write_winfsp(&vec![0x52; END], 0, false, false)
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    let mut held = observer.open(name, OpenFlags::read_only()).await.unwrap();
+    let mut initial = vec![0; END];
+    assert_eq!(held.read_at(&mut initial, 0).await.unwrap(), END);
+    assert!(initial.iter().all(|&b| b == 0x52));
+    for (n, length) in [CUT + 900, CUT + 42, END + 3, CUT + 11]
+        .into_iter()
+        .enumerate()
+    {
+        writer.set_size_winfsp(CUT as u64, false).await.unwrap();
+        let mark = 0x60 + n as u8;
+        writer
+            .write_winfsp(&[mark], length as u64 - 1, false, false)
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        for _ in 0..3 {
+            let mut next = observer.open(name, OpenFlags::read_only()).await.unwrap();
+            assert_eq!(next.info().size(), length as u64);
+            assert_eq!(
+                observer
+                    .winfsp_handle_stat(next.inode())
+                    .await
+                    .unwrap()
+                    .size(),
+                length as u64
+            );
+            let mut actual = vec![0xff; END + 10];
+            assert_eq!(next.read_at(&mut actual, 0).await.unwrap(), length);
+            assert!(actual[..CUT].iter().all(|&b| b == 0x52));
+            assert!(actual[CUT..length - 1].iter().all(|&b| b == 0));
+            assert_eq!(actual[length - 1], mark);
+            next.close().await.unwrap();
+        }
+    }
+    held.close().await.unwrap();
+    writer.close().await.unwrap();
+
     for offset in [14884usize, 0] {
         let name = format!("/peer-truncate-{offset}");
         let first = mount(test_client(&server, false).await);

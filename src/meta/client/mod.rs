@@ -2204,6 +2204,9 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
     fn atomic_permission_truncate(&self) -> bool {
         false
     }
+    fn revalidate_shared_metadata(&self) -> bool {
+        self.options.revalidate_shared_metadata
+    }
 
     fn posix_acl_capability(&self) -> crate::meta::layer::PosixAclCapability {
         use crate::meta::layer::PosixAclCapability;

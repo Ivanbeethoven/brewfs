@@ -204,6 +204,38 @@ try {
             }
         }
         Write-Output "PASS all 10 peer first reads"
+        # Keep the previous reader alive. Cleanup and Close are separate on
+        # WinFsp, and a second open must not inherit the earlier, larger EOF.
+        $local = Join-Path $dir 'reopen.bin'
+        $remote = Join-Path $remoteDir 'reopen.bin'
+        $writer = [IO.File]::Open($local, 'CreateNew', 'ReadWrite', 'ReadWrite')
+        try {
+            $writer.SetLength(3867085)
+            $writer.Position = 481863
+            $writer.WriteByte(71)
+            $writer.Flush($true)
+            $held = [IO.File]::Open($remote, 'Open', 'Read', 'ReadWrite')
+            try {
+                if ($held.Length -ne 3867085) { throw 'Initial EOF mismatch' }
+                $held.Position = 481863
+                if ($held.ReadByte() -ne 71) { throw 'Initial data mismatch' }
+                $writer.SetLength(4096)
+                $writer.Position = 1271803
+                $writer.WriteByte(90)
+                $writer.Flush($true)
+                foreach ($iteration in 1..3) {
+                    $bytes = [IO.File]::ReadAllBytes($remote)
+                    if ($bytes.Length -ne 1271804 -or $bytes[481863] -ne 0 -or $bytes[-1] -ne 90) {
+                        throw "Wrong peer EOF or stale data after shrink, iteration $iteration, length $($bytes.Length)"
+                    }
+                }
+                Write-Output 'PASS peer shrink, fresh EOF on reopen with an older reader still open'
+            } finally { $held.Dispose() }
+        } finally {
+            $writer.Dispose()
+            [IO.File]::Delete($local)
+        }
+
 
         # Hold a handle with a cached EOF of zero while another mount commits
         # the data. Shrinking and extending must never expose the deleted tail.

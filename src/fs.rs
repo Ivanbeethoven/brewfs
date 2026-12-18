@@ -910,6 +910,13 @@ where
                 )
                 .await
                 .map_err(io::Error::from)?;
+            // Publish the attributes actually admitted by VFS. A peer can
+            // change EOF after path resolution and before this open.
+            if self.meta_layer().options().revalidate_shared_metadata
+                && let Some(attr) = self.vfs.handle_attr(fh)
+            {
+                fi.attr = attr;
+            }
             let file_id = self.next_file_id.fetch_add(1, Ordering::Relaxed);
 
             Ok(File {
@@ -935,7 +942,7 @@ where
         let path = Self::normalize_path(path);
         let log_ctx = self.log_context();
         let result = async {
-            let fi = self.resolve(&path, false).await?;
+            let mut fi = self.resolve(&path, false).await?;
 
             if fi.is_dir() {
                 return Err(io::Error::new(
@@ -965,6 +972,13 @@ where
                 )
                 .await
                 .map_err(io::Error::from)?;
+            // Publish the attributes actually admitted by VFS. A peer can
+            // change EOF after path resolution and before this open.
+            if self.meta_layer().options().revalidate_shared_metadata
+                && let Some(attr) = self.vfs.handle_attr(fh)
+            {
+                fi.attr = attr;
+            }
             let file_id = self.next_file_id.fetch_add(1, Ordering::Relaxed);
 
             Ok(File {

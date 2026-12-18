@@ -143,6 +143,11 @@ pub trait MetaLayer: Send + Sync {
     fn shared_multi_mount(&self) -> bool {
         false
     }
+    /// Flat volumes shared by independent mounts need the current EOF on
+    /// path-based opens, including when an earlier reader is still alive.
+    fn revalidate_shared_metadata(&self) -> bool {
+        false
+    }
 
     /// Fetch fresh attributes together with an optional monotonic data version
     /// for close-to-open page-cache invalidation checks on `open()`.
