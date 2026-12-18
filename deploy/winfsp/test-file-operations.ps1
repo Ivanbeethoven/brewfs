@@ -124,6 +124,28 @@ try {
     }
     Write-Output "PASS seek past EOF, read hole and verify tail"
 
+    # An explicit EOF extension used to persist a null block count. Redis
+    # rejected the coalesced four-byte commit even though seeking alone worked.
+    $sparse = Join-Path $dir 'extended.bin'
+    try {
+        $writer = [IO.File]::Open($sparse, 'CreateNew', 'ReadWrite', 'None')
+        try {
+            $writer.SetLength(64MB)
+            $writer.Position = 64MB - 4
+            $writer.Write([byte[]]@(1, 2, 3, 4), 0, 4)
+            $writer.Flush($true)
+        } finally { $writer.Dispose() }
+        $other = if ($PeerRoot) { Join-Path (Join-Path $PeerRoot (Split-Path $dir -Leaf)) 'extended.bin' } else { $sparse }
+        $reader = [IO.File]::OpenRead($other)
+        try {
+            $reader.Position = 64MB - 8
+            $tail = [byte[]]::new(8)
+            if ($reader.Length -ne 64MB -or $reader.Read($tail, 0, 8) -ne 8 -or
+                ($tail -join ',') -ne '0,0,0,0,1,2,3,4') { throw 'Sparse extension mismatch' }
+        } finally { $reader.Dispose() }
+        Write-Output 'PASS SetLength, coalesced tail and sparse peer read'
+    } finally { [IO.File]::Delete($sparse) }
+
     if ($CheckConcurrentWrites) {
         [IO.File]::WriteAllBytes($path,[byte[]]::new(0))
         $writers = @()

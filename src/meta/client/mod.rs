@@ -905,7 +905,16 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
                     .lookup_with_attr(root, name)
                     .await?
                     .ok_or(MetaError::NotFound(root))?;
-                if attr.kind != FileType::Dir {
+                // A WinFsp directory link is an empty directory with its
+                // reparse record after the byte of DOS attributes.
+                if attr.kind != FileType::Dir
+                    || (self.store.supports_xattr_cas()
+                        && self
+                            .store
+                            .get_xattr(ino, "system.brewfs.winattrs")
+                            .await?
+                            .is_some_and(|v| v.len() > 1))
+                {
                     return Err(MetaError::NotDirectory(ino));
                 }
                 root = ino;

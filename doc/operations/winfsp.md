@@ -386,11 +386,13 @@ PUT 真正完成的窗口。远端窗口取 nginx access log 的 PUT 时间与 R
   .\deploy\winfsp\test-replace.ps1 -Root X:\ -PeerRoot Y:\ -CheckPersistentAcl
   .\deploy\winfsp\test-rename.ps1 -Root X:\ -PeerRoot Y:\ -Rounds 25
   ```
-- 重解析点和硬链接仍关闭。启用小型命名流后，`get_stream_info` 枚举主数据流和命名流。
+- 重解析点仅支持上述相对链接，暂不支持硬链接。启用小型命名流后，`get_stream_info` 枚举主数据流和命名流。
 - [WinFsp 2.1 的驱动派发](https://github.com/winfsp/winfsp/blob/v2.1/src/sys/fsctl.c)
   未实现 `FSCTL_SET_SPARSE`，BrewFS 无法直接为此控制码返回成功。
-  应用可以 seek 到 EOF 以后再写入，读取间隙返回零。依赖该控制码的程序仍会收到不支持错误，
-  逻辑空洞读零也不保证后端一定节省物理空间。
+  可先用 `SetLength` 延长文件再写末尾，也可以直接跨过 EOF 写入。两种方式的空洞均读零。
+  按 512 字节块统计的分配量是估计值，不能直接换算为对象存储的账单用量。
+  依赖该控制码的程序仍会收到不支持错误。用 `test-file-operations.ps1` 验证两种写法，
+  包括扩容至 64 MiB 后写末尾 4 字节、强制刷新和从另一挂载读回。
 - Windows 客户端控制平面（Unix socket）未实现，Windows 侧的 `brewfs gc/info` 管理命令暂不可用；
 - Windows 多客户端并发读写已验证（见 5.1 与 `winfsp-concurrency.md`）；Windows 与 Linux 同时挂载同一卷的跨平台并发锁/缓存一致性专项测试未做；
 - **WinFsp 内核属性缓存**：已实现并在 2026-12-15 管理员会话中验证（默认 `FileInfoTimeout=5s`、

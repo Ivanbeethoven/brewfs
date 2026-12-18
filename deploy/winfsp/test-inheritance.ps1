@@ -42,13 +42,22 @@ try {
         [IO.File]::Delete($link)
         if ([IO.File]::ReadAllText($file) -cne 'child data') { throw 'Deleting link modified target' }
         Write-Output 'PASS relative link and target preservation'
+        $alias = Join-Path $folder 'relative-dir'
+        [void][IO.Directory]::CreateSymbolicLink($alias, 'nested')
+        try {
+            if ([IO.File]::ReadAllText((Join-Path $peer 'relative-dir\target')) -cne 'child data') {
+                throw 'Directory link read failed'
+            }
+        } finally { [IO.Directory]::Delete($alias) }
+        if ([IO.File]::ReadAllText($file) -cne 'child data') { throw 'Directory link changed target' }
+        Write-Output 'PASS relative directory link and target preservation'
     }
 } finally {
     # Only touch the names created by this probe. Never follow links recursively.
-    foreach ($child in @('nested\relative', 'nested\target')) {
-        [IO.File]::Delete((Join-Path $folder $child))
-    }
     if ([IO.Directory]::Exists((Join-Path $folder 'nested'))) {
+        foreach ($child in @('nested\relative', 'nested\target')) {
+            [IO.File]::Delete((Join-Path $folder $child))
+        }
         [IO.Directory]::Delete((Join-Path $folder 'nested'))
     }
     [IO.Directory]::Delete($folder)

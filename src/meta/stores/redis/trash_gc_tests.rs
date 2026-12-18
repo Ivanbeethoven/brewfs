@@ -27,6 +27,64 @@ use std::{
     sync::Arc,
 };
 
+#[tokio::test]
+#[ignore = "requires a local Redis 7+ binary, only uses private temporary sockets"]
+async fn redis_report_sparse_resize_coalesced_tail() {
+    use crate::chunk::store::coalesce::encode_id;
+    let db = tempfile::tempdir().unwrap();
+    let server = Server::start(db.path(), 1).await;
+    let store = server.connect().await;
+    let peer = server.connect().await;
+    const SIZE: u64 = 64 * 1024 * 1024;
+    for group in 1..=3 {
+        let ino = store
+            .create_file(store.root_ino(), format!("extended-{group}"))
+            .await
+            .unwrap();
+        let key = store.node_key(ino);
+        let mut conn = store.conn.clone();
+        let read = |mut conn: redis::aio::ConnectionManager, key: String| async move {
+            let raw: Vec<u8> = conn.get(key).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&raw).unwrap()
+        };
+        if group == 2 {
+            let mut value = read(conn.clone(), key.clone()).await;
+            value["attr"].as_object_mut().unwrap().remove("blocks");
+            let _: () = conn.set(&key, value.to_string()).await.unwrap();
+        }
+        store.truncate(ino, SIZE, SIZE).await.unwrap();
+        let attr = peer.stat_uncached(ino).await.unwrap().unwrap();
+        assert_eq!((attr.size, attr.blocks), (SIZE, 0));
+        if group == 3 {
+            let mut value = read(conn.clone(), key.clone()).await;
+            value["attr"]["blocks"] = serde_json::Value::Null;
+            let _: () = conn.set(&key, value.to_string()).await.unwrap();
+        }
+        let chunk = chunk_id_for(ino, 0).unwrap();
+        let id = encode_id(group, 0).unwrap();
+        store
+            .register_coalesced_group(group, &[(id, chunk, 4)])
+            .await
+            .unwrap();
+        let slice = SliceDesc {
+            slice_id: id,
+            chunk_id: chunk,
+            offset: SIZE - 4,
+            length: 4,
+        };
+        store
+            .write_with_coalesced_reservation(ino, chunk, slice, SIZE, true)
+            .await
+            .unwrap();
+        assert_eq!(peer.get_slices(chunk).await.unwrap().len(), 1);
+        let attr = peer.stat_uncached(ino).await.unwrap().unwrap();
+        assert_eq!(attr.size, SIZE);
+        if group != 3 {
+            assert_eq!(attr.blocks, 1);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a local Redis 7+ binary, only uses private temporary sockets"]
 async fn redis_report_posix_inheritance_and_subdir() {
@@ -191,6 +249,13 @@ async fn redis_report_posix_inheritance_and_subdir() {
     assert_eq!(data::link(&b, file).await.unwrap(), Some(link("peer")));
     data::set_link(&b, file, None).await.unwrap();
     assert_eq!(data::attributes(&a, &[file]).await.unwrap(), [2]);
+    let alias = a.mkdir(parent, "alias".into()).await.unwrap();
+    data::set_link(&a, alias, Some(&link("nested")))
+        .await
+        .unwrap();
+    let view = test_client(&server, false).await;
+    assert!(view.mount_subdir("/project/alias").await.is_err());
+    assert_eq!(view.root(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

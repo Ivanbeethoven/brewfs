@@ -699,7 +699,9 @@ const WRITE_SLICE_LUA: &str = r#"
         end
         if not valid or type(node) ~= 'table' or type(node.attr) ~= 'table'
             or not valid_integer(node.attr.size, 9007199254740991)
-            or (node.attr.blocks ~= nil and not valid_integer(node.attr.blocks, 9007199254740991))
+            -- serde serializes legacy absent block counts as JSON null.
+            or (node.attr.blocks ~= nil and node.attr.blocks ~= cjson.null
+                and not valid_integer(node.attr.blocks, 9007199254740991))
             or (node.attr.mode ~= nil and not valid_integer(node.attr.mode, 4294967295)) then
             return cjson.encode({ok=false, error='corrupt_node'})
         end
@@ -1241,6 +1243,7 @@ const CREATE_ENTRY_LUA: &str = r#"
         name = name,
         kind = kind,
         attr = {
+            blocks = 0,
             size = 0,
             mode = final_mode,
             uid = uid,
@@ -2962,14 +2965,13 @@ impl RedisMetaStore {
             let mut node: StoredNode =
                 serde_json::from_slice(&raw).map_err(|e| MetaError::Internal(e.to_string()))?;
             let old_size = node.attr.size;
-            node.attr.size = size;
-            if size < old_size {
-                if let Some(chunk_size) = chunk_size {
-                    self.prune_slices_for_truncate(ino, size, old_size, chunk_size)
-                        .await?;
-                }
-                node.attr.clamp_blocks_to_size();
+            if size < old_size
+                && let Some(chunk_size) = chunk_size
+            {
+                self.prune_slices_for_truncate(ino, size, old_size, chunk_size)
+                    .await?;
             }
+            node.attr.resize(size);
             let now = current_time();
             node.attr.mtime = now;
             node.attr.ctime = now;
@@ -4406,12 +4408,8 @@ impl MetaStore for RedisMetaStore {
                         "truncate flag only supported for regular files".into(),
                     ));
                 }
-                let old_size = node.attr.size;
                 if node.attr.size != size {
-                    node.attr.size = size;
-                    if size < old_size {
-                        node.attr.clamp_blocks_to_size();
-                    }
+                    node.attr.resize(size);
                     node.attr.mtime = now;
                 }
                 ctime_update = true;
@@ -6732,10 +6730,11 @@ impl StoredAttr {
         self.blocks.unwrap_or_else(|| self.size.div_ceil(512))
     }
 
-    fn clamp_blocks_to_size(&mut self) {
-        let max_blocks = self.size.div_ceil(512);
-        let blocks = self.blocks_or_compat().min(max_blocks);
-        self.blocks = Some(blocks);
+    fn resize(&mut self, size: u64) {
+        // Use the old length for legacy dense files. Extending EOF creates
+        // a hole and must not allocate the whole newly visible range.
+        self.blocks = Some(self.blocks_or_compat().min(size.div_ceil(512)));
+        self.size = size;
     }
 
     fn to_file_attr(&self, ino: i64, kind: FileType) -> FileAttr {
