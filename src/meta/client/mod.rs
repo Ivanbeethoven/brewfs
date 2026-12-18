@@ -1808,23 +1808,19 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
 
         Self::validate_entry_name(&new_name)?;
 
-        let (_src_ino, _src_attr) = match known_src {
-            Some((ino, attr)) => (self.check_root(ino), Some(attr)),
-            None => {
-                let src_ino = self.cached_lookup_required(old_parent, old_name).await?;
-                let src_attr = self.cached_stat(src_ino).await?;
-                (src_ino, src_attr)
-            }
-        };
-
+        // Redis validates both names and the new parent in its atomic Lua
+        // operation. A cached pre-lookup can be stale after a peer rename.
+        let check_inputs = !self.store.validates_rename_inputs();
+        if check_inputs && known_src.is_none() {
+            let src_ino = self.cached_lookup_required(old_parent, old_name).await?;
+            self.cached_stat(src_ino).await?;
+        }
         match known_new_parent_attr {
             Some(attr) if attr.kind != FileType::Dir => {
                 return Err(MetaError::NotDirectory(new_parent));
             }
-            Some(_) => {}
-            None => {
-                self.ensure_directory_exists(new_parent).await?;
-            }
+            None if check_inputs => self.ensure_directory_exists(new_parent).await?,
+            _ => {}
         }
 
         // Only the backend transaction/script can decide whether the current

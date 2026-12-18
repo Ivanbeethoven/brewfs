@@ -116,6 +116,61 @@ where
     B: BlockStore + Send + Sync + 'static,
     M: MetaLayer + Send + Sync + 'static,
 {
+    // After release and task drain, commit_chunk cannot publish an uploaded
+    // successor of a failed slice. Save its bytes too, in original write
+    // order. A failed local backup must keep the writer resident.
+    pub(super) async fn backup_blocked_uploads(&self) {
+        if self.shared.config.failed_upload_dir.is_none()
+            || !matches!(
+                self.shared.config.writeback_mode,
+                WriteBackMode::UploadBeforeCommit
+            )
+        {
+            return;
+        }
+        let blocked: Vec<_> = {
+            let inner = self.shared.inner.lock().await;
+            inner
+                .chunks
+                .values()
+                .filter(|chunk| {
+                    chunk
+                        .slices
+                        .front()
+                        .is_some_and(|s| s.lock().state == SliceStatus::Failed)
+                })
+                .flat_map(|chunk| chunk.slices.iter().skip(1))
+                .filter(|slice| {
+                    let state = slice.lock();
+                    state.state == SliceStatus::Uploaded && !state.meta_write_started
+                })
+                .cloned()
+                .collect()
+        };
+        if blocked.is_empty() {
+            return;
+        }
+        let _task = WriterTaskGuard::new(self.shared.clone());
+        for slice in blocked {
+            if self.shared.is_cancelled() || !self.shared.released.load(Ordering::Acquire) {
+                return;
+            }
+            let handle = SliceHandle {
+                slice: &slice,
+                shared: &self.shared,
+            };
+            if let Err(error) = handle.backup_upload().await {
+                warn!(%error, "could not save unpublished successor after upload failure");
+                return;
+            }
+            if handle.with_ref(|s| s.failed_upload.is_some()) {
+                handle.mark_failed(anyhow::anyhow!(
+                    "publication blocked by an earlier failed upload"
+                ));
+            }
+        }
+    }
+
     /// Called only after the writer has been fenced and drained.
     pub(crate) async fn remove_cancelled_backups(&self) -> anyhow::Result<()> {
         let paths: Vec<_> = self

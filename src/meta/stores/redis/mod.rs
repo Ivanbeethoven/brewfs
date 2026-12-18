@@ -3096,6 +3096,10 @@ impl MetaStore for RedisMetaStore {
         true
     }
 
+    fn validates_rename_inputs(&self) -> bool {
+        true
+    }
+
     fn supports_write_coalescing(&self) -> bool {
         true
     }
@@ -3157,13 +3161,8 @@ impl MetaStore for RedisMetaStore {
                 .arg(chunk.to_string())
                 .arg(len.to_string());
         }
-        let result: i64 = invocation
-            .invoke_async(&mut self.conn.clone())
-            .await
-            .map_err(redis_err)?;
-        if result != 1 {
-            return Err(MetaError::Internal("coalesced group collision".into()));
-        }
+        register_with_reconnect(|| async { invocation.invoke_async(&mut self.conn.clone()).await })
+            .await?;
         Ok(())
     }
 
@@ -6796,6 +6795,25 @@ impl From<NodeKind> for FileType {
 
 fn current_time() -> i64 {
     Utc::now().timestamp_nanos_opt().unwrap_or(0)
+}
+
+// This script only creates absent ledger/member keys. A dropped connection
+// before registration may be retried once through ConnectionManager. If the
+// first reply was lost *after* registration, the script reports a collision;
+// never publish data against a reservation with uncertain ownership.
+async fn register_with_reconnect<F, Fut>(mut register: F) -> Result<(), MetaError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = redis::RedisResult<i64>>,
+{
+    let result = match register().await {
+        Err(err) if err.is_connection_dropped() => register().await,
+        result => result,
+    };
+    if result.map_err(redis_err)? != 1 {
+        return Err(MetaError::Internal("coalesced group collision".into()));
+    }
+    Ok(())
 }
 
 fn redis_err(err: redis::RedisError) -> MetaError {

@@ -395,11 +395,14 @@ PUT 真正完成的窗口。远端窗口取 nginx access log 的 PUT 时间与 R
   包括扩容至 64 MiB 后写末尾 4 字节、强制刷新和从另一挂载读回。
 - Windows 客户端控制平面（Unix socket）未实现，Windows 侧的 `brewfs gc/info` 管理命令暂不可用；
 - Windows 多客户端并发读写已验证（见 5.1 与 `winfsp-concurrency.md`）；Windows 与 Linux 同时挂载同一卷的跨平台并发锁/缓存一致性专项测试未做；
-- **WinFsp 内核属性缓存**：已实现并在 2026-12-15 管理员会话中验证（默认 `FileInfoTimeout=5s`、
+- **WinFsp 内核属性缓存**。默认 `FileInfoTimeout=0`，防止一个客户端截断并提交后，另一个客户端
+  在旧句柄尚未关闭时重新打开仍获得旧长度，导致 `ReadAllBytes` 提前到达文件末尾。
+  共享元数据路径会在打开时核对后端属性，可能增加元数据请求。单写者可显式设置
+  `BREWFS_WINFSP_FILE_INFO_TIMEOUT_MS`，正值允许该时间内读到旧属性。其他默认值为
   `VolumeInfoTimeout=10s`、Redis 持久 DACL 的 `SecurityTimeout=0`（其他后端默认 5 秒），`DirInfoTimeout=0`；可用
-  `BREWFS_WINFSP_*_TIMEOUT_MS` / `BREWFS_WINFSP_VPARAMS` 调整）。目录缓存
+  `BREWFS_WINFSP_*_TIMEOUT_MS` / `BREWFS_WINFSP_VPARAMS` 调整。目录缓存
   （DirInfoTimeout ≠ 0）仍会触发大目录截断（QY70 只列 385 / 总 9,465 条），默认关闭；
-  未显式指定时，文件信息和打开文件属性缓存分别取元数据 TTL 与 5 s、30 s 的较小值。
+  打开文件属性缓存的 TTL 默认取元数据 TTL 与 30 s 的较小值。
   持久 DACL 的安全描述符默认不缓存，其他后端取元数据 TTL 与 10 s 的较小值。
   可用 `BREWFS_OPEN_FILE_CACHE_TTL_MS` 或挂载参数覆盖打开文件属性 TTL。
   显式配置仍独立生效。历史性能数据使用当时的配置。

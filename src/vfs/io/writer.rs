@@ -4529,6 +4529,10 @@ where
             if self.shared.active_tasks.load(Ordering::Acquire) != 0 || self.shared.is_cancelled() {
                 return false;
             }
+            self.backup_blocked_uploads().await;
+            if !self.shared.released.load(Ordering::Acquire) || self.shared.is_cancelled() {
+                return false;
+            }
             let guard = self.shared.inner.lock().await;
             return guard.chunks.values().any(|chunk| !chunk.slices.is_empty())
                 && guard.chunks.values().all(|chunk| {
@@ -11415,11 +11419,46 @@ mod tests {
             writer.has_pending().await,
             "writeback error should remain observable by later flush/fsync/close calls"
         );
-        writer.mark_released();
         assert!(writer.wait_cancel_idle(Duration::from_secs(2)).await);
+        // The next upload completed before the first failed. Its object
+        // is orphaned because publication stops at the failed predecessor.
+        let later = {
+            let mut inner = writer.shared.inner.lock().await;
+            let chunk = inner.chunks.values_mut().next().unwrap();
+            let mut state = SliceState::new(
+                chunk.chunk_id,
+                3,
+                writer.shared.config.clone(),
+                Arc::new(AtomicU64::new(0)),
+                None,
+                header["write_order"].as_u64().unwrap() + 1,
+            );
+            state.data.append(b"newer").unwrap();
+            state.data.freeze();
+            state.state = SliceStatus::Uploaded;
+            let later = Arc::new(ParkingMutex::new(state));
+            chunk.slices.push_back(later.clone());
+            later
+        };
+        assert!(!writer.released_cleanup_ready().await);
+        assert!(later.lock().failed_upload.is_none());
+        writer.mark_released();
         assert!(writer.released_cleanup_ready().await);
+        assert!(writer.released_cleanup_ready().await);
+        let later_path = later.lock().failed_upload.clone().unwrap();
         writer.clear().await;
-        assert_eq!(std::fs::read(path).unwrap(), copy);
+        assert_eq!(std::fs::read(&path).unwrap(), copy);
+        let later_copy = std::fs::read(later_path).unwrap();
+        let mut parts = later_copy.splitn(2, |b| *b == b'\n');
+        let newer: serde_json::Value = serde_json::from_slice(parts.next().unwrap()).unwrap();
+        assert_eq!(newer["writer_session"], header["writer_session"]);
+        assert_eq!(newer["offset"], 3);
+        assert_eq!(
+            newer["write_order"].as_u64().unwrap(),
+            header["write_order"].as_u64().unwrap() + 1
+        );
+        assert_eq!(parts.next().unwrap(), b"newer");
+        assert_eq!(std::fs::read_dir(recovery.path()).unwrap().count(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -50,8 +50,8 @@ BrewFS 的共享状态在 Linux 侧：元数据后端（Redis/PG/etcd/TiKV）与
 - Windows 客户端的元数据缓存默认如下
   - `BREWFS_META_CACHE_TTL_MS`（默认 `5000`）：inode/path 属性缓存 5 秒（原来是 Redis 后端默认 500ms）；
   - 只读打开文件属性缓存容量为 `65536`，未显式配置 `BREWFS_OPEN_FILE_CACHE_TTL_MS` 或挂载参数时，使用元数据 TTL 与 30 秒中的较小值，默认 5 秒。
-  - Windows WinFsp 内核缓存：当前已启用**文件属性缓存**（`FileInfoTimeout=5s`、
-    `VolumeInfoTimeout=10s`、`SecurityTimeout=5s`；通过当前 `FSP_FSCTL_VOLUME_PARAMS` 布局和
+  - Windows WinFsp 默认关闭文件信息缓存（`FileInfoTimeout=0`），避免远程截断后读到旧长度。
+    `VolumeInfoTimeout=10s`、Redis 持久 DACL 的 `SecurityTimeout=0`（通过当前 `FSP_FSCTL_VOLUME_PARAMS` 布局和
     有效位设置），`DirInfoTimeout` 仍保持 0。实测 `DirInfoTimeout` 非零时大目录枚举会截断
     （WinFsp 缓存路径与当前 `read_directory` 适配器不兼容），详见 `winfsp.md`；
   - 与 Linux FUSE 的 `BREWFS_CACHE_TTL_MS` 保持同一套思路：读多写少可更长，协作编辑场景调短。

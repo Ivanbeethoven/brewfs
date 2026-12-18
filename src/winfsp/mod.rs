@@ -1419,11 +1419,10 @@ where
     // Set the current layout and control the timeouts explicitly. In
     // particular, keep DirInfoTimeout at 0 by default: with a non-zero value
     // the WinFsp kernel directory cache truncated large directory listings
-    // with the current adapter, while file-info caching is safe.
-    let file_info_ms = env_u32(
-        "BREWFS_WINFSP_FILE_INFO_TIMEOUT_MS",
-        meta_ttl_ms().min(5_000),
-    );
+    // with the current adapter. Cached file information is also unsafe for
+    // shared volumes: while a reader is open, a peer can truncate and flush.
+    // WinFsp can then report the previous EOF despite a fresh Open response.
+    let file_info_ms = env_u32("BREWFS_WINFSP_FILE_INFO_TIMEOUT_MS", 0);
     let dir_info_ms = env_u32("BREWFS_WINFSP_DIR_INFO_TIMEOUT_MS", 0);
     let volume_info_ms = env_u32("BREWFS_WINFSP_VOLUME_INFO_TIMEOUT_MS", 10_000);
     let security_ms = env_u32(

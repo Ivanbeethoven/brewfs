@@ -879,6 +879,12 @@ pub trait MetaStore: Send + Sync {
             .map(|_| ())
     }
 
+    /// Whether rename checks both the source and the destination parent in
+    /// the same transaction as the namespace mutation.
+    fn validates_rename_inputs(&self) -> bool {
+        false
+    }
+
     /// Backend implementation for ordinary and no-replace rename.
     /// A replaced non-directory's final link must preserve its trash record
     /// atomically with deletion on backends supporting trash xattrs.

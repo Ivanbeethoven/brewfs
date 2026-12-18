@@ -50,8 +50,9 @@ $env:BREWFS_META_CACHE_TTL_MS="5000"           # inode/path cache, default 5 s
 $env:BREWFS_OPEN_FILE_CACHE_TTL_MS="30000"     # open-file attribute cache, default 30 s
 ```
 
-WinFsp kernel-level attribute caching is enabled by the current client
-(FileInfoTimeout=5s, VolumeInfo/Security=10s), while DirInfoTimeout remains 0
+WinFsp defaults to FileInfoTimeout=0 to avoid stale sizes after peer truncation.
+VolumeInfoTimeout is 10s. Persistent Redis DACLs use SecurityTimeout=0.
+DirInfoTimeout remains 0
 (non-zero caused truncated large-directory listings with the current adapter).
 
 ## 4. Verify and upgrade

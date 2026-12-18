@@ -99,9 +99,9 @@ Redis（中央元数据，测试端口 16379）
 
 | 参数 | 默认 | 状态 |
 |---|---:|---|
-| `FileInfoTimeout` | 5000 ms | 已启用并验证 |
+| `FileInfoTimeout` | 0 ms | 关闭，避免客户端截断后其他挂载仍返回旧长度 |
 | `VolumeInfoTimeout` | 10000 ms | 已启用 |
-| `SecurityTimeout` | 10000 ms | 已启用 |
+| `SecurityTimeout` | 0 ms | Redis 持久 DACL 默认关闭，其他后端取元数据 TTL 与 10 秒的较小值 |
 | `DirInfoTimeout` | 0 ms | **保持关闭**（非零会导致大目录截断） |
 
 环境变量：
@@ -310,7 +310,7 @@ brewfs-winfsp.exe mount Y: ...
 
 ### 5.4 内核缓存与大目录
 
-- 默认 `mode=full`，`FileInfoTimeout=5000ms`、`DirInfoTimeout=0`、`VolumeInfoTimeout=10000ms`、`SecurityTimeout=10000ms`。
+- 当时的测试配置为 `mode=full`，`FileInfoTimeout=5000ms`、`DirInfoTimeout=0`、`VolumeInfoTimeout=10000ms`、`SecurityTimeout=10000ms`。
 - 完整数据集 17,683 文件、QY70 大目录 3,168 条都能完整列出。
 - `DirInfoTimeout=1000ms` 测试仍出现截断：QY70 385/3,168，总计 9,465/17,683；所以默认关闭。
 - 根因尚未完全定位；初步判断与 WinFsp 内核目录缓存（64K 缓存）和用户态分页响应的交互有关，后续可考虑升级 WinFsp 或提供最小复现工程。
