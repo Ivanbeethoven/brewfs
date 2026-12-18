@@ -725,6 +725,58 @@ impl Server {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires a local Redis 7+ binary, only uses private temporary sockets"]
+async fn redis_report_ha_lock_survives_missing_heartbeats() {
+    use crate::meta::{file_lock::FileLockType, store::MetaError};
+    let db = tempfile::tempdir().unwrap();
+    let server = Server::start(db.path(), 1).await;
+    let holder = server.connect().await;
+    let peer = server.connect().await;
+    let mut conn = holder.conn.clone();
+    let sid = uuid::Uuid::now_v7();
+    let other = uuid::Uuid::now_v7();
+    for (store, id, epoch) in [(&holder, sid, 1), (&peer, other, 2)] {
+        store.set_sid(id);
+        store.set_epoch(epoch);
+        let _: () = conn
+            .zadd(super::ALL_SESSIONS_KEY, id.to_string(), i64::MAX)
+            .await
+            .unwrap();
+    }
+    let _: () = conn.set("__brewfs:ha:commit", "test-volume").await.unwrap();
+    holder
+        .set_flock(84, 1, false, FileLockType::Write)
+        .await
+        .unwrap();
+    let _: () = conn
+        .zadd(super::ALL_SESSIONS_KEY, sid.to_string(), 0)
+        .await
+        .unwrap();
+    peer.cleanup_sessions().await.unwrap();
+    assert!(matches!(
+        peer.set_flock(84, 1, false, FileLockType::Write).await,
+        Err(MetaError::LockConflict { .. })
+    ));
+    holder
+        .set_flock(84, 1, false, FileLockType::Write)
+        .await
+        .expect("the existing owner must retain its session through a long promotion");
+    holder
+        .set_flock(84, 1, false, FileLockType::UnLock)
+        .await
+        .unwrap();
+    peer.cleanup_sessions().await.unwrap();
+    peer.set_flock(84, 1, false, FileLockType::Write)
+        .await
+        .unwrap();
+    let score: Option<f64> = conn
+        .zscore(super::ALL_SESSIONS_KEY, sid.to_string())
+        .await
+        .unwrap();
+    assert!(score.is_none());
+}
+
 async fn objects(dir: &Path, cache: &Path) -> Arc<ObjectBlockStore<LocalFsBackend>> {
     Arc::new(
         ObjectBlockStore::new_with_configs_async(

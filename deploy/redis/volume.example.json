@@ -1,0 +1,28 @@
+{
+  "volume": "personal-1001",
+  "nodes": [
+    "10.55.0.11:6379",
+    "10.55.0.12:6379",
+    "10.55.0.13:6379"
+  ],
+  "sentinels": [
+    "10.55.0.11:26379",
+    "10.55.0.12:26379",
+    "10.55.0.13:26379"
+  ],
+  "listen": "127.0.0.1:6380",
+  "database": 0,
+  "memory_bytes": 4294967296,
+  "state": "/var/lib/brewfs/redis/personal-1001",
+  "archive_state": "/var/lib/brewfs/archive/personal-1001",
+  "redis_file": "/etc/brewfs/redis/keys/redis",
+  "sentinel_file": "/etc/brewfs/redis/keys/sentinel",
+  "client_file": "/etc/brewfs/redis/keys/client",
+  "encryption_file": "/etc/brewfs/redis/keys/archives",
+  "signing_file": "/etc/brewfs/redis/keys/signing",
+  "s3": {
+    "url": "https://storage.example.invalid/brewfs-archives",
+    "region": "us-east-1",
+    "credentials_file": "/etc/brewfs/redis/keys/s3"
+  }
+}

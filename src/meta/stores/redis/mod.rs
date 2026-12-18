@@ -306,6 +306,15 @@ const CLEANUP_SESSION_LUA: &str = r#"
         end
     end
 
+    -- With the designated HA gateway, lack of a heartbeat during an
+    -- election is not proof that the owner has ceased writing. Pin the
+    -- session until its last lock is released or it explicitly shuts down.
+    -- Crashed holders require operator confirmation before reclamation.
+    if ARGV[3] ~= '' and redis.call('EXISTS', KEYS[4]) == 1
+        and redis.call('SCARD', locked_key) > 0 then
+        return cjson.encode({ok=true})
+    end
+
     -- Collect every inode this session holds locks on
     local locked_files = redis.call('SMEMBERS', locked_key)
 
@@ -2915,6 +2924,7 @@ impl RedisMetaStore {
             .key(&locked_key)
             .key(ALL_SESSIONS_KEY)
             .key(SESSION_INFOS_KEY)
+            .key("__brewfs:ha:commit")
             .arg(&sid_str)
             .arg(&plock_prefix)
             .arg(
