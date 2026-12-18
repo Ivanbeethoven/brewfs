@@ -103,6 +103,66 @@ fn require_target(ino: Option<i64>, path: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+#[derive(clap::Args, Debug)]
+pub struct LocksArgs {
+    /// Select the mount process.
+    #[arg(long)]
+    pub pid: Option<u32>,
+    #[arg(long, conflicts_with = "pid")]
+    pub mount: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+    /// Emit one JSON snapshot every two seconds for the desktop tray.
+    #[arg(long, requires = "json")]
+    pub watch: bool,
+}
+
+pub async fn run_locks(args: LocksArgs) -> Result<()> {
+    let record = registry::select_instance(args.pid, args.mount.as_deref())?;
+    loop {
+        let reply = send_request_with_timeout(
+            &record.pipe_name,
+            &MonitorRequest::ListLocks,
+            Duration::from_secs(4),
+        )
+        .await?;
+        let MonitorResponse::Locks { status } = reply else {
+            anyhow::bail!("lock status unavailable, check the mount version");
+        };
+        if status.pid != record.pid || status.started_at_ms != record.started_at_ms {
+            anyhow::bail!("mount changed, reselect the instance");
+        }
+        if args.json {
+            if writeln!(std::io::stdout(), "{}", encode_json(&status, args.watch)?).is_err() {
+                break;
+            }
+        } else {
+            println!(
+                "{}  single writer: {}  partial: {}",
+                status.mount_point, status.enabled, status.partial
+            );
+            for entry in status.entries {
+                let elapsed = chrono::Utc::now()
+                    .timestamp_millis()
+                    .saturating_sub(entry.since_ms)
+                    .max(0);
+                println!(
+                    "{:?}\t{}\t{}\t{}",
+                    entry.state,
+                    format_duration(elapsed as u64),
+                    entry.owner,
+                    entry.path
+                );
+            }
+        }
+        if !args.watch {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    Ok(())
+}
+
 pub async fn run_status(args: StatusArgs) -> Result<()> {
     let record = registry::select_instance(args.pid, args.mount.as_deref())?;
     let interval = Duration::from_millis(args.interval_ms.max(20));

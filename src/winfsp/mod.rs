@@ -9,6 +9,7 @@
 
 pub mod control;
 pub(crate) mod monitor;
+mod peer_locks;
 use crate::winfsp_security as security;
 pub use crate::winfsp_security::permission;
 pub mod service;
@@ -339,13 +340,14 @@ where
         }
     }
 
-    fn reserve_writer(&self, ino: i64) -> winfsp::Result<Option<writers::Permit>> {
+    fn reserve_writer(&self, ino: i64, path: &str) -> winfsp::Result<Option<writers::Permit>> {
         let Some(writers) = &self.writers else {
             return Ok(None);
         };
         self.block(writers.acquire(ino))
             .map_err(|error| match error {
                 crate::meta::store::MetaError::LockConflict { .. } => {
+                    writers.conflicts.record(ino, path);
                     FspError::NTSTATUS(STATUS_SHARING_VIOLATION as i32)
                 }
                 other => fsp_from_io(crate::fs::meta_error_to_io("writer lock", other)),
@@ -563,7 +565,7 @@ where
         // Open itself does not truncate. Acquire before any overwrite,
         // stream creation or attribute mutation is allowed.
         let writer = if file.is_some() && (writable || delete_on_close) {
-            self.reserve_writer(ino)?
+            self.reserve_writer(ino, &path)?
         } else {
             None
         };
@@ -1116,7 +1118,7 @@ where
         // Editors often replace a file via a temporary sibling. Hold the
         // source and the current target through the namespace operation.
         let _source = if !context.is_dir {
-            self.reserve_writer(context.ino)?
+            self.reserve_writer(context.ino, &old_path)?
         } else {
             None
         };
@@ -1132,7 +1134,7 @@ where
                 })
                 .map_err(|error| fsp_from_io(crate::fs::meta_error_to_io(&new_path, error)))?;
             match target {
-                Some(ino) if ino != context.ino => self.reserve_writer(ino)?,
+                Some(ino) if ino != context.ino => self.reserve_writer(ino, &new_path)?,
                 _ => None,
             }
         } else {
@@ -1212,7 +1214,7 @@ where
             if !context.is_dir {
                 let mut writer = context.writer.lock().expect("writer lock");
                 if writer.is_none() {
-                    *writer = self.reserve_writer(context.ino)?;
+                    *writer = self.reserve_writer(context.ino, &context.path())?;
                 }
             }
         } else if !context.writable {
@@ -1371,6 +1373,7 @@ pub struct MountRuntimeInfo {
     pub cache_root: Option<String>,
     pub data_backend: String,
     pub meta_backend: String,
+    pub(crate) peer: Option<peer_locks::PeerQuery>,
 }
 
 /// A mounted WinFsp volume that can be stopped by the service wrapper.
@@ -1571,16 +1574,21 @@ where
         runtime_info.meta_backend,
     );
     let source = Arc::new(FsUploadSource::new(Arc::clone(&filesystem), permissions));
-    let monitor = UploadMonitor::new(source, Arc::clone(&paths), info.clone());
-    filesystem.set_upload_event_sink(monitor.event_sink());
-    monitor.start();
-
     let context = WinFs::new(
         Arc::clone(&filesystem),
         Handle::current(),
         permissions,
         Arc::clone(&paths),
     );
+    let monitor = UploadMonitor::new(
+        source,
+        Arc::clone(&paths),
+        info.clone(),
+        context.writers.clone(),
+        runtime_info.peer,
+    );
+    filesystem.set_upload_event_sink(monitor.event_sink());
+    monitor.start();
     let mut host: FileSystemHost<WinFs<S>, FineGuard> = match FileSystemHost::new(volume, context) {
         Ok(host) => host,
         Err(error) => {

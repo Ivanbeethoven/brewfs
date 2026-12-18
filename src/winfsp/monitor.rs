@@ -562,6 +562,8 @@ impl UploadEventSink for MonitorEventSink {
 
 /// Upload monitor for one mount; also the control-plane request handler.
 pub(crate) struct UploadMonitor {
+    writers: Option<Arc<super::writers::Writers>>,
+    peer: Option<super::peer_locks::PeerQuery>,
     source: Arc<dyn UploadSource>,
     paths: Arc<PathRegistry>,
     info: InstanceInfo,
@@ -580,12 +582,16 @@ impl UploadMonitor {
         source: Arc<dyn UploadSource>,
         paths: Arc<PathRegistry>,
         info: InstanceInfo,
+        writers: Option<Arc<super::writers::Writers>>,
+        peer: Option<super::peer_locks::PeerQuery>,
     ) -> Arc<Self> {
         let (removed_tx, removed_rx) = mpsc::unbounded_channel();
         Arc::new(Self {
             source,
             paths,
             info,
+            writers,
+            peer,
             state: RwLock::new(MonitorState::new()),
             backend_probe_lock: Mutex::new(()),
             shutdown: CancellationToken::new(),
@@ -618,6 +624,15 @@ impl UploadMonitor {
             return;
         }
         let mut tasks = Vec::new();
+        if let Some(peer) = self.peer.clone() {
+            let shutdown = self.shutdown.clone();
+            tasks.push(tokio::spawn(async move {
+                tokio::select! {
+                    _ = shutdown.cancelled() => {},
+                    _ = peer.advertise() => {},
+                }
+            }));
+        }
 
         if let Ok(mut guard) = self.removed_rx.try_lock() {
             let rx = guard.take();
@@ -1213,6 +1228,37 @@ impl ControlHandler for UploadMonitor {
                 pid: self.info.pid,
                 version: self.info.version.clone(),
             },
+            MonitorRequest::ListLocks => {
+                use super::control::protocol::{LockState, LockStatus, LockView};
+                let mut status = LockStatus {
+                    pid: self.info.pid,
+                    mount_point: self.info.mount_point.clone(),
+                    started_at_ms: self.info.started_at_ms,
+                    enabled: self.writers.is_some(),
+                    partial: false,
+                    entries: Vec::new(),
+                };
+                if let Some(writers) = &self.writers {
+                    status.entries = writers.conflicts.snapshot(self.peer.as_ref()).await;
+                    let (local, partial) = writers.local();
+                    status.partial = partial;
+                    for (ino, since_ms) in local {
+                        status.entries.retain(|row| row.ino != ino);
+                        status.entries.push(LockView {
+                            ino,
+                            since_ms,
+                            event: 0,
+                            state: LockState::Mine,
+                            path: self
+                                .paths
+                                .get(ino)
+                                .unwrap_or_else(|| format!("inode {ino}")),
+                            owner: String::new(),
+                        });
+                    }
+                }
+                MonitorResponse::Locks { status }
+            }
             MonitorRequest::GetStatus => MonitorResponse::Status {
                 status: Box::new(self.build_status().await),
             },

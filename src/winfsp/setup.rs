@@ -430,6 +430,7 @@ fn mount_runtime_info(args: &MountConfig) -> crate::winfsp::MountRuntimeInfo {
         cache_root,
         data_backend,
         meta_backend,
+        peer: None,
     }
 }
 
@@ -577,11 +578,17 @@ async fn prepare_mount(args: &mut MountConfig, service: bool) -> anyhow::Result<
         meta_client.mount_subdir(path).await?;
     }
 
+    let mut runtime_info = mount_runtime_info(args);
+    if matches!(args.meta_backend, MetaBackendKind::Redis)
+        && super::env_u32("BREWFS_WINFSP_SINGLE_WRITER", 1) != 0
+    {
+        runtime_info.peer = super::peer_locks::PeerQuery::new(&args.meta_url, meta_client.clone());
+    }
     Ok(PreparedMount {
         layout,
         meta_client,
         mount_point: mount_point_str,
-        runtime_info: mount_runtime_info(args),
+        runtime_info,
     })
 }
 

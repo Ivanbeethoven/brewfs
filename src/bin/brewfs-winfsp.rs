@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 
 use brewfs::config::{MountArgs, MountConfig};
 use brewfs::winfsp::control::cli::{
-    CancelArgs, StatusArgs, TrashArgs, run_cancel, run_status, run_trash,
+    CancelArgs, LocksArgs, StatusArgs, TrashArgs, run_cancel, run_locks, run_status, run_trash,
 };
 
 #[derive(Parser, Debug)]
@@ -30,6 +30,8 @@ enum Command {
     Service(MountArgs),
     /// Show the upload monitor state of a running mount.
     Status(StatusArgs),
+    /// Show local writer reservations and recent conflicts on this mount.
+    Locks(LocksArgs),
     /// Cancel an in-progress upload, removing its unfinished data and metadata.
     Cancel(CancelArgs),
     /// List or restore retained files from a running mount.
@@ -73,6 +75,7 @@ fn main() -> anyhow::Result<()> {
             let runtime = build_runtime()?;
             runtime.block_on(run_status(args))
         }
+        Command::Locks(args) => build_runtime()?.block_on(run_locks(args)),
         Command::Cancel(args) => {
             let runtime = build_runtime()?;
             runtime.block_on(run_cancel(args))

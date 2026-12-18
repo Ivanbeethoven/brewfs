@@ -34,6 +34,7 @@ pub enum MonitorRequest {
     Ping,
     /// Mount status, upload summary, active uploads and recent completions.
     GetStatus,
+    ListLocks,
     /// Full upload list (active plus, optionally, recent completed/cancelled).
     ListUploads {
         #[serde(default)]
@@ -59,6 +60,9 @@ pub enum MonitorRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MonitorResponse {
+    Locks {
+        status: LockStatus,
+    },
     Pong {
         pid: u32,
         version: String,
@@ -86,6 +90,35 @@ pub enum MonitorResponse {
         code: String,
         message: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockState {
+    Mine,
+    Blocked,
+    Unknown,
+    Released,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockView {
+    pub ino: i64,
+    pub path: String,
+    pub state: LockState,
+    pub owner: String,
+    pub since_ms: i64,
+    pub event: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockStatus {
+    pub pid: u32,
+    pub mount_point: String,
+    pub started_at_ms: i64,
+    pub enabled: bool,
+    pub partial: bool,
+    pub entries: Vec<LockView>,
 }
 
 impl MonitorResponse {
@@ -307,6 +340,7 @@ mod tests {
             MonitorRequest::ListTrash,
             MonitorRequest::RestoreTrash { ino: 42 },
             MonitorRequest::GetStatus,
+            MonitorRequest::ListLocks,
             MonitorRequest::ListUploads {
                 include_completed: true,
             },

@@ -45,7 +45,8 @@ impl Drop for Permit {
 
 pub(super) struct Writers {
     store: Arc<dyn MetaStore>,
-    counts: [Mutex<HashMap<i64, usize>>; SHARDS],
+    counts: [Mutex<HashMap<i64, (usize, i64)>>; SHARDS],
+    pub(super) conflicts: super::peer_locks::Conflicts,
 }
 
 impl Writers {
@@ -53,6 +54,7 @@ impl Writers {
         Self {
             store,
             counts: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            conflicts: Default::default(),
         }
     }
 
@@ -60,20 +62,39 @@ impl Writers {
         // Serialize the last unlock with a racing new open. Do not hold
         // a global map lock over a Redis round trip.
         let mut counts = self.counts[ino as usize % SHARDS].lock().await;
-        if let Some(count) = counts.get_mut(&ino) {
+        if let Some((count, _)) = counts.get_mut(&ino) {
             *count += 1;
             return Ok(());
         }
         self.store
             .set_flock(ino, OWNER, false, FileLockType::Write)
             .await?;
-        counts.insert(ino, 1);
+        counts.insert(ino, (1, chrono::Utc::now().timestamp_millis()));
         Ok(())
+    }
+
+    // Never wait behind a Redis round trip or keep a shard locked during rendering.
+    pub(super) fn local(&self) -> (Vec<(i64, i64)>, bool) {
+        let mut rows = Vec::new();
+        let mut partial = false;
+        for shard in &self.counts {
+            let Ok(counts) = shard.try_lock() else {
+                partial = true;
+                continue;
+            };
+            for (&ino, &(_, since)) in counts.iter() {
+                if rows.len() >= 128 {
+                    return (rows, true);
+                }
+                rows.push((ino, since));
+            }
+        }
+        (rows, partial)
     }
 
     pub(super) async fn release(&self, ino: i64) {
         let mut counts = self.counts[ino as usize % SHARDS].lock().await;
-        let Some(count) = counts.get_mut(&ino) else {
+        let Some((count, _)) = counts.get_mut(&ino) else {
             return;
         };
         *count -= 1;

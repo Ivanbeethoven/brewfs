@@ -14,6 +14,44 @@
 上传最终失败时，参见[离线重建步骤](winfsp-upload-monitor.md#22-用-recover-离线重建文件)。
 `brewfs-winfsp recover` 只重建到新文件，保留所有原始副本。
 
+### 文件占用与桌面通知
+
+在已登录的用户桌面运行 PowerShell 7。Windows 工作流的测试包同时提供
+`brewfs-winfsp.exe` 和 `brewfs-tray.ps1`。把两者放在同一目录，挂载后在该目录执行下列命令。
+每个托盘实例对应一个挂载。挂载作为服务运行时，桌面用户也需要能访问该挂载的本机控制通道和实例记录。
+
+```powershell
+.\brewfs-winfsp.exe locks --mount X:
+.\brewfs-winfsp.exe locks --mount X: --json --watch
+pwsh.exe -NoProfile -STA -WindowStyle Hidden -File .\brewfs-tray.ps1 -Mount X:
+```
+
+也可用 `-MountPid 1234` 选择进程，或用 `-ClientPath` 指定客户端 EXE 的完整路径。
+托盘不会注册开机自启。双击图标或点击提醒打开列表，可复制文件路径和打开所在目录。
+右键可以暂停通知或退出托盘，挂载和文件锁继续运行。Windows 的“请勿打扰”设置可能隐藏气泡。
+应用需要自行选择只读重试。收到释放提醒后先保留本地草稿，再重新打开最新版本。
+释放只是一次观察，其他客户端仍可能再次抢先获得写锁。
+
+- `mine` 表示本挂载持有写锁，时间从本机取得写锁开始计算。
+  `blocked` 表示本挂载的写入尝试遇到冲突，时间从首次冲突开始计算，无法确定对方最初的打开时间。
+  `unknown` 表示查询失败。仅确认该 inode 已无 flock 时报告 `released`。
+- 默认用 Redis 会话中的主机名和 PID 标识占用端。若需要在团队中展示昵称，挂载前可设置
+  `$env:BREWFS_WINFSP_LOCK_LABEL = '小林'`。显示名只作提示，不参与权限判断。
+  仅显式设置时通过 `winfsp:label:<session-id>` 发布，4 分钟刷新一次，10 分钟过期。
+  不自动发布 Windows 用户名或文件路径。缺少显示信息时仍保留冲突提示。
+- 托盘每 2 秒读取本机控制管道。无冲突时不查询远端锁，普通读写不增加 Redis 往返。
+  有冲突时按 inode 批量读取 `flock`，不扫描共享盘。最多显示 128 个本机写锁和 64 个本机冲突。
+  冲突在最后一次尝试后最多跟踪 24 小时，已释放记录保留 60 秒。列表不代表全卷的编辑状态。
+- 在源码目录运行本地演示或测试。演示只用虚构数据，自动测试不会发送桌面通知。
+  最后一条使用两个已挂载的隔离测试盘，会创建并删除一个随机命名的测试文件。
+  如 EXE 位于其他目录，需给测试脚本补充 `-ClientPath`。
+
+```powershell
+pwsh.exe -NoProfile -STA -File .\deploy\winfsp\brewfs-tray.ps1 -Mock
+pwsh.exe -NoProfile -STA -File .\deploy\winfsp\brewfs-tray.ps1 -SelfTest
+.\deploy\winfsp\test-lock-tray.ps1 -Root X:\ -PeerRoot Y:\
+```
+
 ### Windows 验收
 
 请使用专用测试卷。下面的示例假定两个挂载指向同一个 Redis 命名空间和对象前缀，
