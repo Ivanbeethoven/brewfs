@@ -1,0 +1,19 @@
+[Unit]
+Description=Create and verify nightly BrewFS metadata archive for %i
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=3600
+StartLimitBurst=6
+
+[Service]
+Type=oneshot
+User=brewfs-backup
+Group=brewfs-backup
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ExecStart=/usr/bin/python3 /opt/brewfs/redis/archive.py /etc/brewfs/redis/%i.json --nightly
+TimeoutStartSec=45min
+Restart=on-failure
+RestartSec=5min

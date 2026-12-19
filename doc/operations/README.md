@@ -5,6 +5,7 @@ guidance. Keep user-facing operational behavior here instead of mixing it into
 architecture or performance notes.
 
 - [Redis 服务端部署手册](redis-deployment.md) covers setup, Sentinel failover, scheduled backups and isolated restoration in Chinese.
+- [主备网关与夜间归档](redis-gateway-ha.md) covers optional gateway failover, connection recovery and nightly snapshots.
 - [redis-recovery.md](redis-recovery.md) describes private volumes, recovery objectives and a local restore drill.
 - [trash-gc.md](trash-gc.md) covers deleted-file retention, WinFsp restore and migration policy.
 

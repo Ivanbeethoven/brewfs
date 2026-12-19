@@ -1,5 +1,7 @@
 # BrewFS 服务端部署手册 · Redis 持久化、Sentinel 切换与归档恢复
 
+本文的默认拓扑使用一个网关。多机自动接管可选用[双候选网关与会话转发](redis-gateway-ha.md#ha)，每天独立归档见[夜间恢复点](redis-gateway-ha.md#nightly)。
+
 适用于 Linux 上的 [deploy/redis](../../deploy/redis/) 严格持久化方案和使用 Redis 的 BrewFS 普通卷。示例部署一个个人卷 `personal-1001`。Windows 用户侧配置见 [Windows 客户端指南](windows-client.md)。已有直连 Redis 的挂载不会自动获得这些能力。
 
 **先选操作路径。** 空卷按第 1 至 6 节顺序部署。已有数据先读[迁移分支](#enroll)。运行中故障先看[切换与锁](#failover)。需要回到历史时点时按[隔离恢复](#restore)操作。不要在故障库上执行首次初始化。
@@ -60,7 +62,7 @@ curl --help all | grep -- --aws-sigv4
 
 ```bash
 install -d -m 0755 /opt/brewfs/redis
-install -m 0644 deploy/redis/{node,gateway,archive,ha_common}.py /opt/brewfs/redis/
+install -m 0644 deploy/redis/{node,gateway,gateway_quorum,archive,ha_common}.py /opt/brewfs/redis/
 ```
 
 | 主机账户 | 可读配置和密钥 | 专属可写目录，属主为该账户，权限 0700 |
@@ -298,7 +300,7 @@ redis-cli -2 -h 127.0.0.1 -p 6380 -n 0 --askpass PING
 | 主库失联 | 默认 `down_ms=5000`，Sentinel 法定票数 2，`failover-timeout` 为 60000 毫秒，逐台同步副本 | 看三台哨兵的主库、代次和日志。检测、选举、同步与客户端重试都会影响时长 |
 | 新主就绪 | 网关确认多数意见、角色、持久化、在线副本和代次，要求 Redis 标记匹配已确认值或唯一待确认值，再次落盘并核对选举后恢复转发 | 验证入口 PING、原有文件哈希、跨端写锁和新写入。旧主重入后确认其为副本且已追上 |
 | 无多数、标记分叉、无合格副本或落盘失败 | 暂停转发或返回 `BrewFS unavailable or outcome unknown`。已发送且结果未知的变更不会自动重放 | 保留客户端源文件、缓存和错误。重开核对目标版本后再处理，不能盲重试追加、删除或改名 |
-| 网关进程或主机丢失 | 同机可由 systemd 用原见证重启。跨机没有自动接管 | 先隔离旧网关和全部直连写者。只有拿到同一份最新持久状态并验证唯一写入口时才可人工接管。不同目录上的文件锁无法阻止双网关 |
+| 网关进程或主机丢失 | 单机模式由 systemd 用原见证重启。[双候选模式](redis-gateway-ha.md#ha)通过 etcd 和 Redis 网关标记自动切换 | 单机跨主机迁移须先隔离旧网关并验证见证。双候选模式检查 etcd 多数和唯一持有者，不得启动旧单机程序 |
 | 持锁客户端崩溃 | 严格模式下持锁会话不会仅因长时间心跳缺失被回收 | 先确认旧进程已不能访问元数据和对象桶，保存本地写回数据，核查选举、提交记录和会话，再处理遗留锁。不要批量清会话或将查询超时当作释放 |
 
 主库切换保护的是经这个入口确认的 Redis 操作。旧客户端直连、两份独立网关、对象桶损坏、多个持久盘同时丢失都超出这个保护范围。出现网关见证写盘错误时，先恢复磁盘可用性和唯一性，再用原状态重启。系统不会为操作员自动合并两个写入历史。

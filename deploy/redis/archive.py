@@ -132,7 +132,7 @@ def signature(cfg, record):
     return hmac.digest(key, json.dumps(record, sort_keys=True).encode(), "sha256").hex()
 
 
-def backup(cfg, root, tmp):
+def backup(cfg, root, tmp, nightly=False):
     now = dt.datetime.now(dt.timezone.utc)
     name = cfg["volume"] + now.strftime("-%Y%m%dT%H%M%SZ-") + secrets.token_hex(12)
     plain, blob, index = tmp / "dump.rdb", tmp / "dump.gpg", tmp / "manifest.json"
@@ -141,15 +141,18 @@ def backup(cfg, root, tmp):
     record.update(volume=cfg["volume"], database=cfg.get("database", 0),
                   id=name, scope="metadata-only", version=1,
                   started=now.isoformat(), rdb_sha256=sha(plain), ciphertext_sha256=sha(blob))
+    if nightly:
+        record["schedule"] = "nightly"
     record["hmac"] = signature(cfg, record)
     index.write_text(json.dumps(record, sort_keys=True))
     checked_upload(cfg, name + ".gpg", blob)
     checked_upload(cfg, name + ".json", index)
-    publish(root / "last-archive.json", index.read_bytes())
+    marker = "last-nightly.json" if nightly else "last-archive.json"
+    publish(root / marker, index.read_bytes())
     return name
 
 
-def restore(cfg, tmp, name, output):
+def restore(cfg, tmp, name, output, nightly=False):
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", name):
         raise ValueError("invalid backup ID")
     blob, index = tmp / "dump.gpg", tmp / "manifest.json"
@@ -158,6 +161,7 @@ def restore(cfg, tmp, name, output):
     tag = record.pop("hmac")
     if (not hmac.compare_digest(signature(cfg, record), tag)
             or record["volume"] != cfg["volume"] or record["id"] != name
+            or record.get("schedule") != ("nightly" if nightly else None)
             or record["database"] != cfg.get("database", 0)):
         raise ValueError("manifest verification failed")
     transfer(cfg, name + ".gpg", blob, False)
@@ -176,6 +180,8 @@ def restore(cfg, tmp, name, output):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("config")
+    parser.add_argument("--nightly", action="store_true",
+                        help="use the dedicated nightly destination and success marker")
     parser.add_argument("--restore", metavar="ID")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
@@ -184,11 +190,25 @@ def main():
     os.umask(0o077)
     cfg = config(args.config)
     root = Path(cfg.get("archive_state", cfg["state"]))
+    if args.nightly:
+        target = cfg.get("nightly")
+        if not isinstance(target, dict) or set(target) not in ({"archive_dir"}, {"s3"}):
+            parser.error("nightly requires exactly one archive_dir or s3 destination")
+        if "archive_dir" in target:
+            path = Path(target["archive_dir"])
+            if not path.is_absolute() or ("archive_dir" in cfg and
+                                          path.resolve() == Path(cfg["archive_dir"]).resolve()):
+                parser.error("use a separate absolute nightly archive directory")
+        elif target["s3"]["url"].rstrip("/") == cfg.get("s3", {}).get("url", "").rstrip("/"):
+            parser.error("use a separate nightly bucket or prefix")
+        cfg.pop("s3", None)
+        cfg.pop("archive_dir", None)
+        cfg.update(target)
     with exclusive(root / "archive.lock"), tempfile.TemporaryDirectory(dir=root) as work:
         if args.restore:
-            restore(cfg, Path(work), args.restore, args.output)
+            restore(cfg, Path(work), args.restore, args.output, args.nightly)
         else:
-            print(backup(cfg, root, Path(work)))
+            print(backup(cfg, root, Path(work), args.nightly))
 
 
 if __name__ == "__main__":

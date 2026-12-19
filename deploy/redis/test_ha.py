@@ -87,7 +87,7 @@ class Lab:
                 return c.call(b"PING") == b"PONG"
         eventually(ready, 32)
 
-    def launch(self):
+    def launch_nodes(self):
         for kind in ["nodes", "sentinels"]:
             for i in range(3):
                 self.node(kind, i)
@@ -97,6 +97,9 @@ class Lab:
             with contextlib.closing(self.connect(self.cfg["nodes"][0])) as c:
                 return c.info(b"replication")[b"connected_slaves"] == b"2"
         eventually(ready)
+
+    def launch(self):
+        self.launch_nodes()
         subprocess.run([sys.executable, HERE / "gateway.py", self.path, "--init"],
                        timeout=40, check=True)
         self.gateway()
@@ -164,6 +167,56 @@ class TestHA(unittest.TestCase):
                                         stderr=subprocess.STDOUT, timeout=60)
             self.assertIn(b"checksum mismatch", caught.exception.output)
             self.assertFalse(bad.exists())
+
+    def test_nightly(self):
+        lab = self.lab
+        cmd = [sys.executable, HERE / "archive.py", lab.path]
+
+        def run(*args, ok=True):
+            result = subprocess.run([*cmd, *args], capture_output=True, timeout=60)
+            self.assertEqual(result.returncode == 0, ok, result.stderr)
+            return result.stdout.decode().strip()
+
+        daily = lab.root / "nightly"
+        daily.mkdir()
+        state = lab.root / "archive-state"
+        state.mkdir()
+        lab.cfg.update(archive_state=str(state), nightly=dict(archive_dir=str(daily)))
+        lab.path.write_text(json.dumps(lab.cfg))
+        with contextlib.closing(lab.connect()) as c:
+            c.call(b"SET", b"date", b"yesterday")
+            normal = run()
+            first = run("--nightly")
+            c.call(b"SET", b"date", b"today")
+            second = run("--nightly")
+        self.assertNotEqual(first, second)
+        self.assertEqual((state / "last-archive.json").read_bytes(),
+                         (lab.root / "archives" / (normal + ".json")).read_bytes())
+        marker = (state / "last-nightly.json").read_bytes()
+        self.assertEqual(marker, (daily / (second + ".json")).read_bytes())
+        self.assertEqual(json.loads(marker)["schedule"], "nightly")
+        out = lab.root / "dump.rdb"
+        run("--nightly", "--restore", first, "--output", out)
+        sock = str(lab.root / "night.sock")
+        proc = subprocess.Popen(
+            ["redis-server", "--port", "0", "--unixsocket", sock, "--dir", lab.root,
+             "--appendonly", "no", "--save", ""], stdout=subprocess.DEVNULL)
+        try:
+            eventually(lambda: os.path.exists(sock))
+            self.assertEqual(subprocess.check_output(
+                ["redis-cli", "--raw", "-s", sock, "GET", "date"]), b"yesterday\n")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+        run("--nightly", "--restore", second, "--output", out, ok=False)
+        with (daily / (first + ".gpg")).open("ab") as f:
+            f.write(b"bad")
+        run("--nightly", "--restore", first, "--output", lab.root / "bad.rdb", ok=False)
+        self.assertFalse((lab.root / "bad.rdb").exists())
+        lab.cfg["nightly"] = {"archive_dir": lab.cfg["archive_dir"]}
+        lab.path.write_text(json.dumps(lab.cfg))
+        run("--nightly", ok=False)
+        self.assertEqual(marker, (state / "last-nightly.json").read_bytes())
 
     def test_reject_unverified_routes(self):
         from gateway import Gate

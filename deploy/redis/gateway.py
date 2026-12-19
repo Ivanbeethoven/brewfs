@@ -1,7 +1,7 @@
 """Single-writer, durable RESP2 endpoint for trusted BrewFS mounts.
 
-Run exactly one instance per volume. All traffic (including GC and lock probes)
-must pass through it. Only the Redis primary is promoted automatically.
+One active instance per volume. Optional gateway_ha uses a quorum witness
+and Redis transaction fencing. All mounts, GC and lock probes use this path.
 """
 import argparse
 import hmac
@@ -9,12 +9,14 @@ import json
 import logging
 import os
 import secrets
+import select
 import socket
 import socketserver
 import threading
 import time
 from pathlib import Path
 
+from gateway_quorum import LostLeadership, Quorum
 from ha_common import (
     COMMIT, LIMIT, Connection, Error, Simple, Unavailable, config, election,
     encode, endpoint, exclusive, publish, receive, secret,
@@ -26,6 +28,7 @@ READS = set(b"""PING GET MGET EXISTS TYPE TTL PTTL DBSIZE SCAN HGET HGETALL
 MUTATIONS = set(b"""SET SETEX SETNX INCR INCRBY DECR DECRBY DEL UNLINK EXPIRE
     PEXPIRE HDEL HSET HSETNX HMSET HINCRBY LREM RPUSH LPUSH LTRIM SADD SREM
     ZADD ZREM EVAL EVALSHA""".split())
+FENCE = b"__brewfs:ha:gateway"
 OK = Simple(b"OK")
 OFFLINE = Error(b"ERR BrewFS unavailable or outcome unknown; no replay")
 NETWORK = (OSError, EOFError, Unavailable, ValueError, KeyError)
@@ -35,11 +38,12 @@ class Gate:
     """Serialize across all downstream connections, including reads.
 
     A Redis transaction changes both data and an unpredictable commit marker.
-    The local witness is on persistent storage outside the replication group.
+    The local or quorum witness persists outside the replication group.
     Only one unacknowledged marker can ever be outstanding.
     """
 
-    def __init__(self, cfg, state, initialize=False, adopt=None):
+    def __init__(self, cfg, state, initialize=False, adopt=None, quorum=None, migrate=False):
+        self.quorum = quorum
         self.cfg, self.path = cfg, state
         self.lock = threading.Lock()
         self.conn = None
@@ -47,10 +51,17 @@ class Gate:
         self.failed = False
         self.db = cfg.get("database", 0)
         if initialize or adopt:
-            if state.exists():
+            if state.exists() or (quorum and quorum.current is not None):
                 raise ValueError("witness already exists")
             self.save(None, self.token(), -1, None, adopt)
-        self.state = json.loads(state.read_bytes())
+        if migrate and (not quorum or quorum.current is not None):
+            raise ValueError("import requires an empty quorum witness")
+        raw = state.read_bytes() if not quorum or migrate else quorum.current
+        if raw is None:
+            raise ValueError("missing quorum witness; enroll this volume offline")
+        self.state = json.loads(raw)
+        if migrate and (not self.state["stable"] or self.state["pending"]):
+            raise ValueError("resolve the local witness before importing it")
         if self.state["volume"] != cfg["volume"] or self.state["database"] != self.db:
             raise ValueError("wrong volume witness")
 
@@ -63,7 +74,11 @@ class Gate:
                       epoch=epoch, address=address)
         # A failed fsync may leave either generation on disk. Require restart.
         self.failed = True
-        publish(self.path, json.dumps(record).encode())
+        data = json.dumps(record).encode()
+        if self.quorum:
+            self.quorum.check(data)
+        else:
+            publish(self.path, data)
         self.state = record
         self.failed = False
 
@@ -97,7 +112,19 @@ class Gate:
         replicas = [v for k, v in repl.items() if k.startswith(b"slave") and k[5:].isdigit()]
         if not any(b"state=online" in r for r in replicas):
             raise Unavailable("no synchronized replica")
-        observed = c.call(b"GET", COMMIT)
+        certify = fresh or changed or s["pending"]
+        if certify:
+            # The ownership check must come AFTER WATCH. If an old process
+            # resumes between that check and EXEC, the new term aborts its EXEC.
+            c.call(b"WATCH", COMMIT, FENCE)
+        observed, owner = c.call(b"MGET", COMMIT, FENCE)
+        if not self.quorum and owner is not None:
+            raise Unavailable("volume requires quorum gateway")
+        if self.quorum and owner is not None and not owner.startswith(self.quorum.prefix):
+            raise LostLeadership("Redis belongs to a different etcd cluster")
+        if self.quorum and not certify and owner != self.quorum.fence:
+            raise LostLeadership("Redis gateway term changed")
+        bootstrap = observed is None
         if s["stable"] is None:
             if s["adopt"]:
                 # Offline handover only. Bind the operator's approval to one
@@ -110,16 +137,25 @@ class Gate:
                 raise Unavailable("initialization requires an empty DB")
             if observed is None:
                 observed = s["pending"].encode()
-                if c.call(b"SET", COMMIT, observed, b"NX") != OK:
-                    raise Unavailable("bootstrap conflict")
         if not observed or observed.decode() not in (s["stable"], s["pending"]):
             raise Unavailable("missing or divergent commit marker")
-        if fresh or changed or s["pending"]:
-            # No client has received a reply for pending. The new primary
-            # may have applied all or none of that transaction. Never replay it.
-            # Re-establish the marker's durability on this connection.
-            if c.call(b"SET", COMMIT, observed, b"XX") != OK:
-                raise Unavailable("missing volume")
+        if certify:
+            # Re-certify stable or the single pending marker without replacing
+            # an intervening transaction. Fence all older watched writers.
+            commands = [(b"SET", COMMIT, observed, b"NX" if bootstrap else b"XX")]
+            if self.quorum:
+                if self.quorum.current is None:
+                    # Offline import only. Keep the settled history in etcd
+                    # before fencing, even if the importing process crashes.
+                    if owner is not None or c.call(b"ZCARD", b"allsessions") != 0:
+                        raise LostLeadership("import requires a quiescent single gateway volume")
+                    self.quorum.check(json.dumps(s).encode())
+                else:
+                    self.quorum.check()
+                commands.append((b"SET", FENCE, self.quorum.fence))
+            replies = c.pipeline([(b"MULTI",), *commands, (b"EXEC",)])
+            if replies[-1] != [OK] * len(commands):
+                raise Unavailable("concurrent change during certification")
             self.barrier(c)
             if election(self.cfg) != (epoch, addr):
                 raise Unavailable("election still in progress")
@@ -140,6 +176,8 @@ class Gate:
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(.25)
+        if self.quorum:
+            self.quorum.stopped.set()
         raise Unavailable("not ready")
 
     def apply(self, batch, atomic):
@@ -152,9 +190,14 @@ class Gate:
                     c, s = self.conn, self.state
                     try:
                         if not atomic and batch[0][0] in READS | {b"SCRIPT"}:
-                            return c.pipeline(batch)[0]
-                        watch, current = c.pipeline([(b"WATCH", COMMIT), (b"GET", COMMIT)])
-                        if watch != OK or current != s["stable"].encode():
+                            result = c.pipeline(batch)[0]
+                            if self.quorum:
+                                self.quorum.check()
+                            return result
+                        watch, current = c.pipeline([(b"WATCH", COMMIT, FENCE),
+                                                     (b"MGET", COMMIT, FENCE)])
+                        owner = self.quorum.fence if self.quorum else None
+                        if watch != OK or current != [s["stable"].encode(), owner]:
                             raise Unavailable("volume changed during transaction")
                         break
                     except NETWORK:
@@ -189,7 +232,99 @@ class Gate:
                 return OFFLINE
 
 
+class Relay:
+    """Preserve downstream RESP sessions across changes of the active host.
+
+    MULTI is buffered by Client, so a clean upstream can serve each request.
+    Losing an EXEC or other mutation reply is not grounds for resubmission.
+    """
+
+    quorum = None
+
+    def __init__(self, cfg, password):
+        self.db = cfg.get("database", 0)
+        self.volume = cfg["volume"].encode()
+        self.routes = cfg["gateway_relay"]
+        if (not isinstance(self.routes, list) or len(self.routes) != 2
+                or len(set(self.routes)) != 2 or cfg["listen"] in self.routes):
+            raise ValueError("gateway_relay needs two distinct gateway addresses")
+        for address in self.routes:
+            host, port = endpoint(address)
+            if not host or not 0 < port < 65536 or (not password and host != "127.0.0.1"):
+                raise ValueError("require a client_file for non-loopback upstreams")
+        self.password = password
+        self.local = threading.local()
+
+    def reset(self):
+        conn = getattr(self.local, "conn", None)
+        if conn:
+            conn.close()
+            self.local.conn = None
+
+    def route(self):
+        conn = getattr(self.local, "conn", None)
+        if conn:
+            # One request in flight per client. Readability between completed
+            # requests means EOF, a reset, or unsolicited bytes. Discard it
+            # before attempting even the first byte of a mutation.
+            poll = select.poll()
+            poll.register(conn.sock, select.POLLIN)
+            if not poll.poll(0):
+                return conn
+            self.reset()
+        for address in self.routes:
+            try:
+                conn = Connection(address, self.password, timeout=1)
+                self.local.conn = conn
+                if self.db:
+                    conn.call(b"SELECT", str(self.db).encode())
+                if conn.call(b"BREWFS.ROUTE", self.volume) != b"PONG":
+                    raise Unavailable("gateway not certified")
+                self.local.verified = time.monotonic()
+                return conn
+            except NETWORK:
+                self.reset()
+        raise Unavailable("no certified gateway")
+
+    def apply(self, batch, atomic):
+        deadline = time.monotonic() + 25
+        read_only = not atomic and batch[0][0] in READS
+        while time.monotonic() < deadline:
+            try:
+                conn = self.route()
+                # A stopped process can keep a TCP connection open. Check an
+                # idle route before sending a mutation, never after a lost reply.
+                if not read_only and time.monotonic() - self.local.verified >= .5:
+                    conn.sock.settimeout(2)
+                    if conn.call(b"BREWFS.ROUTE", self.volume) != b"PONG":
+                        raise Unavailable("gateway not certified")
+                conn.sock.settimeout(4 if read_only else 40)
+            except NETWORK:
+                self.reset()
+                time.sleep(.2)
+                continue
+            try:
+                if atomic:
+                    reply = conn.pipeline([(b"MULTI",), *batch, (b"EXEC",)])[-1]
+                else:
+                    reply = conn.pipeline(batch)[0]
+                self.local.verified = time.monotonic()
+                return reply
+            except NETWORK:
+                self.reset()
+                if not read_only:
+                    logging.warning("upstream lost during %s, outcome unknown; no replay",
+                                    "EXEC" if atomic else batch[0][0].decode())
+                    return OFFLINE
+        return OFFLINE
+
+
 class Client(socketserver.StreamRequestHandler):
+    def finish(self):
+        if isinstance(self.server.gate, Relay):
+            self.server.gate.reset()
+        super().finish()
+
     def handle(self):
         self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         auth = self.server.password
@@ -220,6 +355,9 @@ class Client(socketserver.StreamRequestHandler):
                     reply = OK
                 elif not selected:
                     reply = Error(b"ERR SELECT the configured volume DB first")
+                elif (cmd == b"BREWFS.ROUTE" and self.server.gate.quorum and batch is None
+                      and req[1:] == [self.server.gate.cfg["volume"].encode()]):
+                    reply = self.server.gate.apply([[b"PING"]], False)
                 elif cmd == b"MULTI" and batch is None:
                     batch, remaining = [], LIMIT
                     reply = OK
@@ -231,7 +369,8 @@ class Client(socketserver.StreamRequestHandler):
                     reply = OK
                 elif (cmd in READS or cmd in MUTATIONS
                       or (cmd == b"SCRIPT" and len(req) == 3 and req[1].upper() == b"LOAD"
-                          and batch is None)) and (COMMIT not in req or cmd in (b"EVAL", b"EVALSHA")):
+                          and batch is None)) and FENCE not in req and (
+                              COMMIT not in req or cmd in (b"EVAL", b"EVALSHA")):
                     if batch is None:
                         reply = self.server.gate.apply([req], False)
                     else:
@@ -246,6 +385,9 @@ class Client(socketserver.StreamRequestHandler):
                         return
                     continue
                 self.wfile.write(encode(reply))
+            except LostLeadership:
+                self.server.gate.quorum.stopped.set()
+                return
             except (EOFError, OSError, ValueError):
                 return
 
@@ -254,6 +396,23 @@ class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
     request_queue_size = 128
+    probe_at = 0
+
+    def service_actions(self):
+        # Yield leadership if this host alone has lost its Redis route.
+        # An active request already owns the connection and has its own timeout.
+        q = self.gate.quorum
+        if not q:
+            return
+        if q.stopped.is_set():
+            raise LostLeadership("gateway withdrawn")
+        if time.monotonic() < self.probe_at or not self.gate.lock.acquire(False):
+            return
+        try:
+            self.probe_at = time.monotonic() + 2
+            self.gate.ready()
+        finally:
+            self.gate.lock.release()
 
 
 def main():
@@ -262,6 +421,10 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--init", action="store_true", help="initialize an empty volume once")
     mode.add_argument("--adopt", metavar="RUN_ID", help="enroll a quiescent unmarked volume once")
+    mode.add_argument("--relay", action="store_true",
+                      help="provide a stable client endpoint for a pair of HA gateways")
+    mode.add_argument("--import-witness", action="store_true",
+                      help="offline migration of a settled local witness to etcd")
     args = parser.parse_args()
     cfg = config(args.config)
     os.umask(0o077)
@@ -269,17 +432,41 @@ def main():
     password = secret(cfg, "client")
     if addr[0] != "127.0.0.1" and not password:
         raise ValueError("non-loopback listener requires a client_file")
-    root = Path(cfg["state"])
-    with exclusive(root / "gateway.lock"):
-        gate = Gate(cfg, root / "witness.json", args.init, args.adopt)
-        gate.ready()
-        if args.init or args.adopt:
-            gate.reset()
-            return
+    if args.relay:
         with Server(addr, Client) as service:
-            service.gate = gate
+            service.gate = Relay(cfg, password)
             service.password = password
             service.serve_forever()
+        return
+    if "gateway_relay" in cfg:
+        raise ValueError("relay configuration requires --relay")
+    root = Path(cfg["state"])
+    with exclusive(root / "gateway.lock"):
+        offline = args.init or args.adopt or args.import_witness
+        quorum = Quorum(cfg) if "gateway_ha" in cfg else None
+        try:
+            if quorum:
+                quorum.campaign(once=offline)
+                threading.Thread(target=quorum.maintain, daemon=True).start()
+            gate = Gate(cfg, root / "witness.json", args.init, args.adopt,
+                        quorum, args.import_witness)
+            gate.ready()
+            if offline:
+                gate.reset()
+                if quorum:
+                    quorum.release()
+                return
+            if quorum:
+                quorum.check()
+            with Server(addr, Client) as service:
+                service.gate = gate
+                service.password = password
+                service.serve_forever(poll_interval=.25)
+        except LostLeadership as err:
+            raise SystemExit(str(err)) from err
+        finally:
+            if quorum:
+                quorum.close()
 
 
 if __name__ == "__main__":
