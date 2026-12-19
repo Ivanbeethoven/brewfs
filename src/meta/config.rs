@@ -512,6 +512,10 @@ pub struct CompactConfig {
     pub sync_threshold: usize,
     /// Compaction check interval
     pub interval: Duration,
+    /// Opt-in trash expiry in seconds. Missing or null keeps deleted files indefinitely.
+    pub trash_retention_secs: Option<u64>,
+    /// Explicit opt-in for pre-upgrade records that have no GC version.
+    pub trash_gc_include_legacy: bool,
     /// Maximum chunks to process per run
     pub max_chunks_per_run: usize,
     /// Maximum concurrent compaction tasks (parallelism)
@@ -548,6 +552,8 @@ impl Default for CompactConfig {
             async_threshold: 100,
             sync_threshold: 200,
             interval: Duration::from_secs(600),
+            trash_retention_secs: None,
+            trash_gc_include_legacy: false,
             max_chunks_per_run: 1000,
             max_concurrent_tasks: 4,
             lock_ttl: LockTtlConfig::default(),

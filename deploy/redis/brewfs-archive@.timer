@@ -1,0 +1,11 @@
+[Unit]
+Description=Archive a BrewFS Redis volume every half hour
+
+[Timer]
+OnCalendar=*-*-* *:00,30:00 UTC
+Persistent=true
+RandomizedDelaySec=60
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -2388,6 +2388,15 @@ impl MetaStore for EtcdMetaStore {
 
     #[tracing::instrument(level = "trace", skip(self), fields(parent, name))]
     async fn unlink(&self, parent: i64, name: &str) -> Result<(), MetaError> {
+        self.unlink_checked(parent, name, None).await
+    }
+
+    async fn unlink_checked(
+        &self,
+        parent: i64,
+        name: &str,
+        expected_last_link: Option<i64>,
+    ) -> Result<(), MetaError> {
         #[cfg(feature = "observability")]
         let _observation = crate::observability::metadata_timer(
             crate::observability::MetadataOp::Unlink,
@@ -2420,6 +2429,13 @@ impl MetaStore for EtcdMetaStore {
                         .ok_or(MetaError::NotFound(file_ino))?;
 
                     let current_nlink = entry_info.nlink;
+                    if expected_last_link.is_some_and(|expected| {
+                        expected != file_ino || current_nlink != 1
+                    }) {
+                        return Err(MetaError::NotSupported(
+                            "upload path changed or inode has multiple links".into(),
+                        ));
+                    }
                     let now = Utc::now().timestamp_nanos_opt().unwrap_or(0);
 
                     if current_nlink > 1 {

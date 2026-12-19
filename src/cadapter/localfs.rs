@@ -2,10 +2,16 @@
 //!
 
 #[cfg(unix)]
-use std::os::unix::fs::FileExt;
+fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buf, offset)
+}
 
 #[cfg(windows)]
-use std::os::windows::fs::FileExt;
+fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buf, offset)
+}
 
 use crate::cadapter::client::{ObjectBackend, ObjectByteStream};
 use anyhow::Result;
@@ -246,7 +252,7 @@ impl ObjectBackend for LocalFsBackend {
                     Err(e) => return Err(e.into()),
                 };
                 let mut local = vec![0u8; len];
-                let n = file.read_at(&mut local, offset)?;
+                let n = read_at(&file, &mut local, offset)?;
                 local.truncate(n);
                 Ok(Some(local))
             })
@@ -271,7 +277,7 @@ impl ObjectBackend for LocalFsBackend {
 
             let mut read = 0usize;
             while read < len {
-                let n = file.read_at(&mut buf[read..], offset + read as u64)?;
+                let n = read_at(&file, &mut buf[read..], offset + read as u64)?;
                 if n == 0 {
                     break;
                 }

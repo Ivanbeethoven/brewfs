@@ -652,7 +652,11 @@ pub(crate) async fn independent_stores_racing_same_head_commit_once(
     for outcome in &outcomes {
         match outcome {
             Ok(CommitOutcome::Committed(_)) => {}
-            Err(WriteError::Conflict(_) | WriteError::StaleHeadGuard(_)) => {}
+            // The winner may commit between the loser's head read and inode
+            // read. In that case the order check observes an occupied slot.
+            Err(
+                WriteError::Conflict(_) | WriteError::StaleHeadGuard(_) | WriteError::OutOfOrder(_),
+            ) => {}
             other => panic!("unexpected same-head race outcome: {other:?}"),
         }
     }
@@ -680,10 +684,9 @@ pub(crate) async fn independent_stores_racing_same_head_commit_once(
         .await
         .unwrap()
         .is_some();
-    assert_ne!(
-        left_recorded, right_recorded,
-        "the losing transaction must not leave a partial mutation result"
-    );
+    let left_won = matches!(outcomes[0], Ok(CommitOutcome::Committed(_)));
+    assert_eq!((left_recorded, right_recorded), (left_won, !left_won));
+    assert_eq!(view.data.size, if left_won { 111 } else { 222 });
 }
 
 // ---------------------------------------------------------------------------

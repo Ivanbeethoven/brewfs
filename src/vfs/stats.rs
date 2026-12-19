@@ -3807,6 +3807,7 @@ impl FsStats {
     }
 }
 
+#[cfg(feature = "fuse")]
 impl asyncfuse::raw::RequestObserver for FsStats {
     fn with_request_context(&self, unique: u64, poll: &mut dyn FnMut()) {
         self.request_observation.with_request_context(unique, poll);

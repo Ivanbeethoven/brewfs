@@ -75,6 +75,7 @@ pub trait MetaLayer: Send + Sync {
         Ok(None)
     }
     /// Roots permits may be carried inline through actual enclosing deallocation.
+    #[cfg(feature = "fuse")]
     fn reserve_inline_roots(
         &self,
         _bytes: u64,
@@ -87,6 +88,13 @@ pub trait MetaLayer: Send + Sync {
     fn posix_acl_capability(&self) -> PosixAclCapability {
         PosixAclCapability::Unsupported
     }
+
+    /// Workspace setattr also truncates data in its metadata transaction.
+    /// Flat stores must keep using the separate chunk-tail truncate path.
+    fn atomic_permission_truncate(&self) -> bool {
+        self.posix_acl_capability() == PosixAclCapability::ReadWrite
+    }
+
     /// The FUSE mount is the sole metadata writer under a live exclusive lease.
     /// Only then can Linux's cached ownership authorize a timestamp request
     /// whose original NOW/explicit distinction was lost by writeback.
@@ -133,6 +141,11 @@ pub trait MetaLayer: Send + Sync {
     /// read/write on one workspace), requiring close-to-open validation, bounded
     /// kernel TTLs, and synchronous flush-on-close.
     fn shared_multi_mount(&self) -> bool {
+        false
+    }
+    /// Flat volumes shared by independent mounts need the current EOF on
+    /// path-based opens, including when an earlier reader is still alive.
+    fn revalidate_shared_metadata(&self) -> bool {
         false
     }
 
@@ -375,6 +388,20 @@ pub trait MetaLayer: Send + Sync {
     ) -> Result<(i64, FileAttr), MetaError>;
 
     async fn unlink(&self, parent: i64, name: &str) -> Result<(), MetaError>;
+
+    /// When cancelling, compare the directory entry and last link count in
+    /// the unlink transaction. Never fall back to a separate lookup + unlink.
+    async fn unlink_checked(
+        &self,
+        parent: i64,
+        name: &str,
+        expected_last_link: Option<i64>,
+    ) -> Result<(), MetaError> {
+        if expected_last_link.is_some() {
+            return Err(MetaError::NotSupported("conditional unlink".into()));
+        }
+        self.unlink(parent, name).await
+    }
 
     async fn rename(
         &self,
@@ -623,6 +650,11 @@ pub trait MetaLayer: Send + Sync {
 
     async fn remove_file_metadata(&self, ino: i64) -> Result<(), MetaError>;
 
+    /// Best-effort removal of committed chunk slice lists for a cancelled inode.
+    async fn remove_inode_chunks(&self, _ino: i64, _chunk_ids: &[u64]) -> Result<(), MetaError> {
+        Ok(())
+    }
+
     async fn get_slices(&self, chunk_id: u64) -> Result<Vec<SliceDesc>, MetaError>;
 
     async fn invalidate_chunk_slices(&self, _ino: i64, _chunk_index: u64) -> Result<(), MetaError> {
@@ -632,6 +664,12 @@ pub trait MetaLayer: Send + Sync {
     async fn append_slice(&self, chunk_id: u64, slice: SliceDesc) -> Result<(), MetaError>;
 
     async fn next_id(&self, key: &str) -> Result<i64, MetaError>;
+
+    /// Slice publication already advances EOF atomically. A later
+    /// timestamp refresh must not set the size from this mount's cache.
+    fn write_commits_size(&self) -> bool {
+        false
+    }
 
     fn supports_write_coalescing(&self) -> bool {
         false

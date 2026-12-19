@@ -73,6 +73,22 @@ fn namespace_script(body: &str) -> redis::Script {
 // retained count, delayed (sid, offset, size) triples, new slice IDs,
 // retained (sid, size) pairs, serialized final slices.
 const CHUNK_COMPACT_LUA: &str = r#"
+    -- A trash job owns a detached inode. Its cursor advances in the same
+    -- script as the chunk-to-delayed-slices transfer, including sparse holes.
+    local trash_ino, trash_next
+    if #KEYS == 8 then
+        trash_next = table.remove(ARGV)
+        local expected_job = table.remove(ARGV)
+        trash_ino = table.remove(ARGV)
+        if redis.call('HGET', KEYS[8], trash_ino) ~= expected_job then return -2 end
+        -- Redis scripts do not roll back earlier writes on command failure.
+        -- Validate every mutation before detaching the chunk.
+        if (trash_next == '' and not redis.acl_check_cmd('HDEL', KEYS[8], trash_ino))
+            or (trash_next ~= '' and not redis.acl_check_cmd('HSET', KEYS[8], trash_ino, trash_next))
+            or not redis.acl_check_cmd('DEL', KEYS[1], KEYS[2]) then
+            return redis.error_reply('trash progress update denied')
+        end
+    end
     local expected = tonumber(ARGV[1])
     local new_ver = tonumber(ARGV[2])
     local prefix = ARGV[3]
@@ -166,6 +182,11 @@ const CHUNK_COMPACT_LUA: &str = r#"
             if key_type(ds_key) ~= 'none' then
                 return redis.error_reply('delayed id collision')
             end
+            if trash_ino and (not redis.acl_check_cmd('HSET', ds_key, 'st', 'pending')
+                or not redis.acl_check_cmd('ZADD', KEYS[4], now, first_id + i)
+                or not redis.acl_check_cmd('HDEL', KEYS[7], ARGV[11 + 3 * i])) then
+                return redis.error_reply('trash slice transfer denied')
+            end
         end
     end
 
@@ -217,6 +238,13 @@ const CHUNK_COMPACT_LUA: &str = r#"
         redis.call('ZREM', KEYS[6], slice_id)
     end
 
+    if trash_ino then
+        if trash_next == '' then
+            redis.call('HDEL', KEYS[8], trash_ino)
+        else
+            redis.call('HSET', KEYS[8], trash_ino, trash_next)
+        end
+    end
     return 1
 "#;
 
@@ -276,6 +304,15 @@ const CLEANUP_SESSION_LUA: &str = r#"
         if not expiry or tonumber(expiry) > tonumber(ARGV[3]) then
             return cjson.encode({ok=true})
         end
+    end
+
+    -- With the designated HA gateway, lack of a heartbeat during an
+    -- election is not proof that the owner has ceased writing. Pin the
+    -- session until its last lock is released or it explicitly shuts down.
+    -- Crashed holders require operator confirmation before reclamation.
+    if ARGV[3] ~= '' and redis.call('EXISTS', KEYS[4]) == 1
+        and redis.call('SCARD', locked_key) > 0 then
+        return cjson.encode({ok=true})
     end
 
     -- Collect every inode this session holds locks on
@@ -671,7 +708,9 @@ const WRITE_SLICE_LUA: &str = r#"
         end
         if not valid or type(node) ~= 'table' or type(node.attr) ~= 'table'
             or not valid_integer(node.attr.size, 9007199254740991)
-            or (node.attr.blocks ~= nil and not valid_integer(node.attr.blocks, 9007199254740991))
+            -- serde serializes legacy absent block counts as JSON null.
+            or (node.attr.blocks ~= nil and node.attr.blocks ~= cjson.null
+                and not valid_integer(node.attr.blocks, 9007199254740991))
             or (node.attr.mode ~= nil and not valid_integer(node.attr.mode, 4294967295)) then
             return cjson.encode({ok=false, error='corrupt_node'})
         end
@@ -699,8 +738,6 @@ const WRITE_SLICE_LUA: &str = r#"
         redis.call('ZREM', KEYS[5], ARGV[7])
         redis.call('ZREM', KEYS[6], ARGV[7])
     end
-    redis.call('RPUSH', KEYS[1], ARGV[1])
-    redis.call('INCR', KEYS[2])
     local node_json = redis.call('GET', KEYS[3])
     if not node_json then
         return cjson.encode({ok=false, error="node_not_found"})
@@ -709,6 +746,8 @@ const WRITE_SLICE_LUA: &str = r#"
     if not ok or not node or not node.attr or not node.attr.size then
         return cjson.encode({ok=false, error="corrupt_node"})
     end
+    redis.call('RPUSH', KEYS[1], ARGV[1])
+    redis.call('INCR', KEYS[2])
     local new_size = tonumber(ARGV[2])
     local timestamp = tonumber(ARGV[3])
     local allocated_blocks_delta = tonumber(ARGV[4]) or 0
@@ -946,7 +985,12 @@ const UNLINK_LUA: &str = r#"
         return cjson.encode({ok=false, error="is_directory", ino=child_ino})
     end
 
-    if node.attr.nlink == 1 then
+    local expected = ARGV[9] or ""
+    if expected ~= "" and (expected ~= dentry_ino or node.attr.nlink ~= 1) then
+        return cjson.encode({ok=false, error="upload_changed"})
+    end
+    -- A cancelled upload is being discarded, never publish it as restorable.
+    if expected == "" and node.attr.nlink == 1 then
         stage_trash(dentry_ino, tonumber(parent_ino), name, node_prefix,
             xattr_prefix, trash_xattr_name, deleted_at)
     end
@@ -1030,6 +1074,12 @@ const REMOVE_FILE_METADATA_LUA: &str = r#"
 
     local node_type = key_type(KEYS[1])
     if node_type == 'none' then
+        -- A detached trash job still owns mappings. Only the chunk transfer
+        -- script may remove its cursor, even on repeated metadata cleanup.
+        local marker = redis.call('HGET', KEYS[2], ARGV[1])
+        if marker and string.sub(marker, 1, 3) == 'gc:' then
+            return cjson.encode({ok=true})
+        end
         redis.call('HDEL', KEYS[2], ARGV[1])
         redis.call('DEL', KEYS[3])
         return cjson.encode({ok=true})
@@ -1170,6 +1220,15 @@ const CREATE_ENTRY_LUA: &str = r#"
         return cjson.encode({ok=false, error="already_exists"})
     end
 
+    -- Compare both parent ACLs before publishing the child. The common
+    -- no-ACL case uses just this script and no additional round trip.
+    local parent_acl = redis.call('HGET',KEYS[4],'system.posix_acl_default')
+    local parent_dacl = redis.call('HGET',KEYS[4],'system.brewfs.windacl.v1')
+    if (parent_acl or '') ~= ARGV[9] or (parent_dacl or '') ~= ARGV[10]
+        or parent_acl == '' or parent_dacl == '' then
+        return cjson.encode({ok=false,error="acl_changed"})
+    end
+
     -- Allocate new inode atomically
     local new_ino = redis.call('INCR', counter_key)
 
@@ -1177,6 +1236,7 @@ const CREATE_ENTRY_LUA: &str = r#"
     local final_mode = default_mode
     if bit.band(parent_node.attr.mode, 1024) ~= 0 then
         final_gid = parent_node.attr.gid
+        if kind == 'Dir' then final_mode = bit.bor(final_mode,1024) end
     end
 
     -- Determine nlink based on kind
@@ -1192,6 +1252,7 @@ const CREATE_ENTRY_LUA: &str = r#"
         name = name,
         kind = kind,
         attr = {
+            blocks = 0,
             size = 0,
             mode = final_mode,
             uid = uid,
@@ -1207,6 +1268,10 @@ const CREATE_ENTRY_LUA: &str = r#"
 
     -- Save new node
     redis.call('SET', 'i' .. new_ino, cjson.encode(new_node))
+    local child_x = 'x' .. new_ino
+    if ARGV[11] ~= '' then redis.call('HSET',child_x,'system.posix_acl_access',ARGV[11]) end
+    if kind == 'Dir' and parent_acl then redis.call('HSET',child_x,'system.posix_acl_default',parent_acl) end
+    if ARGV[12] ~= '' then redis.call('HSET',child_x,'system.brewfs.windacl.v1',ARGV[12]) end
 
     -- Add directory entry
     redis.call('HSET', parent_dir_key, name, new_ino)
@@ -1227,7 +1292,7 @@ const CREATE_ENTRY_LUA: &str = r#"
     parent_node.attr.ctime = timestamp
     redis.call('SET', parent_node_key, cjson.encode(parent_node))
 
-    return cjson.encode({ok=true, ino=new_ino, gid=final_gid})
+    return cjson.encode({ok=true, ino=new_ino, gid=final_gid, mode=final_mode})
 "#;
 
 // Lua script for atomically renaming file or directory with POSIX overwrite semantics.
@@ -1797,6 +1862,26 @@ const SET_XATTR_LUA: &str = r#"
         return cjson.encode({ok=false, error='corrupt_xattr'})
     end
 
+    -- Optional CAS for a read/modify/write operation spanning multiple mounts.
+    -- Keep binary xattr values out of the JSON codec.
+    if ARGV[6] then
+        if node.deleted or node.attr.nlink == 0 then
+            return cjson.encode({ok=false, error='node_not_found'})
+        end
+        local old = redis.call('HGET', KEYS[2], ARGV[1])
+        -- The optional Win32 link follows the flags byte. Never convert a
+        -- nonempty or shared file, a populated directory or a volume root.
+        if ARGV[1] == 'system.brewfs.winattrs' and string.len(ARGV[2])>1 and (not old or string.len(old)<=1) then
+            if KEYS[1] == 'i1' or redis.call('HEXISTS',KEYS[2],'system.brewfs.streams.v1') == 1
+               or not ((node.kind=='File' and node.attr.size==0 and node.attr.nlink==1)
+                    or (node.kind=='Dir' and redis.call('HLEN', KEYS[3])==0)) then
+                return cjson.encode({ok=false,error='not_empty'})
+            end
+        end
+        if (ARGV[6] == 'absent' and old) or (ARGV[6] == 'present' and old ~= ARGV[7]) then
+            return cjson.encode({ok=false, error='changed'})
+        end
+    end
     local exists = redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1
     local create_only = ARGV[3] == '1'
     local replace_only = ARGV[4] == '1'
@@ -1820,7 +1905,11 @@ const SET_XATTR_LUA: &str = r#"
     if replacements ~= 1 then
         return cjson.encode({ok=false, error='corrupt_node'})
     end
-    redis.call('HSET', KEYS[2], ARGV[1], ARGV[2])
+    if ARGV[8] == 'delete' then
+        redis.call('HDEL', KEYS[2], ARGV[1])
+    else
+        redis.call('HSET', KEYS[2], ARGV[1], ARGV[2])
+    end
     redis.call('SET', KEYS[1], updated_node)
     return cjson.encode({ok=true})
 "#;
@@ -1926,6 +2015,8 @@ struct LuaResponse {
     error: Option<String>,
     #[serde(default)]
     gid: Option<u32>,
+    #[serde(default)]
+    mode: Option<u32>,
     #[serde(default)]
     attr: Option<serde_json::Value>,
     #[serde(default)]
@@ -2334,6 +2425,10 @@ impl RedisMetaStore {
             return Ok(cached);
         }
 
+        self.fetch_node(ino).await
+    }
+
+    async fn fetch_node(&self, ino: i64) -> Result<Option<StoredNode>, MetaError> {
         let mut conn = self.conn.clone();
         let data: Option<Vec<u8>> = conn.get(self.node_key(ino)).await.map_err(redis_err)?;
         let result = if let Some(bytes) = data {
@@ -2474,7 +2569,7 @@ impl RedisMetaStore {
         } else {
             kind.mode_type_bits() | 0o644
         };
-        self.create_entry_with_attrs(parent, name, kind, default_mode, 0, 0, 0)
+        self.create_entry_with_attrs(parent, name, kind, default_mode, 0, 0, 0, 0)
             .await
     }
 
@@ -2488,6 +2583,7 @@ impl RedisMetaStore {
         uid: u32,
         gid: u32,
         rdev: u32,
+        umask: u32,
     ) -> Result<CreateEntryResult, MetaError> {
         let parent_dir_key = self.dir_key(parent);
         let parent_node_key = self.node_key(parent);
@@ -2502,83 +2598,119 @@ impl RedisMetaStore {
             FileType::CharDevice => "CharDevice",
             FileType::BlockDevice => "BlockDevice",
         };
-        let mode = kind.mode_type_bits() | (mode & 0o7777);
+        let requested = kind.mode_type_bits() | (mode & 0o7777);
         let now = current_time();
 
         let script = redis::Script::new(CREATE_ENTRY_LUA);
-        let result: String = script
-            .key(&parent_dir_key) // KEYS[1]
-            .key(&parent_node_key) // KEYS[2]
-            .key(counter_key) // KEYS[3]
-            .arg(&name) // ARGV[1]
-            .arg(kind_str) // ARGV[2]
-            .arg(now) // ARGV[3]
-            .arg(parent) // ARGV[4]
-            .arg(mode) // ARGV[5]
-            .arg(uid) // ARGV[6]
-            .arg(gid) // ARGV[7]
-            .arg(rdev) // ARGV[8]
-            .invoke_async(&mut self.conn.clone())
-            .await
-            .map_err(redis_err)?;
-
-        let response: LuaResponse = serde_json::from_str(&result)
-            .map_err(|e| MetaError::Internal(format!("Lua response parse error: {e}")))?;
-
-        match response.error.as_deref() {
-            Some("parent_not_found") => Err(MetaError::ParentNotFound(parent)),
-            Some("parent_not_directory") => Err(MetaError::NotDirectory(parent)),
-            Some("already_exists") => Err(MetaError::AlreadyExists { parent, name }),
-            Some("corrupt_node") => Err(MetaError::Internal("corrupt parent node".into())),
-            Some(other) => Err(MetaError::Internal(format!("Lua error: {other}"))),
-            None if response.ok => {
-                let new_ino = response
-                    .ino
-                    .ok_or_else(|| MetaError::Internal("missing ino in response".into()))?;
-                let final_gid = response
-                    .gid
-                    .ok_or_else(|| MetaError::Internal("missing gid in create response".into()))?;
-
-                let nlink = if kind == FileType::Dir { 2 } else { 1 };
-                let node_kind = NodeKind::from(kind);
-                let new_node = StoredNode {
-                    ino: new_ino,
-                    parent,
-                    name,
-                    kind: node_kind,
-                    attr: StoredAttr {
-                        size: 0,
-                        blocks: Some(0),
-                        mode,
-                        rdev,
-                        uid,
-                        gid: final_gid,
-                        atime: now,
-                        mtime: now,
-                        ctime: now,
-                        nlink,
-                    },
-                    symlink_target: None,
-                    deleted: false,
-                };
-
-                if let Some(Some(mut parent_node)) = self.node_cache.get(&parent).await {
-                    if kind == FileType::Dir {
-                        parent_node.attr.nlink = parent_node.attr.nlink.saturating_add(1);
+        let mut parent_acl: Option<Vec<u8>> = None;
+        let mut parent_dacl: Option<Vec<u8>> = None;
+        for _ in 0..32 {
+            let mut mode = requested & !(umask & 0o777);
+            let mut access = Vec::new();
+            let mut inherited = Vec::new();
+            if kind != FileType::Symlink {
+                if let Some(bytes) = &parent_acl {
+                    let acl = acl::decode(bytes)?.inherited_access(requested);
+                    mode = (requested & !0o777) | acl.mode_bits();
+                    if acl.is_extended() {
+                        access = acl.encode();
                     }
-                    parent_node.attr.mtime = now;
-                    parent_node.attr.ctime = now;
-                    self.node_cache.insert(parent, Some(parent_node)).await;
                 }
-                let attr = new_node.as_file_attr();
-                self.node_cache.insert(new_ino, Some(new_node)).await;
-                Ok(CreateEntryResult {
-                    ino: new_ino,
-                    attr: Some(attr),
-                })
+                if let Some(bytes) = &parent_dacl {
+                    inherited = crate::meta::windacl::inherit(bytes, kind == FileType::Dir)?
+                        .unwrap_or_default();
+                }
             }
-            None => Err(MetaError::Internal("unexpected Lua response".into())),
+            let result: String = script
+                .key(&parent_dir_key) // KEYS[1]
+                .key(&parent_node_key) // KEYS[2]
+                .key(counter_key) // KEYS[3]
+                .key(self.xattr_key(parent))
+                .arg(&name) // ARGV[1]
+                .arg(kind_str) // ARGV[2]
+                .arg(now) // ARGV[3]
+                .arg(parent) // ARGV[4]
+                .arg(mode) // ARGV[5]
+                .arg(uid) // ARGV[6]
+                .arg(gid) // ARGV[7]
+                .arg(rdev) // ARGV[8]
+                .arg(parent_acl.as_deref().unwrap_or_default())
+                .arg(parent_dacl.as_deref().unwrap_or_default())
+                .arg(access)
+                .arg(inherited)
+                .invoke_async(&mut self.conn.clone())
+                .await
+                .map_err(redis_err)?;
+
+            let response: LuaResponse = serde_json::from_str(&result)
+                .map_err(|e| MetaError::Internal(format!("Lua response parse error: {e}")))?;
+
+            if response.error.as_deref() == Some("acl_changed") {
+                (parent_acl, parent_dacl) = redis::cmd("HMGET")
+                    .arg(self.xattr_key(parent))
+                    .arg(acl::DEFAULT)
+                    .arg(crate::meta::windacl::XATTR)
+                    .query_async(&mut self.conn.clone())
+                    .await
+                    .map_err(redis_err)?;
+                continue;
+            }
+            return match response.error.as_deref() {
+                Some("parent_not_found") => Err(MetaError::ParentNotFound(parent)),
+                Some("parent_not_directory") => Err(MetaError::NotDirectory(parent)),
+                Some("already_exists") => Err(MetaError::AlreadyExists { parent, name }),
+                Some("corrupt_node") => Err(MetaError::Internal("corrupt parent node".into())),
+                Some(other) => Err(MetaError::Internal(format!("Lua error: {other}"))),
+                None if response.ok => {
+                    let new_ino = response
+                        .ino
+                        .ok_or_else(|| MetaError::Internal("missing ino in response".into()))?;
+                    let final_gid = response.gid.ok_or_else(|| {
+                        MetaError::Internal("missing gid in create response".into())
+                    })?;
+
+                    let nlink = if kind == FileType::Dir { 2 } else { 1 };
+                    let node_kind = NodeKind::from(kind);
+                    let new_node = StoredNode {
+                        ino: new_ino,
+                        parent,
+                        name,
+                        kind: node_kind,
+                        attr: StoredAttr {
+                            size: 0,
+                            blocks: Some(0),
+                            mode: response.mode.unwrap_or(mode),
+                            rdev,
+                            uid,
+                            gid: final_gid,
+                            atime: now,
+                            mtime: now,
+                            ctime: now,
+                            nlink,
+                        },
+                        symlink_target: None,
+                        deleted: false,
+                    };
+
+                    if let Some(Some(mut parent_node)) = self.node_cache.get(&parent).await {
+                        if kind == FileType::Dir {
+                            parent_node.attr.nlink = parent_node.attr.nlink.saturating_add(1);
+                        }
+                        parent_node.attr.mtime = now;
+                        parent_node.attr.ctime = now;
+                        self.node_cache.insert(parent, Some(parent_node)).await;
+                    }
+                    let attr = new_node.as_file_attr();
+                    self.node_cache.insert(new_ino, Some(new_node)).await;
+                    Ok(CreateEntryResult {
+                        ino: new_ino,
+                        attr: Some(attr),
+                    })
+                }
+                None => Err(MetaError::Internal("unexpected Lua response".into())),
+            };
         }
+        Err(MetaError::MaxRetriesExceeded)
     }
     async fn alloc_id(&self, key: &str) -> Result<i64, MetaError> {
         let mut conn = self.conn.clone();
@@ -2655,6 +2787,15 @@ impl RedisMetaStore {
         chunk_id: u64,
         cutoff_offset: u64,
     ) -> Result<(), MetaError> {
+        self.rewrite_slices(chunk_id, cutoff_offset, None).await
+    }
+
+    async fn rewrite_slices(
+        &self,
+        chunk_id: u64,
+        cutoff_offset: u64,
+        trash: Option<(i64, &str, &str)>,
+    ) -> Result<(), MetaError> {
         let chunk_key = self.chunk_key(chunk_id);
         let version_key = self.chunk_version_key(chunk_id);
         let script = redis::Script::new(CHUNK_COMPACT_LUA);
@@ -2680,6 +2821,9 @@ impl RedisMetaStore {
             let mut slices = Vec::with_capacity(raw.len());
             for entry in &raw {
                 let desc: SliceDesc = crate::meta::serialization::deserialize_meta(entry)?;
+                if trash.is_some() && desc.chunk_id != chunk_id {
+                    return Err(MetaError::Internal("trash slice owner mismatch".into()));
+                }
                 slices.push(desc);
             }
             let removed: Vec<_> = slices
@@ -2707,10 +2851,15 @@ impl RedisMetaStore {
 
             // Sparse tail chunks have no mapping to invalidate. Do not create
             // a version key for every hole visited by a large truncate.
-            let new_version = current_version + i64::from(!raw.is_empty());
+            let new_version = if trash.is_some() {
+                0
+            } else {
+                current_version + i64::from(!raw.is_empty())
+            };
 
             // Atomic CAS via Lua: replace list iff version still matches.
-            let ok: i32 = script
+            let mut invocation = script.prepare_invoke();
+            invocation
                 .key(&chunk_key)
                 .key(&version_key)
                 .key(DELAYED_COUNTER_KEY)
@@ -2722,7 +2871,11 @@ impl RedisMetaStore {
                 .arg(new_version)
                 .arg(DELAYED_KEY_PREFIX)
                 .arg(chunk_id)
-                .arg(Utc::now().timestamp())
+                .arg(if trash.is_some() {
+                    0
+                } else {
+                    Utc::now().timestamp()
+                })
                 .arg(delayed_args.len() / 3)
                 .arg(UNCOMMITTED_KEY_PREFIX)
                 .arg(0)
@@ -2735,12 +2888,19 @@ impl RedisMetaStore {
                         .iter()
                         .map(crate::meta::serialization::serialize_meta)
                         .collect::<Result<Vec<_>, _>>()?,
-                )
+                );
+            if let Some((ino, expected, next)) = trash {
+                invocation
+                    .key(DELETED_SET_KEY)
+                    .arg(ino)
+                    .arg(expected)
+                    .arg(next);
+            }
+            let ok: i32 = invocation
                 .invoke_async(&mut conn)
                 .await
                 .map_err(redis_err)?;
-
-            if ok == 1 {
+            if ok == 1 || (ok == -2 && trash.is_some()) {
                 return Ok(());
             }
         }
@@ -2764,6 +2924,7 @@ impl RedisMetaStore {
             .key(&locked_key)
             .key(ALL_SESSIONS_KEY)
             .key(SESSION_INFOS_KEY)
+            .key("__brewfs:ha:commit")
             .arg(&sid_str)
             .arg(&plock_prefix)
             .arg(
@@ -2785,6 +2946,64 @@ impl RedisMetaStore {
                 "cleanup_session Lua script failed".into()
             })))
         }
+    }
+
+    fn node_cas() -> redis::Script {
+        redis::Script::new(
+            r#"
+            if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+            redis.call('SET', KEYS[1], ARGV[2])
+            return 1
+        "#,
+        )
+    }
+
+    async fn update_size(
+        &self,
+        ino: i64,
+        size: u64,
+        chunk_size: Option<u64>,
+    ) -> Result<(), MetaError> {
+        // A different mount may have extended this file since our last lookup.
+        // A stale length can turn a shrink into a grow and leave its tail live.
+        let key = self.node_key(ino);
+        let mut conn = self.conn.clone();
+        let cas = Self::node_cas();
+        for _ in 0..32 {
+            let raw: Option<Vec<u8>> = conn.get(&key).await.map_err(redis_err)?;
+            let raw = raw.ok_or(MetaError::NotFound(ino))?;
+            let mut node: StoredNode =
+                serde_json::from_slice(&raw).map_err(|e| MetaError::Internal(e.to_string()))?;
+            let old_size = node.attr.size;
+            if size < old_size
+                && let Some(chunk_size) = chunk_size
+            {
+                self.prune_slices_for_truncate(ino, size, old_size, chunk_size)
+                    .await?;
+            }
+            node.attr.resize(size);
+            let now = current_time();
+            node.attr.mtime = now;
+            node.attr.ctime = now;
+            let data = serde_json::to_vec(&node).map_err(|e| MetaError::Internal(e.to_string()))?;
+            let changed: bool = cas
+                .key(&key)
+                .arg(&raw)
+                .arg(data)
+                .invoke_async(&mut conn)
+                .await
+                .map_err(redis_err)?;
+            self.node_cache.invalidate(&ino).await;
+            if changed {
+                return Ok(());
+            }
+            // Re-read before retrying to preserve a concurrent rename, unlink
+            // or attribute change and re-plan if a peer extended the file.
+            tokio::task::yield_now().await;
+        }
+        Err(MetaError::Internal(
+            "concurrent Redis size updates exceeded retry limit".into(),
+        ))
     }
 
     async fn prune_slices_for_truncate(
@@ -2881,6 +3100,16 @@ impl RedisMetaStore {
 
 #[async_trait]
 impl MetaStore for RedisMetaStore {
+    /// Slice publication already advances EOF atomically. A later
+    /// timestamp refresh must not set the size from this mount's cache.
+    fn write_commits_size(&self) -> bool {
+        true
+    }
+
+    fn validates_rename_inputs(&self) -> bool {
+        true
+    }
+
     fn supports_write_coalescing(&self) -> bool {
         true
     }
@@ -2942,13 +3171,8 @@ impl MetaStore for RedisMetaStore {
                 .arg(chunk.to_string())
                 .arg(len.to_string());
         }
-        let result: i64 = invocation
-            .invoke_async(&mut self.conn.clone())
-            .await
-            .map_err(redis_err)?;
-        if result != 1 {
-            return Err(MetaError::Internal("coalesced group collision".into()));
-        }
+        register_with_reconnect(|| async { invocation.invoke_async(&mut self.conn.clone()).await })
+            .await?;
         Ok(())
     }
 
@@ -3050,8 +3274,8 @@ impl MetaStore for RedisMetaStore {
             crate::observability::MetadataOp::SetXattr,
             self.name(),
         );
-        let create_only = flags & (libc::XATTR_CREATE as u32) != 0;
-        let replace_only = flags & (libc::XATTR_REPLACE as u32) != 0;
+        let create_only = flags & (crate::meta::XATTR_CREATE as u32) != 0;
+        let replace_only = flags & (crate::meta::XATTR_REPLACE as u32) != 0;
         let result: String = redis::Script::new(SET_XATTR_LUA)
             .key(self.node_key(inode))
             .key(self.xattr_key(inode))
@@ -3087,6 +3311,92 @@ impl MetaStore for RedisMetaStore {
                 Ok(())
             }
             None => Err(MetaError::Internal("unexpected Lua response".into())),
+        }
+    }
+
+    async fn get_xattr_batch(
+        &self,
+        inodes: &[i64],
+        name: &str,
+    ) -> Result<Vec<Option<Vec<u8>>>, MetaError> {
+        let mut out = Vec::with_capacity(inodes.len());
+        let mut conn = self.conn.clone();
+        for batch in inodes.chunks(512) {
+            let mut pipe = redis::pipe();
+            for &ino in batch {
+                pipe.cmd("HGET").arg(self.xattr_key(ino)).arg(name);
+            }
+            let values: Vec<Option<Vec<u8>>> =
+                pipe.query_async(&mut conn).await.map_err(redis_err)?;
+            out.extend(values);
+        }
+        Ok(out)
+    }
+
+    fn supports_posix_acl(&self) -> bool {
+        true
+    }
+
+    async fn permission_snapshot(
+        &self,
+        ino: i64,
+    ) -> Result<Option<crate::meta::layer::InodePermissions>, MetaError> {
+        self.acl_snapshot(ino).await
+    }
+
+    async fn store_posix_acl(
+        &self,
+        ino: i64,
+        name: &str,
+        value: Option<&[u8]>,
+        flags: u32,
+        uid: u32,
+        groups: &[u32],
+    ) -> Result<(), MetaError> {
+        self.update_acl(ino, name, value, flags, uid, groups).await
+    }
+
+    fn supports_xattr_cas(&self) -> bool {
+        true
+    }
+
+    async fn compare_exchange_xattr(
+        &self,
+        ino: i64,
+        name: &str,
+        expected: Option<&[u8]>,
+        new: Option<&[u8]>,
+    ) -> Result<bool, MetaError> {
+        let result: String = redis::Script::new(SET_XATTR_LUA)
+            .key(self.node_key(ino))
+            .key(self.xattr_key(ino))
+            .key(self.dir_key(ino))
+            .arg(name)
+            .arg(new.unwrap_or_default())
+            .arg(0)
+            .arg(0)
+            .arg(current_time())
+            .arg(if expected.is_some() {
+                "present"
+            } else {
+                "absent"
+            })
+            .arg(expected.unwrap_or_default())
+            .arg(if new.is_some() { "set" } else { "delete" })
+            .invoke_async(&mut self.conn.clone())
+            .await
+            .map_err(redis_err)?;
+        let response: LuaResponse =
+            serde_json::from_str(&result).map_err(|e| MetaError::Internal(e.to_string()))?;
+        match response.error.as_deref() {
+            Some("changed") => Ok(false),
+            Some("not_empty") => Err(MetaError::Io(std::io::ErrorKind::InvalidInput.into())),
+            Some("node_not_found") => Err(MetaError::NotFound(ino)),
+            None if response.ok => {
+                self.invalidate_nodes(&[ino]).await;
+                Ok(true)
+            }
+            error => Err(MetaError::Internal(format!("xattr CAS failed: {error:?}"))),
         }
     }
 
@@ -3189,6 +3499,10 @@ impl MetaStore for RedisMetaStore {
             self.name(),
         );
         Ok(self.get_node(ino).await?.map(|n| n.as_file_attr()))
+    }
+
+    async fn stat_uncached(&self, ino: i64) -> Result<Option<FileAttr>, MetaError> {
+        Ok(self.fetch_node(ino).await?.map(|n| n.as_file_attr()))
     }
 
     /// Batch stat implementation using Redis MGET for optimal performance
@@ -3523,7 +3837,7 @@ impl MetaStore for RedisMetaStore {
         }
 
         Ok(self
-            .create_entry_with_attrs(parent, name, kind, mode, uid, gid, rdev)
+            .create_entry_with_attrs(parent, name, kind, mode, uid, gid, rdev, 0)
             .await?
             .ino)
     }
@@ -3551,7 +3865,25 @@ impl MetaStore for RedisMetaStore {
             )));
         }
 
-        self.create_entry_with_attrs(parent, name, kind, mode, uid, gid, rdev)
+        self.create_entry_with_attrs(parent, name, kind, mode, uid, gid, rdev, 0)
+            .await
+    }
+
+    async fn create_node_with_umask(
+        &self,
+        parent: i64,
+        name: String,
+        kind: FileType,
+        mode: u32,
+        umask: u32,
+        uid: u32,
+        gid: u32,
+        rdev: u32,
+    ) -> Result<CreateEntryResult, MetaError> {
+        if kind.is_symlink() {
+            return Err(MetaError::NotSupported("use symlink".into()));
+        }
+        self.create_entry_with_attrs(parent, name, kind, mode, uid, gid, rdev, umask)
             .await
     }
 
@@ -3685,6 +4017,15 @@ impl MetaStore for RedisMetaStore {
 
     #[tracing::instrument(level = "trace", skip(self), fields(parent, name))]
     async fn unlink(&self, parent: i64, name: &str) -> Result<(), MetaError> {
+        self.unlink_checked(parent, name, None).await
+    }
+
+    async fn unlink_checked(
+        &self,
+        parent: i64,
+        name: &str,
+        expected_last_link: Option<i64>,
+    ) -> Result<(), MetaError> {
         #[cfg(feature = "observability")]
         let _observation = crate::observability::metadata_timer(
             crate::observability::MetadataOp::Unlink,
@@ -3708,6 +4049,11 @@ impl MetaStore for RedisMetaStore {
             .arg(XATTR_KEY_PREFIX)
             .arg(CONTROL_TRASH_XATTR_NAME)
             .arg(Utc::now().to_rfc3339())
+            .arg(
+                expected_last_link
+                    .map(|ino| ino.to_string())
+                    .unwrap_or_default(),
+            )
             .invoke_async(&mut self.conn.clone())
             .await
             .map_err(redis_err)?;
@@ -3718,6 +4064,9 @@ impl MetaStore for RedisMetaStore {
         match response.error.as_deref() {
             Some("not_found") => Err(MetaError::NotFound(parent)),
             Some("node_not_found") => Err(MetaError::NotFound(response.ino.unwrap_or(parent))),
+            Some("upload_changed") => Err(MetaError::NotSupported(
+                "upload path changed or inode has multiple links".into(),
+            )),
             Some("is_directory") => Err(MetaError::NotSupported(format!(
                 "{} is not unlinkable",
                 response.ino.unwrap_or(parent)
@@ -4023,76 +4372,118 @@ impl MetaStore for RedisMetaStore {
             crate::observability::MetadataOp::SetAttr,
             self.name(),
         );
-        let mut node = self.get_node(ino).await?.ok_or(MetaError::NotFound(ino))?;
-        let mut ctime_update = false;
-        let now = current_time();
+        // Another client can append, rename or unlink between GET and SET.
+        // Compare the original bytes (including exact timestamps), then
+        // reapply just the requested fields on conflict. A missing inode
+        // must never be recreated from the local cache.
+        let key = self.node_key(ino);
+        let mut conn = self.conn.clone();
+        let cas = Self::node_cas();
+        for _ in 0..32 {
+            let raw: Option<Vec<u8>> = conn.get(&key).await.map_err(redis_err)?;
+            let raw = raw.ok_or(MetaError::NotFound(ino))?;
+            let mut node: StoredNode =
+                serde_json::from_slice(&raw).map_err(|e| MetaError::Internal(e.to_string()))?;
+            let mut ctime_update = false;
+            let now = current_time();
 
-        if let Some(mode) = req.mode {
-            let kind_bits = node.attr.mode & 0o170000;
-            node.attr.mode = kind_bits | (mode & 0o7777);
-            ctime_update = true;
-        }
-
-        if let Some(uid) = req.uid {
-            node.attr.uid = uid;
-            ctime_update = true;
-        }
-        if let Some(gid) = req.gid {
-            node.attr.gid = gid;
-            ctime_update = true;
-        }
-
-        if flags.contains(SetAttrFlags::CLEAR_SUID) {
-            node.attr.mode &= !0o4000;
-            ctime_update = true;
-        }
-        if flags.contains(SetAttrFlags::CLEAR_SGID) {
-            node.attr.mode &= !0o2000;
-            ctime_update = true;
-        }
-
-        if let Some(size) = req.size {
-            if node.kind != NodeKind::File {
-                return Err(MetaError::NotSupported(
-                    "truncate flag only supported for regular files".into(),
-                ));
+            if let Some(mode) = req.mode {
+                let kind_bits = node.attr.mode & 0o170000;
+                node.attr.mode = kind_bits | (mode & 0o7777);
+                ctime_update = true;
             }
-            let old_size = node.attr.size;
-            if node.attr.size != size {
-                node.attr.size = size;
-                if size < old_size {
-                    node.attr.clamp_blocks_to_size();
+
+            if let Some(uid) = req.uid {
+                node.attr.uid = uid;
+                ctime_update = true;
+            }
+            if let Some(gid) = req.gid {
+                node.attr.gid = gid;
+                ctime_update = true;
+            }
+
+            if flags.contains(SetAttrFlags::CLEAR_SUID) {
+                node.attr.mode &= !0o4000;
+                ctime_update = true;
+            }
+            if flags.contains(SetAttrFlags::CLEAR_SGID) {
+                node.attr.mode &= !0o2000;
+                ctime_update = true;
+            }
+
+            if let Some(size) = req.size {
+                if node.kind != NodeKind::File {
+                    return Err(MetaError::NotSupported(
+                        "truncate flag only supported for regular files".into(),
+                    ));
                 }
-                node.attr.mtime = now;
+                if node.attr.size != size {
+                    node.attr.resize(size);
+                    node.attr.mtime = now;
+                }
+                ctime_update = true;
             }
-            ctime_update = true;
-        }
 
-        if flags.contains(SetAttrFlags::SET_ATIME_NOW) {
-            node.attr.atime = now;
-            ctime_update = true;
-        } else if let Some(atime) = req.atime {
-            node.attr.atime = atime;
-            ctime_update = true;
-        }
+            if flags.contains(SetAttrFlags::SET_ATIME_NOW) {
+                node.attr.atime = now;
+                ctime_update = true;
+            } else if let Some(atime) = req.atime {
+                node.attr.atime = atime;
+                ctime_update = true;
+            }
 
-        if flags.contains(SetAttrFlags::SET_MTIME_NOW) {
-            node.attr.mtime = now;
-            ctime_update = true;
-        } else if let Some(mtime) = req.mtime {
-            node.attr.mtime = mtime;
-            ctime_update = true;
-        }
+            if flags.contains(SetAttrFlags::SET_MTIME_NOW) {
+                node.attr.mtime = now;
+                ctime_update = true;
+            } else if let Some(mtime) = req.mtime {
+                node.attr.mtime = mtime;
+                ctime_update = true;
+            }
 
-        if let Some(ctime) = req.ctime {
-            node.attr.ctime = ctime;
-        } else if ctime_update {
-            node.attr.ctime = now;
-        }
+            if let Some(ctime) = req.ctime {
+                node.attr.ctime = ctime;
+            } else if ctime_update {
+                node.attr.ctime = now;
+            }
 
-        self.node_cache.invalidate(&ino).await;
-        self.save_node(&node).await?;
-        Ok(node.attr.to_file_attr(node.ino, node.kind.into()))
+            let changed: bool = if req.mode.is_some() {
+                let old: Option<Vec<u8>> = conn
+                    .hget(self.xattr_key(ino), acl::ACCESS)
+                    .await
+                    .map_err(redis_err)?;
+                let next = old
+                    .as_deref()
+                    .map(acl::decode)
+                    .transpose()?
+                    .map(|acl| acl.chmod(node.attr.mode).encode());
+                self.cas_acl(
+                    ino,
+                    &raw,
+                    &node,
+                    acl::ACCESS,
+                    old.as_deref(),
+                    next.as_deref(),
+                )
+                .await?
+            } else {
+                let data =
+                    serde_json::to_vec(&node).map_err(|e| MetaError::Internal(e.to_string()))?;
+                cas.key(&key)
+                    .arg(&raw)
+                    .arg(data)
+                    .invoke_async(&mut conn)
+                    .await
+                    .map_err(redis_err)?
+            };
+            if changed {
+                self.node_cache.invalidate(&ino).await;
+                return Ok(node.as_file_attr());
+            }
+            tokio::task::yield_now().await;
+        }
+        Err(MetaError::Internal(
+            "concurrent Redis inode updates exceeded retry limit".into(),
+        ))
     }
 
     #[tracing::instrument(level = "trace", skip(self), fields(ino, size))]
@@ -4102,16 +4493,7 @@ impl MetaStore for RedisMetaStore {
             crate::observability::MetadataOp::SetFileSize,
             self.name(),
         );
-        let mut node = self.get_node(ino).await?.ok_or(MetaError::NotFound(ino))?;
-        let now = current_time();
-        let old_size = node.attr.size;
-        node.attr.size = size;
-        if size < old_size {
-            node.attr.clamp_blocks_to_size();
-        }
-        node.attr.mtime = now;
-        node.attr.ctime = now;
-        self.save_node(&node).await
+        self.update_size(ino, size, None).await
     }
 
     #[tracing::instrument(level = "trace", skip(self), fields(ino, size))]
@@ -4155,18 +4537,7 @@ impl MetaStore for RedisMetaStore {
             crate::observability::MetadataOp::Truncate,
             self.name(),
         );
-        let mut node = self.get_node(ino).await?.ok_or(MetaError::NotFound(ino))?;
-        let old_size = node.attr.size;
-        let now = current_time();
-        self.prune_slices_for_truncate(ino, size, old_size, chunk_size)
-            .await?;
-        node.attr.size = size;
-        if size < old_size {
-            node.attr.clamp_blocks_to_size();
-        }
-        node.attr.mtime = now;
-        node.attr.ctime = now;
-        self.save_node(&node).await
+        self.update_size(ino, size, Some(chunk_size)).await
     }
 
     #[tracing::instrument(
@@ -4441,6 +4812,124 @@ impl MetaStore for RedisMetaStore {
         Ok(inodes)
     }
 
+    async fn trash_gc_page(
+        &self,
+        cursor: u64,
+        limit: usize,
+    ) -> Result<(u64, Vec<(i64, Option<Vec<u8>>)>), MetaError> {
+        let mut conn = self.conn.clone();
+        let (next, page): (u64, Vec<(i64, String)>) = redis::cmd("HSCAN")
+            .arg(DELETED_SET_KEY)
+            .arg(cursor)
+            .arg("COUNT")
+            .arg(limit)
+            .query_async(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        let mut entries = Vec::new();
+        let mut unclaimed = Vec::new();
+        let mut pipe = redis::pipe();
+        for (ino, marker) in page {
+            if marker.starts_with("gc:") {
+                entries.push((ino, None));
+            } else if marker == "1" {
+                unclaimed.push(ino);
+                pipe.hget(self.xattr_key(ino), CONTROL_TRASH_XATTR_NAME);
+            }
+        }
+        if !unclaimed.is_empty() {
+            let records: Vec<Option<Vec<u8>>> =
+                pipe.query_async(&mut conn).await.map_err(redis_err)?;
+            entries.extend(
+                unclaimed
+                    .into_iter()
+                    .zip(records)
+                    .filter(|(_, raw)| raw.is_some()),
+            );
+        }
+        Ok((next, entries))
+    }
+
+    async fn claim_trash(&self, ino: i64, record: &[u8]) -> Result<bool, MetaError> {
+        // Restore requires both the node and the deletion index entry. Atomically
+        // exchange the node for a durable cursor so even an older restore client
+        // cannot resurrect a file after any block has been queued for deletion.
+        let mut conn = self.conn.clone();
+        let Some(raw): Option<Vec<u8>> = conn.get(self.node_key(ino)).await.map_err(redis_err)?
+        else {
+            return Ok(false);
+        };
+        let node: StoredNode = serde_json::from_slice(&raw)
+            .map_err(|e| MetaError::Internal(format!("trash node: {e}")))?;
+        if node.ino != ino || !node.deleted || node.attr.nlink != 0 {
+            return Ok(false);
+        }
+        let claimed: i32 = namespace_script(
+            r#"
+            if redis.call('GET', KEYS[1]) ~= ARGV[1]
+                or redis.call('HGET', KEYS[2], ARGV[2]) ~= '1'
+                or redis.call('HGET', KEYS[3], ARGV[3]) ~= ARGV[4] then return 0 end
+            stage('HSET', KEYS[2], ARGV[2], ARGV[5])
+            stage('DEL', KEYS[1], KEYS[3])
+            commit_staged()
+            return 1
+        "#,
+        )
+        .key(self.node_key(ino))
+        .key(DELETED_SET_KEY)
+        .key(self.xattr_key(ino))
+        .arg(raw)
+        .arg(ino)
+        .arg(CONTROL_TRASH_XATTR_NAME)
+        .arg(record)
+        .arg(format!("gc:{}:0", node.attr.size))
+        .invoke_async(&mut conn)
+        .await
+        .map_err(redis_err)?;
+        if claimed == 1 {
+            self.invalidate_nodes(&[ino]).await;
+        }
+        Ok(claimed == 1)
+    }
+
+    async fn drain_claimed_trash(&self, ino: i64, chunk_size: u64) -> Result<(), MetaError> {
+        let Some(job): Option<String> = self
+            .conn
+            .clone()
+            .hget(DELETED_SET_KEY, ino)
+            .await
+            .map_err(redis_err)?
+        else {
+            return Ok(());
+        };
+        let Some((bytes, cursor)) = job.strip_prefix("gc:").and_then(|v| v.split_once(':')) else {
+            return Ok(());
+        };
+        let invalid = || MetaError::Internal("invalid trash cursor".into());
+        let size = bytes.parse::<u64>().map_err(|_| invalid())?;
+        let start = cursor.parse::<u64>().map_err(|_| invalid())?;
+        if chunk_size == 0 {
+            return Err(invalid());
+        }
+        let total = size.div_ceil(chunk_size).max(1);
+        if total > CHUNK_ID_BASE || start >= total {
+            return Err(invalid());
+        }
+        // Bound each visit even for a large sparse file. Another GC worker
+        // can safely race this page because each transition checks its cursor.
+        for idx in start..total.min(start + 128) {
+            let chunk_id = crate::vfs::chunk_id_for(ino, idx)?;
+            let expected = format!("gc:{size}:{idx}");
+            let next = if idx + 1 == total {
+                String::new()
+            } else {
+                format!("gc:{size}:{}", idx + 1)
+            };
+            self.rewrite_slices(chunk_id, 0, Some((ino, &expected, &next)))
+                .await?;
+        }
+        Ok(())
+    }
     #[tracing::instrument(level = "trace", skip(self), fields(batch_size, max_age_secs))]
     // GC Phase 1: find aged delayed slices, delete their chunk meta, and mark them for block deletion.
     async fn process_delayed_slices(
@@ -4653,6 +5142,26 @@ impl MetaStore for RedisMetaStore {
             }
             None => Err(MetaError::Internal("unexpected Lua response".into())),
         }
+    }
+
+    /// Delete the chunk slice lists/versions of a cancelled inode so compaction
+    /// cannot resurrect or re-read its slices. Idempotent; other backends rely
+    /// on the trait default (no-op) and their own GC.
+    async fn remove_inode_chunks(&self, _ino: i64, chunk_ids: &[u64]) -> Result<(), MetaError> {
+        if chunk_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.clone();
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        for chunk_id in chunk_ids {
+            pipe.cmd("DEL")
+                .arg(self.chunk_key(*chunk_id))
+                .arg(self.chunk_version_key(*chunk_id))
+                .ignore();
+        }
+        let _: () = pipe.query_async(&mut conn).await.map_err(redis_err)?;
+        Ok(())
     }
 
     #[tracing::instrument(
@@ -6230,10 +6739,11 @@ impl StoredAttr {
         self.blocks.unwrap_or_else(|| self.size.div_ceil(512))
     }
 
-    fn clamp_blocks_to_size(&mut self) {
-        let max_blocks = self.size.div_ceil(512);
-        let blocks = self.blocks_or_compat().min(max_blocks);
-        self.blocks = Some(blocks);
+    fn resize(&mut self, size: u64) {
+        // Use the old length for legacy dense files. Extending EOF creates
+        // a hole and must not allocate the whole newly visible range.
+        self.blocks = Some(self.blocks_or_compat().min(size.div_ceil(512)));
+        self.size = size;
     }
 
     fn to_file_attr(&self, ino: i64, kind: FileType) -> FileAttr {
@@ -6297,9 +6807,32 @@ fn current_time() -> i64 {
     Utc::now().timestamp_nanos_opt().unwrap_or(0)
 }
 
+// This script only creates absent ledger/member keys. A dropped connection
+// before registration may be retried once through ConnectionManager. If the
+// first reply was lost *after* registration, the script reports a collision;
+// never publish data against a reservation with uncertain ownership.
+async fn register_with_reconnect<F, Fut>(mut register: F) -> Result<(), MetaError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = redis::RedisResult<i64>>,
+{
+    let result = match register().await {
+        Err(err) if err.is_connection_dropped() => register().await,
+        result => result,
+    };
+    if result.map_err(redis_err)? != 1 {
+        return Err(MetaError::Internal("coalesced group collision".into()));
+    }
+    Ok(())
+}
+
 fn redis_err(err: redis::RedisError) -> MetaError {
     MetaError::Internal(format!("Redis error: {err}"))
 }
 
+mod acl;
+
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, unix))]
+mod trash_gc_tests;

@@ -1,6 +1,7 @@
 use crate::chunk::store::BlockStore;
 use crate::meta::store::{MetaError, MetaStore};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::time::interval;
@@ -41,6 +42,11 @@ impl BlockGcConfig {
 pub struct BlockStoreGC<M: ?Sized, B> {
     meta_store: Arc<M>,
     block_store: Arc<B>,
+    trash_cursor: AtomicU64,
+    chunk_size: u64,
+    trash_retention_secs: Option<u64>,
+    include_legacy: bool,
+    trash_guard: Arc<dyn Fn(i64) -> bool + Send + Sync>,
 }
 
 impl<M: ?Sized, B> BlockStoreGC<M, B>
@@ -52,9 +58,118 @@ where
         Self {
             meta_store,
             block_store,
+            include_legacy: false,
+            trash_guard: Arc::new(|_| true),
+            trash_cursor: AtomicU64::new(0),
+            chunk_size: crate::chunk::ChunkLayout::default().chunk_size,
+            trash_retention_secs: crate::meta::config::CompactConfig::default()
+                .trash_retention_secs,
         }
     }
 
+    pub fn with_trash_policy(
+        mut self,
+        chunk_size: u64,
+        retention_secs: Option<u64>,
+        include_legacy: bool,
+    ) -> Self {
+        self.chunk_size = chunk_size;
+        self.include_legacy = include_legacy;
+        self.trash_retention_secs = retention_secs;
+        self
+    }
+
+    pub(crate) fn with_trash_guard(
+        mut self,
+        guard: Arc<dyn Fn(i64) -> bool + Send + Sync>,
+    ) -> Self {
+        self.trash_guard = guard;
+        self
+    }
+
+    async fn expire_trash(
+        &self,
+        limit: usize,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), MetaError> {
+        if limit == 0 || self.chunk_size == 0 {
+            return Ok(());
+        }
+        // Protected or young records can fill many pages. Advance over a
+        // bounded number of idle pages without multiplying the delete budget.
+        for _ in 0..4 {
+            if self.expire_trash_page(limit, now).await? {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    /// Stop at the end of a scan or after one page containing cleanup work.
+    async fn expire_trash_page(
+        &self,
+        limit: usize,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, MetaError> {
+        let cursor = self.trash_cursor.load(Ordering::Relaxed);
+        let (next, entries) = self.meta_store.trash_gc_page(cursor, limit).await?;
+        self.trash_cursor.store(next, Ordering::Relaxed);
+        let mut attempted = 0usize;
+        let mut busy = 0usize;
+        for (ino, raw) in entries {
+            // A missing record here denotes a previously claimed, resumable job.
+            if let Some(raw) = raw {
+                let Some(retention) = self.trash_retention_secs else {
+                    continue;
+                };
+                let Ok(record) =
+                    serde_json::from_slice::<crate::meta::trash::ControlTrashMetadata>(&raw)
+                else {
+                    warn!(ino, "invalid trash record, retaining file");
+                    continue;
+                };
+                if !(record.gc_version == 1 || (record.gc_version == 0 && self.include_legacy)) {
+                    continue;
+                }
+                let Ok(deleted_at) = chrono::DateTime::parse_from_rfc3339(&record.deleted_at)
+                else {
+                    warn!(ino, "invalid trash timestamp, retaining file");
+                    continue;
+                };
+                let Ok(age) = now.signed_duration_since(deleted_at).to_std() else {
+                    continue;
+                };
+                if age.as_secs() < retention {
+                    continue;
+                }
+                if !(self.trash_guard)(ino) {
+                    busy += 1;
+                    continue;
+                }
+                attempted += 1;
+                match self.meta_store.claim_trash(ino, &raw).await {
+                    Ok(true) => {}
+                    Ok(false) => continue, // Restore or a newer deletion won.
+                    Err(error) => {
+                        warn!(ino, %error, "could not claim expired trash, will retry");
+                        continue;
+                    }
+                }
+            } else {
+                attempted += 1;
+            }
+            if let Err(error) = self
+                .meta_store
+                .drain_claimed_trash(ino, self.chunk_size)
+                .await
+            {
+                warn!(ino, %error, "could not queue trash slices, will retry");
+            }
+        }
+        debug!(cursor, next, attempted, busy, "trash GC page");
+        Ok(next == 0 || next == cursor || attempted != 0)
+    }
     pub fn start(self, config: BlockGcConfig) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut ticker = interval(config.interval);
@@ -77,8 +192,21 @@ where
     }
 
     pub async fn run_gc_cycle(&self, config: &BlockGcConfig) -> Result<(), GCError> {
+        self.run_gc_cycle_at(config, chrono::Utc::now()).await
+    }
+
+    pub(crate) async fn run_gc_cycle_at(
+        &self,
+        config: &BlockGcConfig,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), GCError> {
         if config.volume_format.as_deref() == Some("native-workspace") {
             return Err(GCError::UnsupportedVolumeFormat);
+        }
+        // Queue retired slices durably first. The existing two-phase collector
+        // handles block deletion, retries and shared coalesced objects.
+        if let Err(error) = self.expire_trash(config.batch_size, now).await {
+            warn!(%error, "trash scan failed; continuing ordinary GC");
         }
         let pending_deletions = self
             .meta_store

@@ -711,6 +711,11 @@ pub trait MetaStore: Send + Sync {
 
     async fn stat(&self, ino: i64) -> Result<Option<FileAttr>, MetaError>;
 
+    /// Read the current inode when a shared mount must bypass store-local caches.
+    async fn stat_uncached(&self, ino: i64) -> Result<Option<FileAttr>, MetaError> {
+        self.stat(ino).await
+    }
+
     async fn lookup(&self, parent: i64, name: &str) -> Result<Option<i64>, MetaError>;
 
     async fn lookup_with_attr(
@@ -766,6 +771,21 @@ pub trait MetaStore: Send + Sync {
         let attr = self.stat(ino).await.ok().flatten();
         Ok(CreateEntryResult { ino, attr })
     }
+    #[allow(clippy::too_many_arguments)]
+    async fn create_node_with_umask(
+        &self,
+        parent: i64,
+        name: String,
+        kind: FileType,
+        mode: u32,
+        umask: u32,
+        uid: u32,
+        gid: u32,
+        rdev: u32,
+    ) -> Result<CreateEntryResult, MetaError> {
+        self.create_node_with_attr(parent, name, kind, mode & !(umask & 0o777), uid, gid, rdev)
+            .await
+    }
 
     async fn rmdir(&self, parent: i64, name: &str) -> Result<(), MetaError>;
 
@@ -816,6 +836,20 @@ pub trait MetaStore: Send + Sync {
     /// same atomic operation that removes the final link.
     async fn unlink(&self, parent: i64, name: &str) -> Result<(), MetaError>;
 
+    /// When cancelling, compare the directory entry and last link count in
+    /// the unlink transaction. Never fall back to a separate lookup + unlink.
+    async fn unlink_checked(
+        &self,
+        parent: i64,
+        name: &str,
+        expected_last_link: Option<i64>,
+    ) -> Result<(), MetaError> {
+        if expected_last_link.is_some() {
+            return Err(MetaError::NotSupported("conditional unlink".into()));
+        }
+        self.unlink(parent, name).await
+    }
+
     async fn rename(
         &self,
         old_parent: i64,
@@ -843,6 +877,12 @@ pub trait MetaStore: Send + Sync {
         self.rename_with_mode(old_parent, old_name, new_parent, new_name, true)
             .await
             .map(|_| ())
+    }
+
+    /// Whether rename checks both the source and the destination parent in
+    /// the same transaction as the namespace mutation.
+    fn validates_rename_inputs(&self) -> bool {
+        false
     }
 
     /// Backend implementation for ordinary and no-replace rename.
@@ -1007,7 +1047,35 @@ pub trait MetaStore: Send + Sync {
     /// Returns all file inodes marked for deletion (for garbage collection)
     async fn get_deleted_files(&self) -> Result<Vec<i64>, MetaError>;
 
+    /// Page of trash xattrs. None is reserved for already claimed cleanup jobs.
+    /// Stores without durable trash timestamps opt out by returning no entries.
+    async fn trash_gc_page(
+        &self,
+        _cursor: u64,
+        _limit: usize,
+    ) -> Result<(u64, Vec<(i64, Option<Vec<u8>>)>), MetaError> {
+        Ok((0, Vec::new()))
+    }
+
+    /// Retire only this exact deletion, atomically excluding concurrent restore.
+    /// Success must leave durable work for every physical slice.
+    async fn claim_trash(&self, _ino: i64, _record: &[u8]) -> Result<bool, MetaError> {
+        Err(MetaError::NotSupported("trash reclamation".into()))
+    }
+
+    /// Move claimed data into delayed deletion. A transactional store may
+    /// already have completed this step inside claim_trash.
+    async fn drain_claimed_trash(&self, _ino: i64, _chunk_size: u64) -> Result<(), MetaError> {
+        Ok(())
+    }
+
     async fn remove_file_metadata(&self, ino: i64) -> Result<(), MetaError>;
+
+    /// Best-effort removal of committed chunk slice lists for a cancelled inode.
+    /// Backends without chunk lists may keep the default no-op.
+    async fn remove_inode_chunks(&self, _ino: i64, _chunk_ids: &[u64]) -> Result<(), MetaError> {
+        Ok(())
+    }
 
     /// Restore a tombstone and consume its trash record atomically. Callers
     /// must not remove the record afterwards: another deletion may own it.
@@ -1361,6 +1429,62 @@ pub trait MetaStore: Send + Sync {
 
     // ---------- Extended attribute & ACL ----------
 
+    /// Read one attribute across a directory page. Missing children can race a listing.
+    async fn get_xattr_batch(
+        &self,
+        inodes: &[i64],
+        name: &str,
+    ) -> Result<Vec<Option<Vec<u8>>>, MetaError> {
+        let mut out = Vec::with_capacity(inodes.len());
+        for &ino in inodes {
+            match self.get_xattr(ino, name).await {
+                Ok(value) => out.push(value),
+                Err(MetaError::NotFound(_)) => out.push(None),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(out)
+    }
+
+    fn supports_posix_acl(&self) -> bool {
+        false
+    }
+
+    async fn permission_snapshot(
+        &self,
+        _ino: i64,
+    ) -> Result<Option<crate::meta::layer::InodePermissions>, MetaError> {
+        Err(MetaError::NotImplemented)
+    }
+
+    async fn store_posix_acl(
+        &self,
+        _ino: i64,
+        _name: &str,
+        _value: Option<&[u8]>,
+        _flags: u32,
+        _uid: u32,
+        _groups: &[u32],
+    ) -> Result<(), MetaError> {
+        Err(MetaError::NotSupported("POSIX ACL".into()))
+    }
+
+    fn supports_xattr_cas(&self) -> bool {
+        false
+    }
+
+    /// Compare and update an attribute on a live inode in one transaction.
+    /// None means absent. A mismatch leaves the value unchanged.
+    async fn compare_exchange_xattr(
+        &self,
+        _ino: i64,
+        _name: &str,
+        _expected: Option<&[u8]>,
+        _new: Option<&[u8]>,
+    ) -> Result<bool, MetaError> {
+        Err(MetaError::NotImplemented)
+    }
+
     async fn set_xattr(
         &self,
         inode: i64,
@@ -1494,6 +1618,12 @@ pub trait MetaStore: Send + Sync {
     ) -> Result<i64, MetaError> {
         let _ = (slice_id, chunk_id, size, operation);
         Err(MetaError::NotImplemented)
+    }
+
+    /// Slice publication already advances EOF atomically. A later
+    /// timestamp refresh must not set the size from this mount's cache.
+    fn write_commits_size(&self) -> bool {
+        false
     }
 
     /// Shared objects need durable member retirement and publication fencing.

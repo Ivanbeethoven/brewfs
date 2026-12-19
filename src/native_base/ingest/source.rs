@@ -314,11 +314,10 @@ impl LocalDirSource {
             raw_name.extend_from_slice(&name);
             let metadata = fs::symlink_metadata(&path)
                 .map_err(|err| IngestError::Backend(format!("stat {}: {err}", path.display())))?;
-            use std::os::unix::fs::MetadataExt;
             let file_type = metadata.file_type();
             let attributes = SourceAttributes {
-                mode: metadata.mode(),
-                mtime_ns: metadata.mtime(),
+                mode: source_mode(&metadata),
+                mtime_ns: source_mtime_secs(&metadata),
             };
             let (kind, hardlink_group) = if file_type.is_dir() {
                 (EntryKind::Directory, None)
@@ -332,20 +331,20 @@ impl LocalDirSource {
                     None,
                 )
             } else if file_type.is_file() {
-                let key = (metadata.dev(), metadata.ino());
-                let group = match inode_groups.get(&key) {
-                    Some(group) => *group,
-                    None => {
-                        let group = inode_groups.len() as u64 + 1;
-                        inode_groups.insert(key, group);
-                        group
-                    }
-                };
+                let group =
+                    source_hardlink_key(&metadata).map(|key| match inode_groups.get(&key) {
+                        Some(group) => *group,
+                        None => {
+                            let group = inode_groups.len() as u64 + 1;
+                            inode_groups.insert(key, group);
+                            group
+                        }
+                    });
                 (
                     EntryKind::File {
-                        size: metadata.size(),
+                        size: metadata.len(),
                     },
-                    Some(group),
+                    group,
                 )
             } else {
                 return Err(IngestError::DevicePayload(format!(
@@ -390,13 +389,73 @@ impl LocalDirSource {
     }
 }
 
-fn local_identity(metadata: &std::fs::Metadata) -> [u8; 32] {
+#[cfg(unix)]
+fn source_mode(metadata: &std::fs::Metadata) -> u32 {
     use std::os::unix::fs::MetadataExt;
+    metadata.mode()
+}
+
+#[cfg(not(unix))]
+fn source_mode(metadata: &std::fs::Metadata) -> u32 {
+    let ft = metadata.file_type();
+    if ft.is_dir() {
+        0o040755
+    } else if ft.is_symlink() {
+        0o120777
+    } else {
+        0o100644
+    }
+}
+
+#[cfg(unix)]
+fn source_mtime_secs(metadata: &std::fs::Metadata) -> i64 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.mtime()
+}
+
+#[cfg(not(unix))]
+fn source_mtime_secs(metadata: &std::fs::Metadata) -> i64 {
+    use std::os::windows::fs::MetadataExt;
+    // FILETIME counts 100ns intervals since 1601-01-01.
+    const FILETIME_UNIX_EPOCH_OFFSET: i64 = 116_444_736_000;
+    (metadata.last_write_time() as i64) / 10_000_000 - FILETIME_UNIX_EPOCH_OFFSET
+}
+
+#[cfg(unix)]
+fn source_hardlink_key(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn source_hardlink_key(_metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+    // Windows std metadata does not expose a stable file index; keep every
+    // local file in its own group.
+    None
+}
+
+#[cfg(windows)]
+fn source_file_identity_bits(metadata: &std::fs::Metadata, hasher: &mut Sha256) {
+    use std::os::windows::fs::MetadataExt;
+    hasher.update(metadata.file_attributes().to_be_bytes());
+    hasher.update(metadata.file_size().to_be_bytes());
+    hasher.update(metadata.last_write_time().to_be_bytes());
+}
+
+fn local_identity(metadata: &std::fs::Metadata) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(metadata.dev().to_be_bytes());
-    hasher.update(metadata.ino().to_be_bytes());
-    hasher.update(metadata.size().to_be_bytes());
-    hasher.update(metadata.mtime().to_be_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        hasher.update(metadata.dev().to_be_bytes());
+        hasher.update(metadata.ino().to_be_bytes());
+        hasher.update(metadata.size().to_be_bytes());
+        hasher.update(metadata.mtime().to_be_bytes());
+    }
+    #[cfg(not(unix))]
+    {
+        source_file_identity_bits(metadata, &mut hasher);
+    }
     hasher.finalize().into()
 }
 
@@ -515,11 +574,10 @@ fn tar_identity(path: &Path) -> Result<([u8; 32], u64), IngestError> {
         }
         hasher.update(&buffer[..read]);
     }
-    use std::os::unix::fs::MetadataExt;
     let mut identity = Sha256::new();
     identity.update(hasher.finalize());
     identity.update(metadata.len().to_be_bytes());
-    identity.update(metadata.mtime().to_be_bytes());
+    identity.update(source_mtime_secs(&metadata).to_be_bytes());
     Ok((identity.finalize().into(), metadata.len()))
 }
 

@@ -182,6 +182,10 @@ where
     compactor: Arc<Compactor<B, M>>,
     lock_manager: Arc<CompactLockManager<M>>,
     compaction_hook: Option<CompactionHook>,
+    chunk_size: u64,
+    trash_retention_secs: Option<u64>,
+    include_legacy: bool,
+    trash_guard: Arc<dyn Fn(i64) -> bool + Send + Sync>,
 }
 
 impl<M: ?Sized, B> CompactionWorker<M, B>
@@ -207,6 +211,8 @@ where
         compact_config: CompactConfig,
         lock_ttl_config: LockTtlConfig,
     ) -> Self {
+        let trash_retention_secs = compact_config.trash_retention_secs;
+        let include_legacy = compact_config.trash_gc_include_legacy;
         let compactor: Arc<Compactor<B, M>> = Arc::new(Compactor::with_config(
             Arc::clone(&meta_store),
             block_store,
@@ -222,7 +228,19 @@ where
             compactor,
             lock_manager,
             compaction_hook: None,
+            chunk_size: layout.chunk_size,
+            trash_retention_secs,
+            include_legacy,
+            trash_guard: Arc::new(|_| true),
         }
+    }
+
+    pub(crate) fn with_trash_guard(
+        mut self,
+        guard: Arc<dyn Fn(i64) -> bool + Send + Sync>,
+    ) -> Self {
+        self.trash_guard = guard;
+        self
     }
 
     pub fn with_compaction_hook(mut self, hook: CompactionHook) -> Self {
@@ -262,6 +280,12 @@ where
             }
         });
         let gc_handle = BlockStoreGC::new(self.meta_store, self.compactor.block_store().clone())
+            .with_trash_policy(
+                self.chunk_size,
+                self.trash_retention_secs,
+                self.include_legacy,
+            )
+            .with_trash_guard(self.trash_guard)
             .start(gc_config);
 
         (compaction_handle, gc_handle)

@@ -113,7 +113,9 @@ impl InodeCache {
 
         let ttl_manager = Cache::builder()
             .max_capacity(capacity)
-            .time_to_idle(ttl)
+            // A complete directory snapshot also caches misses. Repeated polls
+            // must not prolong a stale listing after another client creates a child.
+            .time_to_live(ttl)
             .eviction_listener(
                 move |key: Arc<i64>, _value: Arc<InodeEntry>, cause: RemovalCause| {
                     debug!("InodeCache: Evicting inode {} (cause: {:?})", key, cause);
@@ -486,18 +488,21 @@ impl OpenFileEntry {
 /// This cache is enabled when the configured TTL is non-zero. It is intentionally
 /// narrower than `InodeCache`: it is used for close-to-open refresh avoidance on
 /// repeated readonly opens and is invalidated on local metadata mutations.
-/// Entries expire after an idle window, matching JuiceFS' `openfiles.lastCheck`
-/// behavior more closely than a fixed lifetime.
+/// Entries expire after an idle window by default. Shared mounts can opt
+/// into a fixed lifetime so repeated opens cannot indefinitely extend it.
 pub(crate) struct OpenFileCache {
     ttl_manager: Cache<i64, Arc<OpenFileEntry>>,
 }
 
 impl OpenFileCache {
-    pub(crate) fn new(capacity: u64, ttl: Duration) -> Self {
-        let ttl_manager = Cache::builder()
-            .max_capacity(capacity.max(1))
-            .time_to_idle(ttl)
-            .build();
+    pub(crate) fn new(capacity: u64, ttl: Duration, fixed_lifetime: bool) -> Self {
+        let builder = Cache::builder().max_capacity(capacity.max(1));
+        let ttl_manager = if fixed_lifetime {
+            builder.time_to_live(ttl)
+        } else {
+            builder.time_to_idle(ttl)
+        }
+        .build();
 
         Self { ttl_manager }
     }
@@ -518,7 +523,7 @@ impl OpenFileCache {
     }
 
     pub(crate) async fn close(&self, ino: i64) {
-        // A get refreshes Moka's time-to-idle deadline.
+        // Only an idle-based cache refreshes its deadline here.
         let _ = self.ttl_manager.get(&ino).await;
     }
 
@@ -769,8 +774,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_open_cache_expires_despite_polling() {
+        let cache = OpenFileCache::new(8, Duration::from_millis(100), true);
+        cache.open(42, attr(42, FileType::File)).await;
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cache.close(42).await;
+        }
+        assert!(cache.attr(42).await.is_none());
+    }
+
+    #[tokio::test]
     async fn open_file_cache_refreshes_idle_deadline_on_attr_access() {
-        let cache = OpenFileCache::new(8, Duration::from_millis(80));
+        let cache = OpenFileCache::new(8, Duration::from_millis(80), false);
         let file_attr = attr(42, FileType::File);
 
         cache.open(42, file_attr).await;
