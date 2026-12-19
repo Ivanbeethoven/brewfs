@@ -15,6 +15,7 @@
     <a href="#performance">性能</a> ·
     <a href="doc/README.md">文档</a> ·
     <a href="doc/operations/windows-client.md">Windows 客户端</a> ·
+    <a href="doc/operations/redis-deployment.md">Redis 服务端部署</a> ·
     <a href="README.md">English</a>
   </p>
 </div>

@@ -4,7 +4,8 @@ This directory contains deployment, runtime, observability, and operator-facing
 guidance. Keep user-facing operational behavior here instead of mixing it into
 architecture or performance notes.
 
-- [redis-recovery.md](redis-recovery.md) covers private volumes, Redis persistence, Sentinel failover, scheduled archives and a local restore drill.
+- [Redis 服务端部署手册](redis-deployment.md) covers setup, Sentinel failover, scheduled backups and isolated restoration in Chinese.
+- [redis-recovery.md](redis-recovery.md) describes private volumes, recovery objectives and a local restore drill.
 - [trash-gc.md](trash-gc.md) covers deleted-file retention, WinFsp restore and migration policy.
 
 - [configuration.md](configuration.md): runtime configuration and tuning knobs.

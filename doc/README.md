@@ -14,6 +14,7 @@ should not be treated as current behavior without checking the source.
 | 中文项目说明 | [../README_CN.md](../README_CN.md) |
 | Architecture overview | [architecture/arch.md](architecture/arch.md) |
 | Windows client guide (中文) | [operations/windows-client.md](operations/windows-client.md) |
+| Redis deployment and recovery (中文) | [operations/redis-deployment.md](operations/redis-deployment.md) |
 | Configuration | [operations/configuration.md](operations/configuration.md) |
 | Binary deployment | [operations/binary-deployment.md](operations/binary-deployment.md) |
 | Current packed performance evidence | [performance/native-packed-base-large-scale-validation-2026-09-24.md](performance/native-packed-base-large-scale-validation-2026-09-24.md) |
