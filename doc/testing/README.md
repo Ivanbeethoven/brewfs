@@ -4,6 +4,7 @@ This directory contains repeatable test guidance and regression context. Keep
 new test harness documentation here; dated implementation plans should stay
 under `../superpowers/plans/`.
 
+- [Windows 文件系统回归与压力测试](windows.md) covers peer mounts, WinFsp external tests and DiskSpd.
 - [docker-compose-test-guide.md](docker-compose-test-guide.md): Docker compose
   test entry points and CI-oriented workflows.
 - [test-script-reference.md](test-script-reference.md): complete script-level

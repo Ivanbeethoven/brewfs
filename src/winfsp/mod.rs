@@ -738,7 +738,8 @@ where
             self.require(permission::WRITE)?;
         }
         if directory {
-            self.block(self.fs.mkdir(&path)).map_err(fsp_from_io)?;
+            self.block(self.fs.mkdir_with_policy(&path, true))
+                .map_err(fsp_from_io)?;
         }
         let (read, _) = requested_access(granted_access);
         let flags = OpenFlags {

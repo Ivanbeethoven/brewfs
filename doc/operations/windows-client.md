@@ -267,6 +267,8 @@ $launcher = 'C:\Program Files (x86)\WinFsp\bin\launchctl-x64.exe'
 
 ### 共享卷升级、持久化和故障切换
 
+发布前在隔离卷按 [Windows 文件系统回归与压力测试](../testing/windows.md) 验证跨端写锁、原子替换、目录语义和混合读写。
+
 一台服务器请使用[单 Redis 生产模式](redis-standalone.md)。挂载连接统一的会话转发入口，示例为 16379。网关确认本机 AOF 与提交记录后返回成功。主机故障期间需要等待恢复。多机环境按 [Redis 服务端部署手册](redis-deployment.md) 配置 Sentinel。两种模式都应在放行客户端之前完成恢复演练。
 
 1. 盘点所有写入入口，暂停新写入，排空上传，处理失败项。备份 Redis、对象版本和配置映射，准备恢复演练。备份要包含 ACL、命名流等扩展属性。

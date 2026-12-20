@@ -15,6 +15,11 @@ using System.Runtime.InteropServices;
 public static class BrewRenameProbe {
   [DllImport("kernel32.dll",CharSet=CharSet.Unicode, SetLastError=true)]
   static extern bool MoveFileExW(string source,string dest,uint flags);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode, SetLastError=true)]
+  static extern bool CreateDirectoryW(string path, IntPtr attributes);
+  public static int CreateDirectory(string path) {
+    return CreateDirectoryW(path,IntPtr.Zero)?0:Marshal.GetLastWin32Error();
+  }
   public static int Move(string source,string dest,bool replace) {
     return MoveFileExW(source,dest,replace?1u:0u)?0:Marshal.GetLastWin32Error();
   }
@@ -49,6 +54,9 @@ $files = [Collections.Generic.List[string]]::new()
 foreach ($path in @($a,$b,$upper)) { $files.Add($path) }
 try {
     $null = New-Item -ItemType Directory -Path $sub
+    $duplicate = [BrewRenameProbe]::CreateDirectory($sub)
+    if ($duplicate -ne 183) { throw "Repeated CreateDirectoryW returned $duplicate, expected ERROR_ALREADY_EXISTS" }
+    Write-Output 'PASS duplicate CreateDirectoryW returns ERROR_ALREADY_EXISTS'
     [IO.File]::WriteAllText($a,'source-data')
     [IO.File]::WriteAllText($b,'old')
     $rc = [BrewRenameProbe]::Move($a,$b,$false)

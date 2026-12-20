@@ -1064,13 +1064,21 @@ where
         self.vfs.exists(&path).await
     }
 
-    /// Create a directory.
+    /// Create a directory, accepting an existing directory.
     pub async fn mkdir(&self, path: &str) -> io::Result<()> {
+        self.mkdir_with_policy(path, false).await
+    }
+
+    pub(crate) async fn mkdir_with_policy(&self, path: &str, exclusive: bool) -> io::Result<()> {
         let path = Self::normalize_path(path);
         let log_ctx = self.log_context();
         let result = async {
             if path == "/" {
-                return Ok(());
+                return if exclusive {
+                    Err(io::Error::from(io::ErrorKind::AlreadyExists))
+                } else {
+                    Ok(())
+                };
             }
             let (dir, name) = Self::split_dir_file(&path);
             if name.is_empty() {
@@ -1106,11 +1114,14 @@ where
             self.check_access(&parent_attr, AccessMask::WRITE | AccessMask::EXEC, &dir)
                 .await?;
 
-            if let Some(ino) = self
-                .meta_layer()
-                .lookup(parent_ino, &name)
-                .await
-                .map_err(|e| meta_error_to_io(&path, e))?
+            // WinFsp FILE_CREATE needs the metadata store's atomic collision
+            // result, even when the existing entry is itself a directory.
+            if !exclusive
+                && let Some(ino) = self
+                    .meta_layer()
+                    .lookup(parent_ino, &name)
+                    .await
+                    .map_err(|e| meta_error_to_io(&path, e))?
             {
                 let attr = self
                     .meta_layer()
@@ -2689,6 +2700,21 @@ mod tests {
         reopened.flush().await.unwrap();
         assert_eq!(reopened.size().await.unwrap(), 9);
         reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn winfsp_directory_create_is_exclusive() {
+        let fs = create_test_fs().await;
+        fs.mkdir("/parent").await.unwrap();
+        fs.mkdir_with_policy("/parent/child", true).await.unwrap();
+        fs.create_file("/parent/file").await.unwrap();
+
+        for path in ["/", "/parent", "/parent/child", "/parent/file"] {
+            let err = fs.mkdir_with_policy(path, true).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{path}: {err}");
+        }
+        fs.mkdir("/parent/child").await.unwrap();
+        assert!(fs.stat("/parent/file").await.unwrap().is_file());
     }
 
     #[tokio::test]
