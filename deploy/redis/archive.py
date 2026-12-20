@@ -72,7 +72,39 @@ def checked_upload(cfg, name, path):
     verify.unlink()
 
 
+def standalone_snapshot(cfg, path):
+    # A single process must serve both checks and the intervening full sync.
+    # Use the same live connection before/after to catch a restart even on DB 0.
+    address = cfg["nodes"][0]
+    host, port = endpoint(address)
+    password = secret(cfg, "redis")
+    with contextlib.closing(Connection(address, password)) as master:
+        master.call(b"SELECT", str(cfg.get("database", 0)).encode())
+        prefix = cfg["volume"].encode() + b"/standalone/"
+
+        def verify():
+            master.check(b"master", standalone=True)
+            marker = master.call(b"GET", COMMIT)
+            if not marker or not marker.startswith(prefix):
+                raise Unavailable("missing standalone volume marker")
+            return master.info(b"server")[b"run_id"]
+
+        run_id = verify()
+        state = master.info(b"persistence")
+        if (state[b"rdb_bgsave_in_progress"] != b"0"
+                or state[b"aof_rewrite_in_progress"] != b"0"):
+            raise Unavailable("snapshot or rewrite in progress; retry later")
+        run("redis-cli", "-h", host, "-p", str(port), "--rdb", path,
+            env={**os.environ, "REDISCLI_AUTH": password.decode()})
+        if verify() != run_id:
+            raise Unavailable("standalone process changed during snapshot")
+        run("redis-check-rdb", path)
+        return dict(source="standalone", run_id=run_id.decode())
+
+
 def snapshot(cfg, path):
+    if cfg.get("mode") == "standalone":
+        return standalone_snapshot(cfg, path)
     epoch, primary = election(cfg)
     password = secret(cfg, "redis")
     with contextlib.closing(Connection(primary, password)) as master:

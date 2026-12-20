@@ -1,0 +1,22 @@
+[Unit]
+Description=Standalone BrewFS metadata gateway for %i
+RequiresMountsFor=/var/lib/brewfs/redis/%i
+After=brewfs-standalone@%i.service
+Wants=brewfs-standalone@%i.service
+StartLimitIntervalSec=300
+StartLimitBurst=8
+
+[Service]
+Type=simple
+User=brewfs-gateway
+Group=brewfs-gateway
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/brewfs/redis/gateway.py /etc/brewfs/redis/%i.json
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

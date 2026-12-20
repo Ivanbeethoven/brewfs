@@ -1,0 +1,8 @@
+{
+  "mode": "standalone-relay",
+  "volume": "personal-1001",
+  "database": 0,
+  "listen": "127.0.0.1:16379",
+  "gateway_relay": ["127.0.0.1:6380"],
+  "client_file": "/etc/brewfs/redis/keys/client"
+}

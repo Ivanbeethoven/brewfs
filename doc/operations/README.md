@@ -4,6 +4,7 @@ This directory contains deployment, runtime, observability, and operator-facing
 guidance. Keep user-facing operational behavior here instead of mixing it into
 architecture or performance notes.
 
+- [单机生产部署](redis-standalone.md) covers single Redis, lock recovery, systemd restarts, local session relay and independent backups.
 - [Redis 服务端部署手册](redis-deployment.md) covers setup, Sentinel failover, scheduled backups and isolated restoration in Chinese.
 - [主备网关与夜间归档](redis-gateway-ha.md) covers optional gateway failover, connection recovery and nightly snapshots.
 - [redis-recovery.md](redis-recovery.md) describes private volumes, recovery objectives and a local restore drill.

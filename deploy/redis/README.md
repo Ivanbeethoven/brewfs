@@ -1,4 +1,8 @@
-# BrewFS 的 Redis 高可用部署
+# BrewFS 的 Redis 部署
+
+**单服务器**请使用[单 Redis 生产模式](../../doc/operations/redis-standalone.md)和[独立配置](standalone.example.json)。只需要一个本地 Redis 和一个网关，可同机启用会话转发。无 Sentinel 或 etcd 依赖。运行 `python3 deploy/redis/test_standalone.py -v` 验收。
+
+## 多节点部署
 
 需要两个网关候选自动接管，或在每天北京时间 00:15 独立备份时，请按[主备网关与夜间归档指南](../../doc/operations/redis-gateway-ha.md)部署。两项功能都要单独启用。
 

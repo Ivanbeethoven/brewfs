@@ -77,6 +77,28 @@ def config(path):
         raise ValueError("invalid volume")
     if cfg.get("database", 0) not in range(16):
         raise ValueError("invalid Redis database")
+    if cfg.get("mode") == "standalone-relay":
+        if any(k in cfg for k in ("nodes", "sentinels", "gateway_ha", "redis_file", "state")):
+            raise ValueError("standalone relay accepts only a gateway upstream")
+        routes = cfg.get("gateway_relay")
+        if (not isinstance(routes, list) or len(routes) != 1
+                or endpoint(routes[0])[0] != "127.0.0.1"
+                or endpoint(cfg["listen"])[1] == endpoint(routes[0])[1]):
+            raise ValueError("use one local gateway and a separate relay port")
+        return cfg
+    if cfg.get("mode", "sentinel") not in ("standalone", "sentinel"):
+        raise ValueError("unknown Redis mode")
+    if cfg.get("mode") == "standalone":
+        if any(k in cfg for k in ("sentinels", "sentinel_file", "gateway_ha", "gateway_relay")):
+            raise ValueError("standalone cannot use Sentinel, a quorum or a relay")
+        nodes = cfg["nodes"]
+        if not isinstance(nodes, list) or len(nodes) != 1:
+            raise ValueError("standalone requires exactly one local Redis")
+        host, port = endpoint(nodes[0])
+        if (host != "127.0.0.1" or not 0 < port < 65536
+                or endpoint(cfg["listen"])[1] == port):
+            raise ValueError("use loopback Redis and a separate gateway port")
+        return cfg
     for key in ("nodes", "sentinels"):
         peers = cfg[key]
         if len(peers) != 3 or len(set(peers)) != 3:
@@ -134,14 +156,20 @@ class Connection:
         return dict(row.split(b":", 1) for row in
                     self.call(b"INFO", section).splitlines() if b":" in row)
 
-    def check(self, role):
+    def check(self, role, standalone=False):
         if self.call(b"ROLE")[0] != role:
             raise Unavailable("unexpected Redis role")
         expected = {b"appendonly": b"yes", b"appendfsync": b"always",
                     b"no-appendfsync-on-rewrite": b"no", b"maxmemory-policy": b"noeviction",
                     b"min-replicas-to-write": b"1", b"min-replicas-max-lag": b"5"}
+        if standalone:
+            expected.update({b"min-replicas-to-write": b"0", b"aof-load-truncated": b"no",
+                             b"stop-writes-on-bgsave-error": b"yes"})
+            del expected[b"min-replicas-max-lag"]
         settings = pairs(self.call(b"CONFIG", b"GET", *expected))
         state = self.info(b"persistence")
+        if standalone and state[b"rdb_last_bgsave_status"] != b"ok":
+            raise Unavailable("snapshot failure")
         if (settings != expected or state[b"loading"] != b"0"
                 or state[b"aof_enabled"] != b"1" or state[b"aof_last_write_status"] != b"ok"):
             raise Unavailable("persistence check failed")

@@ -1,0 +1,22 @@
+[Unit]
+Description=Standalone BrewFS Redis for %i
+RequiresMountsFor=/var/lib/brewfs/data/%i
+After=local-fs.target
+StartLimitIntervalSec=300
+StartLimitBurst=8
+
+[Service]
+Type=simple
+User=brewfs-data
+Group=brewfs-data
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/brewfs/redis/node.py /etc/brewfs/redis/%i.json nodes 0 /var/lib/brewfs/data/%i
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=120s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

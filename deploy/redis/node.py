@@ -9,6 +9,9 @@ from ha_common import config, endpoint, publish, secret
 
 
 def start(cfg, kind, index, root, bootstrap=False):
+    single = cfg.get("mode") == "standalone"
+    if single and (kind != "nodes" or index != 0):
+        raise ValueError("standalone supports only nodes 0")
     root = root.resolve(strict=True)
     conf = root / "redis.conf"
     os.chdir(root)
@@ -20,8 +23,8 @@ def start(cfg, kind, index, root, bootstrap=False):
         ipaddress.IPv4Address(host)
         ipaddress.IPv4Address(master)
         password = secret(cfg, "redis").decode()
-        monitor = secret(cfg, "sentinel").decode()
-        for value in (password, monitor):
+        monitor = None if single else secret(cfg, "sentinel").decode()
+        for value in ([password] if single else [password, monitor]):
             if not re.fullmatch(r"[a-zA-Z0-9_-]{32,128}", value):
                 raise ValueError("use separate 32+ character base64url secrets")
         if password == monitor:
@@ -34,7 +37,8 @@ def start(cfg, kind, index, root, bootstrap=False):
                 "no-appendfsync-on-rewrite no", "aof-load-truncated no",
                 "save 900 1", "stop-writes-on-bgsave-error yes",
                 "maxmemory-policy noeviction", f"maxmemory {int(cfg['memory_bytes'])}",
-                "min-replicas-to-write 1", "min-replicas-max-lag 5",
+                "min-replicas-to-write 0" if single else "min-replicas-to-write 1",
+                "min-replicas-max-lag 5",
                 "replica-read-only yes", "repl-diskless-sync-delay 1",
             ]
             if index:
@@ -52,6 +56,10 @@ def start(cfg, kind, index, root, bootstrap=False):
         publish(conf, ("\n".join(lines) + "\n").encode())
     if not conf.is_file():
         raise ValueError("missing persisted config; refusing automatic initialization")
+    if single and not bootstrap:
+        manifest = root / "appendonlydir" / "appendonly.aof.manifest"
+        if not manifest.is_file() or not manifest.stat().st_size:
+            raise ValueError("missing standalone AOF manifest; refusing empty restart")
     cmd = "redis-server" if kind == "nodes" else "redis-sentinel"
     os.execlp(cmd, cmd, str(conf))
 

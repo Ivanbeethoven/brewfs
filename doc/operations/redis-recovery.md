@@ -1,6 +1,6 @@
 # 个人盘、Redis 持久化和灾难恢复设计
 
-部署当前严格持久化方案请先读 [Redis 服务端部署手册](redis-deployment.md)。下文同时讨论直连 Redis 的运维建议和需要单独建设的完整恢复能力。
+单机服务器请使用[单 Redis 生产模式](redis-standalone.md)。多节点部署请先读 [Redis 服务端部署手册](redis-deployment.md)。下文同时讨论直连 Redis 的运维建议和需要单独建设的完整恢复能力。
 
 本文给出设计目标和上线验收条件。可选的[严格持久化部署](../../deploy/redis/README.md)
 已提供持久化节点、单写入口、哨兵切换和定时加密归档。它采用每次写入强制落盘，

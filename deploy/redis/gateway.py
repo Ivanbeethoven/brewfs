@@ -43,6 +43,7 @@ class Gate:
     """
 
     def __init__(self, cfg, state, initialize=False, adopt=None, quorum=None, migrate=False):
+        self.single = cfg.get("mode") == "standalone"
         self.quorum = quorum
         self.cfg, self.path = cfg, state
         self.lock = threading.Lock()
@@ -60,18 +61,31 @@ class Gate:
         if raw is None:
             raise ValueError("missing quorum witness; enroll this volume offline")
         self.state = json.loads(raw)
+        if self.state.get("mode", "sentinel") != cfg.get("mode", "sentinel"):
+            raise ValueError("wrong witness mode; do not change deployment mode in place")
+        if self.single and self.state["stable"]:
+            # A stopped process might already have executed the reserved write.
+            # Accept only the last confirmed marker or this exact successor.
+            self.state["pending"] = self.state.pop("reserved")
         if migrate and (not self.state["stable"] or self.state["pending"]):
             raise ValueError("resolve the local witness before importing it")
         if self.state["volume"] != cfg["volume"] or self.state["database"] != self.db:
             raise ValueError("wrong volume witness")
 
     def token(self):
-        return self.cfg["volume"] + "/" + secrets.token_hex(24)
+        prefix = "/standalone/" if self.single else "/"
+        return self.cfg["volume"] + prefix + secrets.token_hex(24)
 
     def save(self, stable, pending, epoch, address, adopt=None):
         record = dict(volume=self.cfg["volume"], database=self.db, adopt=adopt,
                       stable=stable, pending=pending,
                       epoch=epoch, address=address)
+        if self.single:
+            record["mode"] = "standalone"
+            if stable:
+                # The local gateway serializes mutations. Reserve the next
+                # marker in this same fsync instead of writing twice per request.
+                record["reserved"] = self.token()
         # A failed fsync may leave either generation on disk. Require restart.
         self.failed = True
         data = json.dumps(record).encode()
@@ -88,17 +102,17 @@ class Gate:
         self.conn = None
         self.valid_until = 0
 
-    @staticmethod
-    def barrier(conn):
-        result = conn.call(b"WAITAOF", b"1", b"1", b"2500")
-        if result[0] != 1 or result[1] < 1:
-            raise Unavailable("AOF quorum missing")
+    def barrier(self, conn):
+        replicas = 0 if self.single else 1
+        result = conn.call(b"WAITAOF", b"1", str(replicas).encode(), b"2500")
+        if result[0] != 1 or result[1] < replicas:
+            raise Unavailable("AOF confirmation missing")
 
     def establish(self):
-        epoch, addr = election(self.cfg)
+        epoch, addr = (0, self.cfg["nodes"][0]) if self.single else election(self.cfg)
         s = self.state
         if epoch < s["epoch"] or (epoch == s["epoch"] and addr != s["address"]):
-            raise Unavailable("Sentinel epoch regression")
+            raise Unavailable("fixed Redis address changed" if self.single else "Sentinel epoch regression")
         changed = addr != s["address"] or epoch != s["epoch"]
         if changed:
             self.reset()
@@ -107,11 +121,12 @@ class Gate:
             self.conn = Connection(addr, secret(self.cfg, "redis"))
             self.conn.call(b"SELECT", str(self.db).encode())
         c = self.conn
-        c.check(b"master")
-        repl = c.info(b"replication")
-        replicas = [v for k, v in repl.items() if k.startswith(b"slave") and k[5:].isdigit()]
-        if not any(b"state=online" in r for r in replicas):
-            raise Unavailable("no synchronized replica")
+        c.check(b"master", standalone=self.single)
+        if not self.single:
+            repl = c.info(b"replication")
+            replicas = [v for k, v in repl.items() if k.startswith(b"slave") and k[5:].isdigit()]
+            if not any(b"state=online" in r for r in replicas):
+                raise Unavailable("no synchronized replica")
         certify = fresh or changed or s["pending"]
         if certify:
             # The ownership check must come AFTER WATCH. If an old process
@@ -157,10 +172,13 @@ class Gate:
             if replies[-1] != [OK] * len(commands):
                 raise Unavailable("concurrent change during certification")
             self.barrier(c)
-            if election(self.cfg) != (epoch, addr):
+            if not self.single and election(self.cfg) != (epoch, addr):
                 raise Unavailable("election still in progress")
             self.save(observed.decode(), None, epoch, addr)
-            logging.info("volume %s ready at Sentinel epoch %d", self.cfg["volume"], epoch)
+            if self.single:
+                logging.info("standalone volume %s ready", self.cfg["volume"])
+            else:
+                logging.info("volume %s ready at Sentinel epoch %d", self.cfg["volume"], epoch)
         self.valid_until = time.monotonic() + .5
 
     def ready(self):
@@ -204,8 +222,12 @@ class Gate:
                         self.reset()
                         if attempt:
                             raise
-                token = self.token()
-                self.save(s["stable"], token, s["epoch"], s["address"])
+                if self.single:
+                    token = s.pop("reserved")
+                    s["pending"] = token
+                else:
+                    token = self.token()
+                    self.save(s["stable"], token, s["epoch"], s["address"])
                 commands = [(b"MULTI",), *batch, (b"SET", COMMIT, token.encode()), (b"EXEC",)]
                 replies = c.pipeline(commands)
                 values = replies[-1]
@@ -245,9 +267,12 @@ class Relay:
         self.db = cfg.get("database", 0)
         self.volume = cfg["volume"].encode()
         self.routes = cfg["gateway_relay"]
-        if (not isinstance(self.routes, list) or len(self.routes) != 2
-                or len(set(self.routes)) != 2 or cfg["listen"] in self.routes):
-            raise ValueError("gateway_relay needs two distinct gateway addresses")
+        single = cfg.get("mode") == "standalone-relay"
+        self.probe = b"BREWFS.STANDALONE" if single else b"BREWFS.ROUTE"
+        count = 1 if single else 2
+        if (not isinstance(self.routes, list) or len(self.routes) != count
+                or len(set(self.routes)) != count or cfg["listen"] in self.routes):
+            raise ValueError(f"gateway_relay needs {count} distinct gateway address(es)")
         for address in self.routes:
             host, port = endpoint(address)
             if not host or not 0 < port < 65536 or (not password and host != "127.0.0.1"):
@@ -278,7 +303,7 @@ class Relay:
                 self.local.conn = conn
                 if self.db:
                     conn.call(b"SELECT", str(self.db).encode())
-                if conn.call(b"BREWFS.ROUTE", self.volume) != b"PONG":
+                if conn.call(self.probe, self.volume) != b"PONG":
                     raise Unavailable("gateway not certified")
                 self.local.verified = time.monotonic()
                 return conn
@@ -296,7 +321,7 @@ class Relay:
                 # idle route before sending a mutation, never after a lost reply.
                 if not read_only and time.monotonic() - self.local.verified >= .5:
                     conn.sock.settimeout(2)
-                    if conn.call(b"BREWFS.ROUTE", self.volume) != b"PONG":
+                    if conn.call(self.probe, self.volume) != b"PONG":
                         raise Unavailable("gateway not certified")
                 conn.sock.settimeout(4 if read_only else 40)
             except NETWORK:
@@ -355,7 +380,9 @@ class Client(socketserver.StreamRequestHandler):
                     reply = OK
                 elif not selected:
                     reply = Error(b"ERR SELECT the configured volume DB first")
-                elif (cmd == b"BREWFS.ROUTE" and self.server.gate.quorum and batch is None
+                elif (batch is None and isinstance(self.server.gate, Gate)
+                      and ((cmd == b"BREWFS.ROUTE" and self.server.gate.quorum)
+                           or (cmd == b"BREWFS.STANDALONE" and self.server.gate.single))
                       and req[1:] == [self.server.gate.cfg["volume"].encode()]):
                     reply = self.server.gate.apply([[b"PING"]], False)
                 elif cmd == b"MULTI" and batch is None:
@@ -402,6 +429,15 @@ class Server(socketserver.ThreadingTCPServer):
         # Yield leadership if this host alone has lost its Redis route.
         # An active request already owns the connection and has its own timeout.
         q = self.gate.quorum
+        if isinstance(self.gate, Gate) and self.gate.single and self.gate.failed:
+            # save() also marks an ordinary fsync in progress. Only abort
+            # when publication actually failed and the writer released its lock.
+            if self.gate.lock.acquire(False):
+                try:
+                    if self.gate.failed:
+                        raise Unavailable("standalone witness sync failed; restart required")
+                finally:
+                    self.gate.lock.release()
         if not q:
             return
         if q.stopped.is_set():
@@ -422,7 +458,7 @@ def main():
     mode.add_argument("--init", action="store_true", help="initialize an empty volume once")
     mode.add_argument("--adopt", metavar="RUN_ID", help="enroll a quiescent unmarked volume once")
     mode.add_argument("--relay", action="store_true",
-                      help="provide a stable client endpoint for a pair of HA gateways")
+                      help="provide a stable client endpoint for a standalone gateway or HA pair")
     mode.add_argument("--import-witness", action="store_true",
                       help="offline migration of a settled local witness to etcd")
     args = parser.parse_args()
@@ -433,6 +469,8 @@ def main():
     if addr[0] != "127.0.0.1" and not password:
         raise ValueError("non-loopback listener requires a client_file")
     if args.relay:
+        if "gateway_relay" not in cfg:
+            raise ValueError("--relay needs a dedicated relay configuration")
         with Server(addr, Client) as service:
             service.gate = Relay(cfg, password)
             service.password = password

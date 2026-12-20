@@ -1,6 +1,8 @@
 # BrewFS 服务端部署手册 · Redis 持久化、Sentinel 切换与归档恢复
 
-本文的默认拓扑使用一个网关。多机自动接管可选用[双候选网关与会话转发](redis-gateway-ha.md#ha)，每天独立归档见[夜间恢复点](redis-gateway-ha.md#nightly)。
+只有一台服务器时，按[单 Redis 生产部署](redis-standalone.md)启用单机持久化、文件锁、定时归档和异常重启恢复，不需要 Sentinel 或 etcd。
+
+本文以下步骤使用三台 Redis、三台 Sentinel 和一个网关。多机自动接管可选用[双候选网关与会话转发](redis-gateway-ha.md#ha)，每天独立归档见[夜间恢复点](redis-gateway-ha.md#nightly)。
 
 适用于 Linux 上的 [deploy/redis](../../deploy/redis/) 严格持久化方案和使用 Redis 的 BrewFS 普通卷。示例部署一个个人卷 `personal-1001`。Windows 用户侧配置见 [Windows 客户端指南](windows-client.md)。已有直连 Redis 的挂载不会自动获得这些能力。
 

@@ -1,0 +1,18 @@
+{
+  "mode": "standalone",
+  "volume": "personal-1001",
+  "nodes": ["127.0.0.1:6379"],
+  "listen": "127.0.0.1:6380",
+  "database": 0,
+  "memory_bytes": 4294967296,
+  "state": "/var/lib/brewfs/redis/personal-1001",
+  "archive_state": "/var/lib/brewfs/archive/personal-1001",
+  "redis_file": "/etc/brewfs/redis/keys/redis",
+  "client_file": "/etc/brewfs/redis/keys/client",
+  "encryption_file": "/etc/brewfs/redis/keys/archives",
+  "signing_file": "/etc/brewfs/redis/keys/signing",
+  "archive_dir": "/srv/brewfs-backup/personal-1001/frequent",
+  "nightly": {
+    "archive_dir": "/srv/brewfs-backup/personal-1001/nightly"
+  }
+}
