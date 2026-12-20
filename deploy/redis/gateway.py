@@ -28,10 +28,22 @@ READS = set(b"""PING GET MGET EXISTS TYPE TTL PTTL DBSIZE SCAN HGET HGETALL
 MUTATIONS = set(b"""SET SETEX SETNX INCR INCRBY DECR DECRBY DEL UNLINK EXPIRE
     PEXPIRE HDEL HSET HSETNX HMSET HINCRBY LREM RPUSH LPUSH LTRIM SADD SREM
     ZADD ZREM EVAL EVALSHA""".split())
+# Redis SCRIPT LOAD identifier for LOOKUP_WITH_ATTR_LUA. Other versions
+# safely fall back to the normal mutation path. Redis enforces read-only
+# execution even if this identifier is ever mapped to a different script.
+ATTR_LOOKUP = b"bafa71a95514a8c4c06b1981aef3212ce99bd759"
 FENCE = b"__brewfs:ha:gateway"
 OK = Simple(b"OK")
 OFFLINE = Error(b"ERR BrewFS unavailable or outcome unknown; no replay")
 NETWORK = (OSError, EOFError, Unavailable, ValueError, KeyError)
+
+
+def disconnect_probe(sock):
+    # A client can pipeline its next request. Only FIN/HUP/ERR, never ordinary
+    # readability, indicates that it has gone away during a recovery wait.
+    poll = select.poll()
+    poll.register(sock, select.POLLRDHUP)
+    return lambda: bool(poll.poll(0))
 
 
 class Gate:
@@ -198,7 +210,7 @@ class Gate:
             self.quorum.stopped.set()
         raise Unavailable("not ready")
 
-    def apply(self, batch, atomic):
+    def apply(self, batch, atomic, disconnected=None):
         with self.lock:
             try:
                 # The old primary may have disappeared between health probes.
@@ -207,6 +219,11 @@ class Gate:
                     self.ready()
                     c, s = self.conn, self.state
                     try:
+                        if (self.single and not atomic and batch[0][0] == b"EVALSHA"
+                                and len(batch[0]) > 1 and batch[0][1] == ATTR_LOOKUP):
+                            # Attribute lookup is frequent during directory
+                            # traversal. Never elevate an arbitrary client script.
+                            return c.pipeline([(b"EVALSHA_RO", *batch[0][1:])])[0]
                         if not atomic and batch[0][0] in READS | {b"SCRIPT"}:
                             result = c.pipeline(batch)[0]
                             if self.quorum:
@@ -229,6 +246,10 @@ class Gate:
                     token = self.token()
                     self.save(s["stable"], token, s["epoch"], s["address"])
                 commands = [(b"MULTI",), *batch, (b"SET", COMMIT, token.encode()), (b"EXEC",)]
+                if disconnected and disconnected():
+                    # Drop WATCH and reconcile the pending marker on reconnect.
+                    self.reset()
+                    return OFFLINE
                 replies = c.pipeline(commands)
                 values = replies[-1]
                 if (replies[0] != OK or any(r != b"QUEUED" for r in replies[1:-1])
@@ -311,10 +332,12 @@ class Relay:
                 self.reset()
         raise Unavailable("no certified gateway")
 
-    def apply(self, batch, atomic):
+    def apply(self, batch, atomic, disconnected=None):
         deadline = time.monotonic() + 25
         read_only = not atomic and batch[0][0] in READS
         while time.monotonic() < deadline:
+            if disconnected and disconnected():
+                return OFFLINE
             try:
                 conn = self.route()
                 # A stopped process can keep a TCP connection open. Check an
@@ -328,6 +351,10 @@ class Relay:
                 self.reset()
                 time.sleep(.2)
                 continue
+            # A connect or idle-route verification may have outlived the
+            # caller's timeout. Never dispatch a queued write after that FIN.
+            if not read_only and disconnected and disconnected():
+                return OFFLINE
             try:
                 if atomic:
                     reply = conn.pipeline([(b"MULTI",), *batch, (b"EXEC",)])[-1]
@@ -353,6 +380,7 @@ class Client(socketserver.StreamRequestHandler):
     def handle(self):
         self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         auth = self.server.password
+        disconnected = disconnect_probe(self.connection)
         selected = self.server.gate.db == 0
         batch = None
         remaining = LIMIT
@@ -389,7 +417,7 @@ class Client(socketserver.StreamRequestHandler):
                     batch, remaining = [], LIMIT
                     reply = OK
                 elif cmd == b"EXEC" and batch is not None:
-                    reply = self.server.gate.apply(batch, True)
+                    reply = self.server.gate.apply(batch, True, disconnected)
                     batch = None
                 elif cmd == b"DISCARD" and batch is not None:
                     batch = None
@@ -399,7 +427,7 @@ class Client(socketserver.StreamRequestHandler):
                           and batch is None)) and FENCE not in req and (
                               COMMIT not in req or cmd in (b"EVAL", b"EVALSHA")):
                     if batch is None:
-                        reply = self.server.gate.apply([req], False)
+                        reply = self.server.gate.apply([req], False, disconnected)
                     else:
                         remaining -= sum(map(len, req)) + 16
                         if remaining < 0 or len(batch) >= 65536:

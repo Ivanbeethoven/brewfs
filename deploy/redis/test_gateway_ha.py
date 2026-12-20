@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from gateway import OFFLINE, Gate, Relay
+from gateway import OFFLINE, Gate, Relay, disconnect_probe
 from gateway_quorum import LostLeadership, Quorum
 from ha_common import Connection, Unavailable, election, endpoint
 from test_ha import HERE, Lab, eventually
@@ -248,6 +248,27 @@ class GatewayTests(unittest.TestCase):
 
 
 class RelayTests(unittest.TestCase):
+    def test_disconnect_during_route_selection_drops_unsent_mutations(self):
+        relay = Relay(dict(volume="test", listen="127.0.0.1:9000",
+                           gateway_relay=["127.0.0.1:9001", "127.0.0.1:9002"]), b"")
+        for atomic in (False, True):
+            left, right = socket.socketpair()
+            with left, right:
+                gone = disconnect_probe(left)
+                right.sendall(b"pipelined request")
+                self.assertFalse(gone())
+                conn = Mock()
+
+                def reconnect():
+                    right.close()
+                    relay.local.verified = time.monotonic()
+                    return conn
+
+                with patch.object(relay, "route", reconnect):
+                    result = relay.apply([[b"INCR", b"sequence"]], atomic, gone)
+                self.assertEqual(result, OFFLINE)
+                conn.pipeline.assert_not_called()
+
     def test_unknown_writes_are_not_replayed(self):
         relay = Relay(dict(volume="test", listen="127.0.0.1:9000",
                            gateway_relay=["127.0.0.1:9001", "127.0.0.1:9002"]), b"")

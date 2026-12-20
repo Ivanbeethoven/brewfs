@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from gateway import Gate, OFFLINE, OK
+from gateway import ATTR_LOOKUP, Gate, OFFLINE, OK
 from ha_common import COMMIT, Connection, Unavailable, config, publish
 from test_ha import HERE, Lab, eventually
 
@@ -104,6 +104,45 @@ class StandaloneTests(unittest.TestCase):
         with contextlib.closing(lab.connect()) as c:
             self.assertEqual(c.call(b"GET", b"once"), b"1")
             self.assertEqual(c.call(b"INCR", b"once"), 2)
+
+    def test_attribute_lookup_is_read_only_and_other_scripts_stay_durable(self):
+        lab = self.lab
+        lab.launch()
+        state = lab.root / "witness.json"
+        source = (HERE.parent.parent / "src/meta/stores/redis/mod.rs").read_text()
+        lookup = source.split('const LOOKUP_WITH_ATTR_LUA: &str = r#"', 1)[1].split('"#;', 1)[0]
+        with contextlib.closing(lab.connect()) as c:
+            script = c.call(b"SCRIPT", b"LOAD", lookup.encode())
+            self.assertEqual(script, ATTR_LOOKUP)
+            c.call(b"HSET", b"d1", b"child", b"2")
+            c.call(b"SET", b"i2", b"{}")
+            before = state.read_bytes()
+            for name in (b"child", b"missing"):
+                reply = c.call(b"EVALSHA", script, b"1", b"d1", name, b"i")
+                self.assertEqual(json.loads(reply)["ok"], name == b"child")
+            self.assertEqual(state.read_bytes(), before)
+            other = c.call(b"SCRIPT", b"LOAD", b"return redis.call('INCR',KEYS[1])")
+            self.assertEqual(c.call(b"EVALSHA", other, b"1", b"revision"), 1)
+            self.assertNotEqual(state.read_bytes(), before)
+        lab.stop("gateway")
+        gate = Gate(lab.cfg, state)
+        self.addCleanup(gate.reset)
+        with patch("gateway.ATTR_LOOKUP", other):
+            reply = gate.apply([[b"EVALSHA", other, b"1", b"revision"]], False)
+            self.assertIn(b"Write commands are not allowed", reply)
+        self.assertEqual(gate.apply([[b"GET", b"revision"]], False), b"1")
+
+    def test_disconnect_before_dispatch_releases_watch_and_drops_write(self):
+        lab = self.lab
+        lab.launch()
+        lab.stop("gateway")
+        gate = Gate(lab.cfg, lab.root / "witness.json")
+        self.addCleanup(gate.reset)
+        for atomic in (False, True):
+            result = gate.apply([[b"INCR", b"discarded"]], atomic, lambda: True)
+            self.assertEqual(result, OFFLINE)
+            self.assertIsNone(gate.apply([[b"GET", b"discarded"]], False))
+        self.assertEqual(gate.apply([[b"INCR", b"discarded"]], False), 1)
 
     def test_reservation_and_publication_failure(self):
         lab = self.lab
