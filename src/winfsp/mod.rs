@@ -1203,7 +1203,6 @@ where
         if source.is_some() && !context.modified.load(Ordering::Acquire) {
             self.check_version(editor, &old_path, context.ino)?;
         }
-        let mut replacement = None;
         let mut no_replace = case_only || !replace_if_exists;
         let _destination = if self.writers.is_some() && !no_replace {
             let (parent, name) = new_path.rsplit_once('/').expect("absolute path");
@@ -1222,10 +1221,7 @@ where
             match target {
                 Some(ino) if ino != context.ino => {
                     let permit = self.reserve_writer(ino, &new_path)?;
-                    if editor != 0 {
-                        self.check_version(editor, &new_path, ino)?;
-                        replacement = Some(self.document(editor, &new_path));
-                    }
+                    self.check_version(editor, &new_path, ino)?;
                     Some(permit)
                 }
                 _ => None,
@@ -1235,8 +1231,14 @@ where
         };
         self.block(self.fs.rename_with_policy(&old_path, &new_path, no_replace))
             .map_err(fsp_from_io)?;
-        if let (Some(permit), Some(document)) = (source.as_mut(), replacement) {
-            permit.saved(document);
+        // ReplaceFileW can move the old document away first. Even if
+        // the destination was absent at lookup, this successful rename
+        // published a new inode for the saving editor's tracked path.
+        if editor != 0
+            && !case_only
+            && let Some(permit) = source.as_mut()
+        {
+            permit.saved(self.document(editor, &new_path));
         }
         self.paths.rename_prefix(&old_path, &new_path);
         context.set_path(new_path);

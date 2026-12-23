@@ -79,8 +79,24 @@ foreach ($variant in 'replace', 'backup') {
     Assert-BrewStaleSave { [IO.File]::Delete($replace) }
     Assert-BrewStaleSave { [IO.File]::Move($replace, "$replace.bak") }
     if ([IO.File]::ReadAllText($replace) -cne 'newer') { throw 'Lost the peer update' }
-    [IO.File]::Delete("$replace.tmp")
-    [IO.File]::Delete($replace)
+    # One reload, then two consecutive native saves. ReplaceFileW may
+    # move the original away before renaming the temporary file into place.
+    foreach ($round in 1..2) {
+        [IO.File]::WriteAllText("$replace.tmp", "own$round")
+        if ($variant -eq 'backup') {
+            [IO.File]::Replace("$replace.tmp", $replace, "$replace.$round.bak")
+            [IO.File]::Delete("$replace.$round.bak")
+        } else {
+            [IO.File]::Replace("$replace.tmp", $replace, [NullString]::Value)
+        }
+        if ([IO.File]::ReadAllText($remote) -cne "own$round") { throw 'Lost local save' }
+    }
+    [IO.File]::WriteAllText($replace, 'direct')
+    if ([IO.File]::ReadAllText($remote) -cne 'direct') { throw 'Write after ReplaceFileW failed' }
+    [IO.File]::WriteAllText($remote, 'peer')
+    Assert-BrewStaleSave { [IO.File]::WriteAllText($replace, 'draft') }
+    if ([IO.File]::ReadAllText($remote) -cne 'peer') { throw 'Lost update after local saves' }
+    [IO.File]::Delete($remote)
 }
 
 [IO.File]::WriteAllText($copy, $draft)

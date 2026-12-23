@@ -60,7 +60,7 @@ $exe = 'C:\BrewFS\brewfs-winfsp.exe'
 .\deploy\winfsp\test-save-conflicts.ps1 -Root 'X:\' -PeerRoot 'Y:\' -Mount X: -Exe $exe
 ```
 
-脚本检查同长度修改、连续重试、临时文件替换、带备份和不带备份的 `ReplaceFileW`、删除、改名和同名换 inode。确认旧稿被拒绝时原件和临时文件内容均保留，托盘数据包含文件名及 `version_conflict`。另存副本、重新读取后保存、本人刷盘后再开写句柄和连续保存应成功。测试只检查通知数据和离线模型，桌面通知还受 Windows 的显示策略影响。
+脚本检查同长度修改、连续重试、临时文件替换、带备份和不带备份的 `ReplaceFileW`、删除、改名和同名换 inode。确认旧稿被拒绝时原件和临时文件内容均保留，托盘数据包含文件名及 `version_conflict`。另存副本、重新读取后保存、本人刷盘后再开写句柄和不重读原件连续调用 `ReplaceFileW` 应成功。对端随后再次修改时，旧稿仍应被拒绝。测试只检查通知数据和离线模型，桌面通知还受 Windows 的显示策略影响。
 
 ## 2. 经审核的 WinFsp 外部用例
 
