@@ -30,6 +30,13 @@ impl Permit {
         }
     }
 
+    pub(super) async fn flushed(&self, document: &Document) {
+        self.writers
+            .versions
+            .saved(self.writers.store.as_ref(), document, self.ino)
+            .await;
+    }
+
     pub(super) fn saved(&mut self, document: Document) {
         self.saved = Some(document);
     }

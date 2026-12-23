@@ -49,34 +49,50 @@ if ($LASTEXITCODE -or !($status.entries | Where-Object {
     $_.state -eq 'version_conflict' -and $_.path.EndsWith("/$name")
 })) { throw 'Missing filename or stale-save event in the tray feed' }
 
-# A separate name keeps this check independent of an earlier event.
-# File.Replace calls ReplaceFileW, which may translate the underlying status.
-$replace = "$a.replace"
-$remote = "$b.replace"
-[IO.File]::WriteAllText($remote, 'base')
-if ([IO.File]::ReadAllText($replace) -cne 'base') { throw 'Missing replacement source' }
-[IO.File]::WriteAllText($remote, 'newer')
-[IO.File]::WriteAllText("$replace.tmp", 'draft')
-$refused = $false
-try {
-    [IO.File]::Replace("$replace.tmp", $replace, [NullString]::Value)
-} catch {
-    $refused = $true
+# File.Replace calls ReplaceFileW. A backup can change the Windows sequence
+# of delete/rename operations. Each case must produce its own named event.
+foreach ($variant in 'replace', 'backup') {
+    $replace = "$a.$variant"
+    $remote = "$b.$variant"
+    [IO.File]::WriteAllText($remote, 'base')
+    if ([IO.File]::ReadAllText($replace) -cne 'base') { throw 'Missing replacement source' }
+    [IO.File]::WriteAllText($remote, 'newer')
+    [IO.File]::WriteAllText("$replace.tmp", 'draft')
+    $refused = $false
+    try {
+        if ($variant -eq 'backup') {
+            [IO.File]::Replace("$replace.tmp", $replace, "$replace.bak")
+        } else {
+            [IO.File]::Replace("$replace.tmp", $replace, [NullString]::Value)
+        }
+    } catch {
+        $refused = $true
+    }
+    $events = & $Exe locks --mount $Mount --json | ConvertFrom-Json
+    if (!$refused -or $LASTEXITCODE -or !($events.entries | Where-Object {
+        $_.state -eq 'version_conflict' -and $_.path.EndsWith("/$name.$variant")
+    }) -or [IO.File]::ReadAllText($remote) -cne 'newer' -or
+        [IO.File]::ReadAllText("$replace.tmp") -cne 'draft' -or
+        [IO.File]::Exists("$replace.bak")) {
+        throw "ReplaceFileW ($variant) did not preserve both versions and notify the user"
+    }
+    Assert-BrewStaleSave { [IO.File]::Delete($replace) }
+    Assert-BrewStaleSave { [IO.File]::Move($replace, "$replace.bak") }
+    if ([IO.File]::ReadAllText($replace) -cne 'newer') { throw 'Lost the peer update' }
+    [IO.File]::Delete("$replace.tmp")
+    [IO.File]::Delete($replace)
 }
-$events = & $Exe locks --mount $Mount --json | ConvertFrom-Json
-if (!$refused -or $LASTEXITCODE -or !($events.entries | Where-Object {
-    $_.state -eq 'version_conflict' -and $_.path.EndsWith("/$name.replace")
-}) -or [IO.File]::ReadAllText($remote) -cne 'newer' -or
-    [IO.File]::ReadAllText("$replace.tmp") -cne 'draft') {
-    throw 'ReplaceFileW did not preserve both versions and notify the user'
-}
-[IO.File]::Delete("$replace.tmp")
-[IO.File]::Delete($remote)
 
 [IO.File]::WriteAllText($copy, $draft)
 if ([IO.File]::ReadAllText($copy) -cne $draft) { throw 'Save As failed' }
 if ([IO.File]::ReadAllText($a) -cne 'new!') { throw 'Reload failed' }
-[IO.File]::WriteAllText($a, 'edit')
+# An explicit flush publishes this editor's version before the last close.
+$writer = [IO.File]::Open($a, 'Open', 'ReadWrite', 'ReadWrite')
+try {
+    $writer.Write([Text.Encoding]::UTF8.GetBytes('edit'))
+    $writer.Flush($true)
+    [IO.File]::Open($a, 'Open', 'ReadWrite', 'ReadWrite').Dispose()
+} finally { $writer.Dispose() }
 [IO.File]::WriteAllText($a, 'next')
 if ([IO.File]::ReadAllText($b) -cne 'next') { throw 'Repeated own saves failed' }
 
@@ -90,4 +106,4 @@ if ([IO.File]::ReadAllText($a) -cne 'swap') { throw 'Replaced inode was lost' }
 if ([IO.File]::ReadAllText($b) -cne 'last') { throw 'Save after local replacement failed' }
 [IO.File]::Delete($copy)
 [IO.File]::Delete($a)
-"PASS $name same-size change, retries, rename, tray, Save As, reload and own saves"
+"PASS $name same-size change, retries, rename, ReplaceFileW with/without backup, tray, Save As, reload and own saves"

@@ -51,6 +51,7 @@ const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
 // Windows create options / access rights used by WinFsp.
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
+const DELETE_ACCESS: u32 = 0x0001_0000;
 const FILE_READ_DATA: u32 = 0x0000_0001;
 const FILE_WRITE_DATA: u32 = 0x0000_0002;
 const FILE_APPEND_DATA: u32 = 0x0000_0004;
@@ -576,14 +577,28 @@ where
         &self,
         path: String,
         name: Option<&str>,
-        flags: OpenFlags,
-        delete_on_close: bool,
+        granted_access: u32,
+        create_options: u32,
         creating: Option<u32>,
         file_info: &mut OpenFileInfo,
     ) -> winfsp::Result<WinFile<S>> {
         // Named streams use an existing ordinary handle for VFS permission
         // checks. Never pass create/truncate flags through to the base file.
-        let writable = flags.write;
+        let (read, write) = requested_access(granted_access);
+        let writable = if creating.is_some() {
+            create_options & FILE_DIRECTORY_FILE == 0
+        } else {
+            write
+        };
+        let create = creating.is_some() && writable && name.is_none();
+        let flags = OpenFlags {
+            read,
+            write: writable,
+            create,
+            exclusive: create,
+            ..OpenFlags::read_only()
+        };
+        let delete_on_close = create_options & FILE_DELETE_ON_CLOSE != 0;
         let opened = std::time::Instant::now();
         let (stat, file) = match self.block(self.fs.open(&path, flags)) {
             Ok(file) => (file.info().clone(), Some(file)),
@@ -613,7 +628,12 @@ where
         } else {
             0
         };
-        if writer.is_some() && !flags.create && editor != 0 {
+        // ReplaceFileW can open the old document with READ | DELETE, then
+        // rename it away or mark it for deletion before moving the draft.
+        // Reject a stale open before internal reads can look like a reload.
+        // Delete-only handles take their writer permit at the mutation.
+        if editor != 0 && !flags.create && (writer.is_some() || granted_access & DELETE_ACCESS != 0)
+        {
             self.check_version(editor, &path, ino)?;
         }
         let attrs = match creating {
@@ -751,16 +771,11 @@ where
     ) -> winfsp::Result<Self::FileContext> {
         self.require(permission::READ)?;
         let (path, stream) = self.resolve_name(file_name)?;
-        let (read, write) = requested_access(granted_access);
         self.open_context(
             path,
             stream.as_deref(),
-            OpenFlags {
-                read,
-                write,
-                ..OpenFlags::read_only()
-            },
-            create_options & FILE_DELETE_ON_CLOSE != 0,
+            granted_access,
+            create_options,
             None,
             file_info,
         )
@@ -791,19 +806,11 @@ where
             self.block(self.fs.mkdir_with_policy(&path, true))
                 .map_err(fsp_from_io)?;
         }
-        let (read, _) = requested_access(granted_access);
-        let flags = OpenFlags {
-            read,
-            write: !directory,
-            create: !directory && stream.is_none(),
-            exclusive: !directory && stream.is_none(),
-            ..OpenFlags::read_only()
-        };
         self.open_context(
             path,
             stream.as_deref(),
-            flags,
-            create_options & FILE_DELETE_ON_CLOSE != 0,
+            granted_access,
+            create_options,
             Some(file_attributes),
             file_info,
         )
@@ -904,6 +911,14 @@ where
             && let Some(file) = context.handle.lock().expect("handle lock").as_ref()
         {
             self.block(file.flush()).map_err(fsp_from_io)?;
+            // A second local handle can open before Cleanup. Rebase a
+            // tracked draft only while we still own its writer permit.
+            if context.editor != 0
+                && context.modified.load(Ordering::Acquire)
+                && let Some(permit) = context.writer.lock().expect("writer lock").as_ref()
+            {
+                self.block(permit.flushed(&self.document(context.editor, &context.path())));
+            }
         }
         self.get_file_info(context, file_info)
     }
@@ -1183,8 +1198,14 @@ where
         } else {
             None
         };
+        let pid = self.editor();
+        let editor = if pid != 0 { pid } else { context.editor };
+        if source.is_some() && !context.modified.load(Ordering::Acquire) {
+            self.check_version(editor, &old_path, context.ino)?;
+        }
         let mut replacement = None;
-        let _destination = if self.writers.is_some() && replace_if_exists && !case_only {
+        let mut no_replace = case_only || !replace_if_exists;
+        let _destination = if self.writers.is_some() && !no_replace {
             let (parent, name) = new_path.rsplit_once('/').expect("absolute path");
             let meta = self.fs.meta_layer();
             let target = self
@@ -1195,11 +1216,12 @@ where
                     meta.store().lookup(dir, name).await
                 })
                 .map_err(|error| fsp_from_io(crate::fs::meta_error_to_io(&new_path, error)))?;
+            // If a peer creates a destination after lookup, we have no
+            // reservation for it. Ask the metadata store to fail atomically.
+            no_replace = target.is_none();
             match target {
                 Some(ino) if ino != context.ino => {
                     let permit = self.reserve_writer(ino, &new_path)?;
-                    let pid = self.editor();
-                    let editor = if pid != 0 { pid } else { context.editor };
                     if editor != 0 {
                         self.check_version(editor, &new_path, ino)?;
                         replacement = Some(self.document(editor, &new_path));
@@ -1211,12 +1233,8 @@ where
         } else {
             None
         };
-        self.block(self.fs.rename_with_policy(
-            &old_path,
-            &new_path,
-            case_only || !replace_if_exists,
-        ))
-        .map_err(fsp_from_io)?;
+        self.block(self.fs.rename_with_policy(&old_path, &new_path, no_replace))
+            .map_err(fsp_from_io)?;
         if let (Some(permit), Some(document)) = (source.as_mut(), replacement) {
             permit.saved(document);
         }
@@ -1288,7 +1306,12 @@ where
             if !context.is_dir {
                 let mut writer = context.writer.lock().expect("writer lock");
                 if writer.is_none() {
-                    *writer = self.reserve_writer(context.ino, &context.path())?;
+                    let path = context.path();
+                    let permit = self.reserve_writer(context.ino, &path)?;
+                    if permit.is_some() && context.stream.is_none() {
+                        self.check_version(context.editor, &path, context.ino)?;
+                    }
+                    *writer = permit;
                 }
             }
         } else if !context.writable {
