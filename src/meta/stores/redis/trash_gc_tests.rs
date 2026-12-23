@@ -518,6 +518,87 @@ async fn redis_report_winfsp_attributes_streams_and_sparse_data() {
 }
 
 #[tokio::test]
+#[ignore = "uses a private Redis socket"]
+async fn redis_report_winfsp_stale_save() {
+    use crate::{
+        chunk::{layout::ChunkLayout, store::InMemoryBlockStore},
+        fs::{CallerIdentity, FileSystem, FileSystemConfig, OpenFlags},
+        winfsp_versions::{Document, Versions},
+    };
+    use std::time::Instant;
+
+    let db = tempfile::tempdir().unwrap();
+    let server = Server::start(db.path(), 1).await;
+    let objects = Arc::new(InMemoryBlockStore::new());
+    let mount = |client| {
+        FileSystem::from_components(
+            ChunkLayout::default(),
+            objects.clone(),
+            client,
+            FileSystemConfig::default().with_caller(CallerIdentity::root()),
+        )
+        .unwrap()
+    };
+    let owner = mount(test_client(&server, false).await);
+    let peer = mount(test_client(&server, false).await);
+    let path = "/budget.txt";
+    let mut first = owner.create(path).await.unwrap();
+    let ino = first.inode();
+    first.write_winfsp(b"orig", 0, false, false).await.unwrap();
+    first.flush().await.unwrap();
+    first.close().await.unwrap();
+
+    let versions = Versions::default();
+    let doc = Document::new(17, path, false);
+    let store = owner.meta_layer().store();
+    let mut read = owner.open(path, OpenFlags::read_only()).await.unwrap();
+    let mut data = [0; 4];
+    read.read_at(&mut data, 0).await.unwrap();
+    assert_eq!(&data, b"orig");
+    versions.read(doc.clone(), Instant::now(), read.info().attr());
+    read.close().await.unwrap();
+    assert!(versions.matches(store.as_ref(), &doc, ino).await.unwrap());
+
+    let mut other = peer.open(path, OpenFlags::write_only()).await.unwrap();
+    other.write_winfsp(b"peer", 0, false, false).await.unwrap();
+    assert!(other.flush_winfsp_cleanup().await.is_none());
+    other.close().await.unwrap();
+    for _ in 0..2 {
+        assert!(!versions.matches(store.as_ref(), &doc, ino).await.unwrap());
+    }
+    let mut fresh = owner.open(path, OpenFlags::read_only()).await.unwrap();
+    fresh.read_at(&mut data, 0).await.unwrap();
+    assert_eq!(&data, b"peer");
+    versions.read(doc.clone(), Instant::now(), fresh.info().attr());
+    fresh.close().await.unwrap();
+    assert!(versions.matches(store.as_ref(), &doc, ino).await.unwrap());
+    let mut local = owner.open(path, OpenFlags::write_only()).await.unwrap();
+    local.write_winfsp(b"mine", 0, false, false).await.unwrap();
+    local.flush().await.unwrap();
+    versions.saved(store.as_ref(), &doc, ino).await;
+    local.close().await.unwrap();
+    assert!(versions.matches(store.as_ref(), &doc, ino).await.unwrap());
+
+    let mut temp = peer.create("/tmp").await.unwrap();
+    let replacement = temp.inode();
+    temp.close().await.unwrap();
+    peer.rename_with_policy("/tmp", path, false).await.unwrap();
+    assert!(
+        !versions
+            .matches(store.as_ref(), &doc, replacement)
+            .await
+            .unwrap()
+    );
+    versions.saved(store.as_ref(), &doc, replacement).await;
+    assert!(
+        versions
+            .matches(store.as_ref(), &doc, replacement)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn redis_report_winfsp_peer_truncate_regrow() {
     use crate::{
         chunk::{layout::ChunkLayout, store::InMemoryBlockStore},

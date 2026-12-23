@@ -374,7 +374,10 @@ impl Window {
             uFlags: NIF_INFO,
             szInfoTitle: fixed(&format!("{prefix}{}", notice.title)),
             szInfo: fixed(&notice.text),
-            dwInfoFlags: if matches!(notice.kind, Kind::Blocked | Kind::Offline | Kind::Unknown) {
+            dwInfoFlags: if matches!(
+                notice.kind,
+                Kind::Blocked | Kind::Stale | Kind::Offline | Kind::Unknown
+            ) {
                 NIIF_WARNING
             } else {
                 NIIF_INFO
@@ -410,6 +413,7 @@ impl Window {
             SendMessageW(self.list, LVM_DELETEALLITEMS, 0, 0);
         }
         let mut blocked = 0;
+        let mut stale = 0;
         let mut unknown = 0;
         if let Some(snapshot) = status {
             for (n, row) in snapshot.entries.iter().enumerate() {
@@ -424,6 +428,10 @@ impl Window {
                 };
                 let (state, owner) = match row.state {
                     LockState::Mine => ("本机正在写", "当前挂载"),
+                    LockState::VersionConflict => {
+                        stale += 1;
+                        ("版本冲突", "请另存为副本")
+                    }
                     LockState::Unknown => {
                         unknown += 1;
                         ("状态未知", "—")
@@ -483,7 +491,7 @@ impl Window {
             None => "连接中断，状态未知".into(),
             Some(s) if !s.enabled => format!("{}  ·  未启用跨挂载写锁", s.mount_point),
             Some(s) => format!(
-                "{}  ·  {} 个占用冲突，{} 个状态未知{}",
+                "{}  ·  {stale} 个版本冲突，{} 个占用冲突，{} 个状态未知{}",
                 s.mount_point,
                 blocked,
                 unknown,
@@ -495,7 +503,7 @@ impl Window {
             ),
         };
         self.tip = format!("BrewFS · {summary}");
-        self.warning = status.is_none() || unknown + blocked > 0;
+        self.warning = status.is_none() || unknown + blocked + stale > 0;
         let heading = if self.demo {
             format!(
                 "演示  {}/{}    ·    {summary}    ·    虚构数据，不会挂载磁盘",

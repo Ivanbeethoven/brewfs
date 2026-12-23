@@ -5,6 +5,7 @@ use std::collections::HashMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Blocked,
+    Stale,
     Released,
     Brief,
     Unknown,
@@ -90,6 +91,7 @@ impl History {
         let mut changes = Vec::new();
         let mut changed_files = Vec::new();
         let mut tracked = Vec::new();
+        let mut stale = Vec::new();
         for row in &status.entries {
             if row.state == LockState::Mine {
                 continue;
@@ -97,6 +99,12 @@ impl History {
             let key = (row.ino, row.event);
             let old = self.seen.get(&key).copied();
             active.insert(key, row.state);
+            if row.state == LockState::VersionConflict {
+                if old.is_none() {
+                    stale.push(row);
+                }
+                continue;
+            }
             if row.state != LockState::Released {
                 tracked.push(row);
             }
@@ -135,6 +143,17 @@ impl History {
         }
         self.seen = active;
         self.last_files = filenames(&tracked, status);
+        // Never bury Save As instructions in an unrelated release summary.
+        if !stale.is_empty() {
+            return Some(Notice {
+                kind: Kind::Stale,
+                title: "文件已更新，已阻止覆盖",
+                text: format!(
+                    "{}请先将当前草稿另存为副本，再重新打开原文件核对更改。",
+                    filenames(&stale, status)
+                ),
+            });
+        }
         let mut notice = match changes.len() {
             0 if recovered => Some(Notice {
                 kind: Kind::Online,
@@ -158,7 +177,7 @@ impl History {
     }
 }
 
-pub(super) const STEPS: usize = 7;
+pub(super) const STEPS: usize = 8;
 pub(super) fn sample(step: usize, now: i64) -> Option<LockStatus> {
     let row = |ino, state, path: &str, age| LockView {
         ino,
@@ -176,6 +195,7 @@ pub(super) fn sample(step: usize, now: i64) -> Option<LockStatus> {
         2 => entries.push(row(3, Released, "/项目/进度表.xlsx", 700)),
         3 => entries.push(row(4, Unknown, "/项目/合同.docx", 7000)),
         4 => return None,
+        7 => entries.push(row(7, VersionConflict, "/项目/报价单.xlsx", 0)),
         _ => {
             entries.push(row(5, Blocked, "/项目/报价单.xlsx", 8000));
             entries.push(row(6, Blocked, "/项目/设计稿.pdf", 8000));
@@ -210,13 +230,25 @@ pub(super) fn preview(step: usize, now: i64) -> (Option<LockStatus>, Notice) {
 pub(super) fn check() -> anyhow::Result<()> {
     use Kind::*;
     let now = 1_000_000;
-    for (index, expected) in [Blocked, Released, Brief, Unknown, Offline, Online, Multiple]
-        .into_iter()
-        .enumerate()
+    for (index, expected) in [
+        Blocked, Released, Brief, Unknown, Offline, Online, Multiple, Stale,
+    ]
+    .into_iter()
+    .enumerate()
     {
         let notice = preview(index, now).1;
         anyhow::ensure!(notice.kind == expected && notice.text.starts_with("文件名　"));
     }
+    let mut conflict = sample(7, now).unwrap();
+    conflict.entries.extend(sample(6, now).unwrap().entries);
+    let mut mixed = History::default();
+    let warning = mixed.update(Some(&conflict), now).unwrap();
+    anyhow::ensure!(
+        warning.kind == Stale
+            && warning.text.contains("报价单.xlsx")
+            && warning.text.contains("另存为副本")
+    );
+    anyhow::ensure!(mixed.update(Some(&conflict), now).is_none());
     let mut same = sample(6, now).unwrap();
     same.entries[2].path = "/归档/报价单.xlsx".into();
     let multiple = History::default().update(Some(&same), now).unwrap();

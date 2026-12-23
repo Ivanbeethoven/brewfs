@@ -51,6 +51,10 @@ pub mod winfsp_recovery;
 #[path = "winfsp/security.rs"]
 pub(crate) mod winfsp_security;
 
+#[cfg(any(test, all(feature = "winfsp", windows)))]
+#[path = "winfsp/versions.rs"]
+pub(crate) mod winfsp_versions;
+
 pub(crate) mod tikv_transaction;
 pub(crate) mod utils;
 

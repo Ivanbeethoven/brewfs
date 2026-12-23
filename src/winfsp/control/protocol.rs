@@ -99,6 +99,7 @@ pub enum LockState {
     Blocked,
     Unknown,
     Released,
+    VersionConflict,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

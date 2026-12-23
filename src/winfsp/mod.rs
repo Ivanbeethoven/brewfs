@@ -18,6 +18,7 @@ pub mod tray;
 mod writers;
 
 use crate::winfsp_data as data;
+use crate::winfsp_versions::Document;
 use std::ffi::{OsStr, c_void};
 use std::io::{self, ErrorKind};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -68,6 +69,7 @@ const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
 const STATUS_OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
 const STATUS_ACCESS_DENIED: u32 = 0xC000_0022;
 const STATUS_SHARING_VIOLATION: u32 = 0xC000_0043;
+const STATUS_REVISION_MISMATCH: u32 = 0xC000_0059;
 const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
 const STATUS_FILE_IS_A_DIRECTORY: u32 = 0xC000_00BA;
 const STATUS_NOT_A_DIRECTORY: u32 = 0xC000_0103;
@@ -272,6 +274,10 @@ where
     stream: Option<data::Stream>,
     writable: bool,
     writer: StdMutex<Option<writers::Permit>>,
+    editor: u32,
+    opened: std::time::Instant,
+    observed: AtomicBool,
+    modified: AtomicBool,
     stream_error: StdMutex<Option<ErrorKind>>,
     pending_cleanup: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     attributes: AtomicU32,
@@ -393,6 +399,37 @@ where
                 tracing::warn!(ino=context.ino,%error,"WinFsp close failed");
             }
         }
+    }
+
+    fn document(&self, pid: u32, path: &str) -> Document {
+        Document::new(pid, path, self.fs.meta_layer().options().case_insensitive)
+    }
+
+    // Only called from synchronous WinFsp create/open and rename callbacks.
+    // Capture the origin here: later cached I/O can run in a system process.
+    fn editor(&self) -> u32 {
+        if self.writers.is_none() {
+            return 0;
+        }
+        // SAFETY: the dispatcher owns a live create or rename request.
+        unsafe { winfsp_sys::FspFileSystemOperationProcessIdF() }
+    }
+
+    fn check_version(&self, pid: u32, path: &str, ino: i64) -> winfsp::Result<()> {
+        if let Some(writers) = &self.writers
+            && pid != 0
+            && !self
+                .block(writers.versions.matches(
+                    self.fs.meta_layer().store().as_ref(),
+                    &self.document(pid, path),
+                    ino,
+                ))
+                .map_err(|e| fsp_from_io(crate::fs::meta_error_to_io(path, e)))?
+        {
+            writers.conflicts.stale(ino, path);
+            return Err(FspError::NTSTATUS(STATUS_REVISION_MISMATCH as i32));
+        }
+        Ok(())
     }
 
     fn remember_path(&self, ino: i64, path: &str) {
@@ -547,6 +584,7 @@ where
         // Named streams use an existing ordinary handle for VFS permission
         // checks. Never pass create/truncate flags through to the base file.
         let writable = flags.write;
+        let opened = std::time::Instant::now();
         let (stat, file) = match self.block(self.fs.open(&path, flags)) {
             Ok(file) => (file.info().clone(), Some(file)),
             Err(e)
@@ -570,6 +608,14 @@ where
         } else {
             None
         };
+        let editor = if file.is_some() && name.is_none() {
+            self.editor()
+        } else {
+            0
+        };
+        if writer.is_some() && !flags.create && editor != 0 {
+            self.check_version(editor, &path, ino)?;
+        }
         let attrs = match creating {
             Some(bits) if name.is_none() => {
                 let attrs = if bits == u32::MAX {
@@ -616,6 +662,10 @@ where
             stream,
             writable,
             writer: StdMutex::new(writer),
+            editor,
+            opened,
+            observed: AtomicBool::new(false),
+            modified: AtomicBool::new(false),
             stream_error: StdMutex::new(None),
             pending_cleanup: StdMutex::new(None),
             attributes: AtomicU32::new(attrs),
@@ -804,6 +854,14 @@ where
                 tracing::warn!(path, %error, "winfsp cleanup delete failed");
             }
         }
+        if !requested_delete
+            && context.editor != 0
+            && context.modified.load(Ordering::Acquire)
+            && !self.fs.upload_cancelled(context.ino)
+            && let Some(permit) = context.writer.lock().expect("writer lock").as_mut()
+        {
+            permit.saved(self.document(context.editor, &context.path()));
+        }
         // Last user handle, not eventual kernel Close, ends the reservation.
         // A deferred upload transfers its reservation to close_handle.
         if context
@@ -987,6 +1045,7 @@ where
             file_info.allocation_size = 0;
         } else {
             self.block(file.truncate(0)).map_err(fsp_from_io)?;
+            context.modified.store(true, Ordering::Release);
             if file_attributes != u32::MAX
                 && (replace_file_attributes || file_attributes & data::MASK != 0)
             {
@@ -1119,11 +1178,12 @@ where
         }
         // Editors often replace a file via a temporary sibling. Hold the
         // source and the current target through the namespace operation.
-        let _source = if !context.is_dir {
+        let mut source = if !context.is_dir {
             self.reserve_writer(context.ino, &old_path)?
         } else {
             None
         };
+        let mut replacement = None;
         let _destination = if self.writers.is_some() && replace_if_exists && !case_only {
             let (parent, name) = new_path.rsplit_once('/').expect("absolute path");
             let meta = self.fs.meta_layer();
@@ -1136,7 +1196,16 @@ where
                 })
                 .map_err(|error| fsp_from_io(crate::fs::meta_error_to_io(&new_path, error)))?;
             match target {
-                Some(ino) if ino != context.ino => self.reserve_writer(ino, &new_path)?,
+                Some(ino) if ino != context.ino => {
+                    let permit = self.reserve_writer(ino, &new_path)?;
+                    let pid = self.editor();
+                    let editor = if pid != 0 { pid } else { context.editor };
+                    if editor != 0 {
+                        self.check_version(editor, &new_path, ino)?;
+                        replacement = Some(self.document(editor, &new_path));
+                    }
+                    Some(permit)
+                }
                 _ => None,
             }
         } else {
@@ -1148,6 +1217,9 @@ where
             case_only || !replace_if_exists,
         ))
         .map_err(fsp_from_io)?;
+        if let (Some(permit), Some(document)) = (source.as_mut(), replacement) {
+            permit.saved(document);
+        }
         self.paths.rename_prefix(&old_path, &new_path);
         context.set_path(new_path);
         Ok(())
@@ -1253,8 +1325,11 @@ where
                 set_allocation_size,
             )))?
         } else {
-            self.block(file.set_size_winfsp(new_size, set_allocation_size))
-                .map_err(fsp_from_io)?
+            let size = self
+                .block(file.set_size_winfsp(new_size, set_allocation_size))
+                .map_err(fsp_from_io)?;
+            context.modified.store(true, Ordering::Release);
+            size
         };
         *file_info = file_info_from_stat(file.info());
         apply_attributes(file_info, context.attributes.load(Ordering::Acquire));
@@ -1286,6 +1361,19 @@ where
         let read = self
             .block(file.read_at(buffer, offset))
             .map_err(fsp_from_io)?;
+        if context.editor != 0
+            && (read != 0 || (offset == 0 && !buffer.is_empty() && file.info().size() == 0))
+            && !context.observed.load(Ordering::Relaxed)
+            && !context.modified.load(Ordering::Acquire)
+            && let Some(writers) = &self.writers
+        {
+            writers.versions.read(
+                self.document(context.editor, &context.path()),
+                context.opened,
+                file.info().attr(),
+            );
+            context.observed.store(true, Ordering::Relaxed);
+        }
         Ok(read as u32)
     }
 
@@ -1326,6 +1414,7 @@ where
         info.file_size = eof;
         info.allocation_size = eof.div_ceil(4096) * 4096;
         if written != 0 {
+            context.modified.store(true, Ordering::Release);
             info.last_write_time = now_filetime();
             info.change_time = info.last_write_time;
         }

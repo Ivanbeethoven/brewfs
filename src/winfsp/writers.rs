@@ -3,6 +3,7 @@
 use crate::meta::MetaStore;
 use crate::meta::file_lock::FileLockType;
 use crate::meta::store::MetaError;
+use crate::winfsp_versions::{Document, Versions};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -16,6 +17,7 @@ pub(super) struct Permit {
     writers: Arc<Writers>,
     runtime: tokio::runtime::Handle,
     ino: i64,
+    saved: Option<Document>,
 }
 
 impl Permit {
@@ -24,7 +26,12 @@ impl Permit {
             writers,
             runtime,
             ino,
+            saved: None,
         }
+    }
+
+    pub(super) fn saved(&mut self, document: Document) {
+        self.saved = Some(document);
     }
 }
 
@@ -32,13 +39,22 @@ impl Drop for Permit {
     fn drop(&mut self) {
         let writers = self.writers.clone();
         let ino = self.ino;
+        let saved = self.saved.take();
+        let finish = async move {
+            if let Some(key) = saved {
+                writers
+                    .versions
+                    .saved(writers.store.as_ref(), &key, ino)
+                    .await;
+            }
+            writers.release(ino).await;
+        };
         // Normal WinFsp callbacks run on dispatcher threads. A deferred
         // close already runs inside Tokio and must not nest block_on.
         if tokio::runtime::Handle::try_current().is_ok() {
-            self.runtime
-                .spawn(async move { writers.release(ino).await });
+            self.runtime.spawn(finish);
         } else {
-            self.runtime.block_on(writers.release(ino));
+            self.runtime.block_on(finish);
         }
     }
 }
@@ -47,6 +63,7 @@ pub(super) struct Writers {
     store: Arc<dyn MetaStore>,
     counts: [Mutex<HashMap<i64, (usize, i64)>>; SHARDS],
     pub(super) conflicts: super::peer_locks::Conflicts,
+    pub(super) versions: Versions,
 }
 
 impl Writers {
@@ -55,6 +72,7 @@ impl Writers {
             store,
             counts: std::array::from_fn(|_| Mutex::new(HashMap::new())),
             conflicts: Default::default(),
+            versions: Versions::default(),
         }
     }
 

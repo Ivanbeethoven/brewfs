@@ -1250,7 +1250,9 @@ impl ControlHandler for UploadMonitor {
                     let (local, partial) = writers.local();
                     status.partial = partial;
                     for (ino, since_ms) in local {
-                        status.entries.retain(|row| row.ino != ino);
+                        status.entries.retain(|row| {
+                            row.ino != ino || row.state == LockState::VersionConflict
+                        });
                         status.entries.push(LockView {
                             ino,
                             since_ms,

@@ -153,6 +153,14 @@ pub(super) struct Conflicts {
 
 impl Conflicts {
     pub(super) fn record(&self, ino: i64, path: &str) {
+        self.push(ino, path, LockState::Blocked);
+    }
+
+    pub(super) fn stale(&self, ino: i64, path: &str) {
+        self.push(ino, path, LockState::VersionConflict);
+    }
+
+    fn push(&self, ino: i64, path: &str, state: LockState) {
         // Notify coalesces retries. An older conflict may be dormant after
         // a local handoff, so retries must also wake a sleeping observer.
         let mut rows = self.queue.lock().expect("lock history");
@@ -163,7 +171,17 @@ impl Conflicts {
             + 1;
         if let Some(index) = rows.iter().position(|row| row.view.ino == ino) {
             let mut old = rows.remove(index).expect("existing lock");
-            if old.view.state != LockState::Released {
+            if state == LockState::VersionConflict
+                && old.view.state == state
+                && old.view.path == path
+                && old.changed.elapsed() < Duration::from_secs(3)
+            {
+                rows.push_front(old);
+                return;
+            }
+            if state == LockState::Blocked
+                && matches!(old.view.state, LockState::Blocked | LockState::Unknown)
+            {
                 old.revision = revision;
                 old.changed = Instant::now();
                 old.view.path = path.to_owned();
@@ -179,7 +197,7 @@ impl Conflicts {
             view: LockView {
                 ino,
                 path: path.to_owned(),
-                state: LockState::Blocked,
+                state,
                 owner: String::new(),
                 since_ms: chrono::Utc::now().timestamp_millis(),
                 event: revision,
@@ -219,14 +237,19 @@ impl Conflicts {
             let mut rows = self.queue.lock().expect("lock history");
             rows.retain(|r| {
                 r.changed.elapsed()
-                    < if r.view.state == LockState::Released {
+                    < if matches!(
+                        r.view.state,
+                        LockState::Released | LockState::VersionConflict
+                    ) {
                         RECENT
                     } else {
                         MAX_AGE
                     }
             });
             rows.iter()
-                .filter(|r| r.view.state != LockState::Released)
+                // A stale document is not a live flock. A free lock must
+                // never turn the Save As warning into an all-clear.
+                .filter(|r| matches!(r.view.state, LockState::Blocked | LockState::Unknown))
                 .map(|r| (r.view.ino, r.revision))
                 .collect()
         };
@@ -281,6 +304,19 @@ mod tests {
         let rows = history.queue.lock().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].view.event, 3);
+    }
+
+    #[test]
+    fn stale_save_replaces_a_pending_probe_and_coalesces_retries() {
+        let history = Conflicts::default();
+        history.record(7, "/example");
+        history.stale(7, "/example");
+        history.stale(7, "/example");
+        history.apply(&[(7, 1)], Some(vec![None]));
+        let rows = history.queue.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].view.event, 2);
+        assert_eq!(rows[0].view.state, LockState::VersionConflict);
     }
 
     #[test]

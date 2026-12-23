@@ -50,6 +50,18 @@ $id = [guid](Read-Host '输入 A 显示的 RunId')
 
 写锁跟随打开的文件句柄。应用需要主动以只读方式重开。只在保存时打开文件的编辑器仍可能同时保留两份草稿，详见[多人编辑和托盘](../operations/windows-client.md#locks)。
 
+### 编辑器关闭读句柄后的旧稿保护
+
+使用两份独立的 Redis 测试挂载，在一台电脑的 PowerShell 7 中运行。以下命令的 `-Mount` 是第一个挂载的实际盘符，两个根目录指向同一测试目录。
+
+```powershell
+$exe = 'C:\BrewFS\brewfs-winfsp.exe'
+& $exe tray --self-test
+.\deploy\winfsp\test-save-conflicts.ps1 -Root 'X:\' -PeerRoot 'Y:\' -Mount X: -Exe $exe
+```
+
+脚本检查同长度修改、连续重试、临时文件替换和同名换 inode。确认旧稿被拒绝时原件和临时文件内容均保留，托盘数据包含文件名及 `version_conflict`。另存副本、重新读取后保存、本人连续保存应成功。测试只检查通知数据和离线模型，桌面通知还受 Windows 的显示策略影响。
+
 ## 2. 经审核的 WinFsp 外部用例
 
 官方说明提醒该工具可能导致进程挂起或数据损坏。使用可重建的隔离测试机，按发布页 SHA-256 核对工具。只在一次性空子目录打开 `--external`，不要运行其默认的内部模式。用 `--list` 查看可选项。避免在包含其他文件的目录运行枚举测试，部分用例对目录内容有精确断言。
