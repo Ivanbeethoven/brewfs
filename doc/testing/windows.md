@@ -27,6 +27,29 @@ foreach ($round in 1..3) {
 
 单机进程恢复另按[单 Redis 验收](../operations/redis-standalone.md#checks)执行。记录进程退出时间、入口重新可用时间和客户端观察到的结果。检查另一端不能写入、原句柄可继续保存、关闭后另一端可接手。拦截第二个写者时共享冲突与普通 I/O 错误要分开计数。
 
+### 两台电脑同时争写同一个文件
+
+两台电脑都要用同版本 WinFsp 客户端、同一 Redis 卷和数据桶、独立缓存，并保持默认的 `BREWFS_WINFSP_SINGLE_WRITER=1`。两端都要有读写权限。可以让 A 挂整卷，B 用 `--subdir /team/project` 挂已建好的子目录。下面两个路径必须指向同一测试目录。
+
+分别在两台电脑的 PowerShell 7 中从仓库根目录执行。A 先生成并告知 B 本轮 ID，B 在 120 秒内启动。每次重测换新 ID。
+
+```powershell
+# 电脑 A
+$id = [guid]::NewGuid()
+Write-Host "RunId $id"
+.\deploy\winfsp\test-shared-writers.ps1 -Role A -Root 'X:\team\project' -RunId $id -TimeoutSeconds 120
+```
+
+```powershell
+# 电脑 B
+$id = [guid](Read-Host '输入 A 显示的 RunId')
+.\deploy\winfsp\test-shared-writers.ps1 -Role B -Root 'Y:\' -RunId $id -TimeoutSeconds 120
+```
+
+每轮两端竞争同一文件，只有一端能取得写句柄。另一端应收到 Windows 共享冲突（错误 32），以只读方式打开后能读到刚提交的内容。原写入端关闭后，双方交换角色再查一次。两边都显示 `PASS`、`first_wins` 之和等于轮数才算通过。超时、权限不足和普通 I/O 错误均算失败。脚本会保留独立的 `brewfs-writers-<ID>` 测试目录，供排查后在隔离卷中清理。
+
+写锁跟随打开的文件句柄。应用需要主动以只读方式重开。只在保存时打开文件的编辑器仍可能同时保留两份草稿，详见[多人编辑和托盘](../operations/windows-client.md#locks)。
+
 ## 2. 经审核的 WinFsp 外部用例
 
 官方说明提醒该工具可能导致进程挂起或数据损坏。使用可重建的隔离测试机，按发布页 SHA-256 核对工具。只在一次性空子目录打开 `--external`，不要运行其默认的内部模式。用 `--list` 查看可选项。避免在包含其他文件的目录运行枚举测试，部分用例对目录内容有精确断言。
