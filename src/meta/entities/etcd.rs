@@ -118,6 +118,35 @@ impl EtcdEntryInfo {
     }
 }
 
+impl EtcdForwardEntry {
+    pub fn resolved_entry_type(&self) -> EntryType {
+        if let Some(entry_type) = &self.entry_type {
+            entry_type.clone()
+        } else if self.is_file {
+            EntryType::File
+        } else {
+            EntryType::Directory
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EtcdPlock {
+    pub sid: Uuid,
+    pub owner: i64,
+    pub records: Vec<PlockRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "rkyv-serialization",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+pub struct EtcdLinkParent {
+    pub parent_inode: i64,
+    pub entry_name: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,33 +190,4 @@ mod tests {
         assert_eq!(attr.kind, FileType::File);
         assert_eq!(attr.rdev, 0);
     }
-}
-
-impl EtcdForwardEntry {
-    pub fn resolved_entry_type(&self) -> EntryType {
-        if let Some(entry_type) = &self.entry_type {
-            entry_type.clone()
-        } else if self.is_file {
-            EntryType::File
-        } else {
-            EntryType::Directory
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EtcdPlock {
-    pub sid: Uuid,
-    pub owner: i64,
-    pub records: Vec<PlockRecord>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(
-    feature = "rkyv-serialization",
-    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
-)]
-pub struct EtcdLinkParent {
-    pub parent_inode: i64,
-    pub entry_name: String,
 }

@@ -118,6 +118,27 @@ impl DirtySliceKey {
     }
 }
 
+/// State machine for a dirty slice in the write-back cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DirtySliceState {
+    /// Slice is still being written to in memory.
+    Open,
+    /// Slice has been sealed (frozen) and persisted to local SSD.
+    Sealed,
+    /// Slice is being uploaded to the object store.
+    Uploading,
+    /// Upload complete, awaiting metadata commit.
+    Uploaded,
+    /// Metadata commit in progress.
+    Committing,
+    /// Fully committed — globally visible.
+    Committed,
+    /// Upload or commit failed, eligible for retry.
+    Failed,
+    /// Invalidated by truncate or overwrite — pending GC.
+    Obsolete,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,25 +203,4 @@ mod tests {
         assert_eq!(length, 8192);
         assert_eq!(volume_scope.as_deref(), Some("abc123"));
     }
-}
-
-/// State machine for a dirty slice in the write-back cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum DirtySliceState {
-    /// Slice is still being written to in memory.
-    Open,
-    /// Slice has been sealed (frozen) and persisted to local SSD.
-    Sealed,
-    /// Slice is being uploaded to the object store.
-    Uploading,
-    /// Upload complete, awaiting metadata commit.
-    Uploaded,
-    /// Metadata commit in progress.
-    Committing,
-    /// Fully committed — globally visible.
-    Committed,
-    /// Upload or commit failed, eligible for retry.
-    Failed,
-    /// Invalidated by truncate or overwrite — pending GC.
-    Obsolete,
 }

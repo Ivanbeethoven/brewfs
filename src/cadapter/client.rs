@@ -181,170 +181,6 @@ pub trait ObjectBackend: Send + Sync {
     async fn delete_object(&self, key: &str) -> Result<()>;
 }
 
-#[cfg(test)]
-mod bounded_size_tests {
-    use super::super::read_observer::Ledger;
-    use super::*;
-
-    struct NoMetadataBackend;
-
-    #[async_trait]
-    impl ObjectBackend for NoMetadataBackend {
-        async fn put_object(&self, _: &str, _: &[u8]) -> Result<()> {
-            panic!("readonly")
-        }
-        async fn get_object(&self, _: &str) -> Result<Option<Vec<u8>>> {
-            panic!("bounded metadata must never fall back to whole GET")
-        }
-        async fn get_object_range(&self, _: &str, _: u64, _: &mut [u8]) -> Result<usize> {
-            panic!("bounded metadata must not fetch object bytes")
-        }
-        async fn get_etag(&self, _: &str) -> Result<String> {
-            panic!("no etag fallback")
-        }
-        async fn delete_object(&self, _: &str) -> Result<()> {
-            panic!("readonly")
-        }
-    }
-
-    struct MetadataBackend;
-
-    #[async_trait]
-    impl ObjectBackend for MetadataBackend {
-        async fn put_object(&self, _: &str, _: &[u8]) -> Result<()> {
-            panic!("readonly")
-        }
-        async fn get_object(&self, _: &str) -> Result<Option<Vec<u8>>> {
-            panic!("no GET")
-        }
-        async fn get_object_range(&self, _: &str, _: u64, _: &mut [u8]) -> Result<usize> {
-            panic!("no range")
-        }
-        async fn get_etag(&self, _: &str) -> Result<String> {
-            panic!("no etag")
-        }
-        async fn delete_object(&self, _: &str) -> Result<()> {
-            panic!("readonly")
-        }
-        async fn get_object_size_bounded(&self, key: &str) -> Result<Option<u64>> {
-            match key {
-                "present" => Ok(Some(1_u64 << 40)),
-                "missing" => Ok(None),
-                "corrupt" => Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "invalid length",
-                )
-                .into()),
-                "denied" => {
-                    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied").into())
-                }
-                "pending" => futures_util::future::pending().await,
-                _ => panic!("unexpected key"),
-            }
-        }
-    }
-
-    fn observed<B: ObjectBackend>(backend: B) -> (ObjectClient<B>, Arc<ReadObserver>, ReadContext) {
-        let observer = Arc::new(ReadObserver::default());
-        let client = ObjectClient::new(backend).with_read_observer(
-            Arc::clone(&observer),
-            Engine::Packed,
-            Phase::Startup,
-            Origin::Demand,
-        );
-        let context = client.read_context(ReadClass::ContainerIndex).unwrap();
-        (client, observer, context)
-    }
-
-    #[tokio::test]
-    async fn bounded_size_default_is_unsupported_without_whole_get() {
-        let (client, observer, context) = observed(NoMetadataBackend);
-        let error = client
-            .typed_object_size(ReadClass::ContainerIndex, "present")
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<std::io::Error>().unwrap().kind(),
-            std::io::ErrorKind::Unsupported
-        );
-        let snapshot = observer.snapshot();
-        for ledger in [Ledger::ValidatedFetch, Ledger::BackendBody] {
-            let row = &snapshot.rows[&(ledger, context)];
-            assert_eq!(
-                (row.started, row.failed, row.inflight, row.received),
-                (1, 1, 0, 0)
-            );
-            assert!(row.conserved());
-        }
-    }
-
-    #[tokio::test]
-    async fn bounded_size_observer_preserves_presence_errors_and_zero_payload_bytes() {
-        let (client, observer, context) = observed(MetadataBackend);
-        assert_eq!(
-            client
-                .typed_object_size(ReadClass::ContainerIndex, "present")
-                .await
-                .unwrap(),
-            Some(1_u64 << 40)
-        );
-        assert_eq!(
-            client
-                .typed_object_size(ReadClass::ContainerIndex, "missing")
-                .await
-                .unwrap(),
-            None
-        );
-        for (key, kind) in [
-            ("corrupt", std::io::ErrorKind::InvalidData),
-            ("denied", std::io::ErrorKind::PermissionDenied),
-        ] {
-            let error = client
-                .typed_object_size(ReadClass::ContainerIndex, key)
-                .await
-                .unwrap_err();
-            assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), kind);
-        }
-        let snapshot = observer.snapshot();
-        assert!(!snapshot.http_observed);
-        for ledger in [Ledger::ValidatedFetch, Ledger::BackendBody] {
-            let row = &snapshot.rows[&(ledger, context)];
-            assert_eq!(
-                (
-                    row.started,
-                    row.success,
-                    row.failed,
-                    row.cancelled,
-                    row.inflight
-                ),
-                (4, 2, 2, 0, 0)
-            );
-            assert_eq!(
-                (row.requested, row.received, row.logical_delivered),
-                (0, 0, 0)
-            );
-            assert_eq!(row.failure_reasons[&FailureClass::Schema], 1);
-            assert_eq!(row.failure_reasons[&FailureClass::Backend], 1);
-            assert!(row.conserved());
-        }
-    }
-
-    #[tokio::test]
-    async fn bounded_size_cancelled_future_retires_both_owned_guards() {
-        let (client, observer, context) = observed(MetadataBackend);
-        let future = client.typed_object_size(ReadClass::ContainerIndex, "pending");
-        let mut future = Box::pin(future);
-        assert!(futures_util::poll!(future.as_mut()).is_pending());
-        drop(future);
-        let snapshot = observer.snapshot();
-        for ledger in [Ledger::ValidatedFetch, Ledger::BackendBody] {
-            let row = &snapshot.rows[&(ledger, context)];
-            assert_eq!((row.started, row.cancelled, row.inflight), (1, 1, 0));
-            assert!(row.conserved());
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct ObjectClient<B: ObjectBackend> {
     backend: B,
@@ -938,5 +774,169 @@ impl<B: ObjectBackend> ObjectClient<B> {
     #[allow(dead_code)]
     pub async fn delete_object(&self, key: &str) -> Result<()> {
         self.backend.delete_object(key).await
+    }
+}
+
+#[cfg(test)]
+mod bounded_size_tests {
+    use super::super::read_observer::Ledger;
+    use super::*;
+
+    struct NoMetadataBackend;
+
+    #[async_trait]
+    impl ObjectBackend for NoMetadataBackend {
+        async fn put_object(&self, _: &str, _: &[u8]) -> Result<()> {
+            panic!("readonly")
+        }
+        async fn get_object(&self, _: &str) -> Result<Option<Vec<u8>>> {
+            panic!("bounded metadata must never fall back to whole GET")
+        }
+        async fn get_object_range(&self, _: &str, _: u64, _: &mut [u8]) -> Result<usize> {
+            panic!("bounded metadata must not fetch object bytes")
+        }
+        async fn get_etag(&self, _: &str) -> Result<String> {
+            panic!("no etag fallback")
+        }
+        async fn delete_object(&self, _: &str) -> Result<()> {
+            panic!("readonly")
+        }
+    }
+
+    struct MetadataBackend;
+
+    #[async_trait]
+    impl ObjectBackend for MetadataBackend {
+        async fn put_object(&self, _: &str, _: &[u8]) -> Result<()> {
+            panic!("readonly")
+        }
+        async fn get_object(&self, _: &str) -> Result<Option<Vec<u8>>> {
+            panic!("no GET")
+        }
+        async fn get_object_range(&self, _: &str, _: u64, _: &mut [u8]) -> Result<usize> {
+            panic!("no range")
+        }
+        async fn get_etag(&self, _: &str) -> Result<String> {
+            panic!("no etag")
+        }
+        async fn delete_object(&self, _: &str) -> Result<()> {
+            panic!("readonly")
+        }
+        async fn get_object_size_bounded(&self, key: &str) -> Result<Option<u64>> {
+            match key {
+                "present" => Ok(Some(1_u64 << 40)),
+                "missing" => Ok(None),
+                "corrupt" => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid length",
+                )
+                .into()),
+                "denied" => {
+                    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied").into())
+                }
+                "pending" => futures_util::future::pending().await,
+                _ => panic!("unexpected key"),
+            }
+        }
+    }
+
+    fn observed<B: ObjectBackend>(backend: B) -> (ObjectClient<B>, Arc<ReadObserver>, ReadContext) {
+        let observer = Arc::new(ReadObserver::default());
+        let client = ObjectClient::new(backend).with_read_observer(
+            Arc::clone(&observer),
+            Engine::Packed,
+            Phase::Startup,
+            Origin::Demand,
+        );
+        let context = client.read_context(ReadClass::ContainerIndex).unwrap();
+        (client, observer, context)
+    }
+
+    #[tokio::test]
+    async fn bounded_size_default_is_unsupported_without_whole_get() {
+        let (client, observer, context) = observed(NoMetadataBackend);
+        let error = client
+            .typed_object_size(ReadClass::ContainerIndex, "present")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+        let snapshot = observer.snapshot();
+        for ledger in [Ledger::ValidatedFetch, Ledger::BackendBody] {
+            let row = &snapshot.rows[&(ledger, context)];
+            assert_eq!(
+                (row.started, row.failed, row.inflight, row.received),
+                (1, 1, 0, 0)
+            );
+            assert!(row.conserved());
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_size_observer_preserves_presence_errors_and_zero_payload_bytes() {
+        let (client, observer, context) = observed(MetadataBackend);
+        assert_eq!(
+            client
+                .typed_object_size(ReadClass::ContainerIndex, "present")
+                .await
+                .unwrap(),
+            Some(1_u64 << 40)
+        );
+        assert_eq!(
+            client
+                .typed_object_size(ReadClass::ContainerIndex, "missing")
+                .await
+                .unwrap(),
+            None
+        );
+        for (key, kind) in [
+            ("corrupt", std::io::ErrorKind::InvalidData),
+            ("denied", std::io::ErrorKind::PermissionDenied),
+        ] {
+            let error = client
+                .typed_object_size(ReadClass::ContainerIndex, key)
+                .await
+                .unwrap_err();
+            assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), kind);
+        }
+        let snapshot = observer.snapshot();
+        assert!(!snapshot.http_observed);
+        for ledger in [Ledger::ValidatedFetch, Ledger::BackendBody] {
+            let row = &snapshot.rows[&(ledger, context)];
+            assert_eq!(
+                (
+                    row.started,
+                    row.success,
+                    row.failed,
+                    row.cancelled,
+                    row.inflight
+                ),
+                (4, 2, 2, 0, 0)
+            );
+            assert_eq!(
+                (row.requested, row.received, row.logical_delivered),
+                (0, 0, 0)
+            );
+            assert_eq!(row.failure_reasons[&FailureClass::Schema], 1);
+            assert_eq!(row.failure_reasons[&FailureClass::Backend], 1);
+            assert!(row.conserved());
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_size_cancelled_future_retires_both_owned_guards() {
+        let (client, observer, context) = observed(MetadataBackend);
+        let future = client.typed_object_size(ReadClass::ContainerIndex, "pending");
+        let mut future = Box::pin(future);
+        assert!(futures_util::poll!(future.as_mut()).is_pending());
+        drop(future);
+        let snapshot = observer.snapshot();
+        for ledger in [Ledger::ValidatedFetch, Ledger::BackendBody] {
+            let row = &snapshot.rows[&(ledger, context)];
+            assert_eq!((row.started, row.cancelled, row.inflight), (1, 1, 0));
+            assert!(row.conserved());
+        }
     }
 }
