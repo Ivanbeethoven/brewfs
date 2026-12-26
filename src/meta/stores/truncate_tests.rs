@@ -216,6 +216,333 @@ fn config(db_config: DatabaseType) -> Config {
     }
 }
 
+async fn assert_trash_gc<M: MetaStore + Send + Sync + 'static>(store: M) {
+    use crate::meta::trash::{CONTROL_TRASH_XATTR_NAME, ControlTrashMetadata};
+    let store = Arc::new(store);
+    let blocks = Arc::new(RetryBlockStore::default());
+    let week = chrono::Duration::days(7);
+    let weekly_gc = || {
+        BlockStoreGC::new(store.clone(), blocks.clone()).with_trash_policy(
+            CHUNK_SIZE,
+            Some(week.num_seconds() as u64),
+            false,
+        )
+    };
+    let gc = weekly_gc();
+    let cfg = BlockGcConfig::default();
+    let root = store.root_ino();
+    let mut files = Vec::new();
+    for _ in 0..2 {
+        let name = format!("trash-{}", uuid::Uuid::new_v4());
+        let ino = store.create_file(root, name.clone()).await.unwrap();
+        let mut ids = Vec::new();
+        for index in [0, 2] {
+            let cid = chunk_id_for(ino, index).unwrap();
+            let sid = store.next_id(crate::meta::SLICE_ID_KEY).await.unwrap() as u64;
+            for block in 0..2 {
+                blocks
+                    .write_fresh_range((sid, block), 0, &[42])
+                    .await
+                    .unwrap();
+            }
+            let slice = SliceDesc {
+                slice_id: sid,
+                chunk_id: cid,
+                offset: 0,
+                length: BLOCK_SIZE + 1,
+            };
+            store
+                .write(ino, cid, slice, index * CHUNK_SIZE + slice.length)
+                .await
+                .unwrap();
+            ids.push(sid);
+        }
+        files.push((ino, name, ids));
+    }
+    let (ino, ref name, ref ids) = files[0];
+    let other_link = format!("alias-{ino}");
+    store.link(ino, root, &other_link).await.unwrap();
+    store.unlink(root, &other_link).await.unwrap();
+    gc.run_gc_cycle_at(&cfg, chrono::Utc::now() + chrono::Duration::days(30))
+        .await
+        .unwrap();
+    assert_eq!(store.lookup(root, name).await.unwrap(), Some(ino));
+    assert!(!store.get_deleted_files().await.unwrap().contains(&ino));
+    store.unlink(root, name).await.unwrap();
+    let raw = store
+        .get_xattr(ino, CONTROL_TRASH_XATTR_NAME)
+        .await
+        .unwrap()
+        .unwrap();
+    let record: ControlTrashMetadata = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(record.gc_version, 1);
+    let deleted = chrono::DateTime::parse_from_rfc3339(&record.deleted_at)
+        .unwrap()
+        .to_utc();
+    // Without an explicit deadline even a very old deletion stays recoverable.
+    BlockStoreGC::new(store.clone(), blocks.clone())
+        .run_gc_cycle_at(&cfg, deleted + chrono::Duration::days(3650))
+        .await
+        .unwrap();
+    assert!(store.get_deleted_files().await.unwrap().contains(&ino));
+    assert_eq!(
+        store
+            .get_xattr(ino, CONTROL_TRASH_XATTR_NAME)
+            .await
+            .unwrap(),
+        Some(raw.clone())
+    );
+
+    gc.run_gc_cycle_at(&cfg, deleted + week - chrono::Duration::nanoseconds(1))
+        .await
+        .unwrap();
+    store
+        .restore_deleted_file(ino, root, name.clone())
+        .await
+        .unwrap();
+    assert_eq!(store.lookup(root, name).await.unwrap(), Some(ino));
+    assert_eq!(
+        store
+            .get_slices(chunk_id_for(ino, 2).unwrap())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    store.unlink(root, name).await.unwrap();
+    // A stale claim cannot consume a new deletion of the same inode.
+    let fresh = store
+        .get_xattr(ino, CONTROL_TRASH_XATTR_NAME)
+        .await
+        .unwrap()
+        .unwrap();
+    let record: ControlTrashMetadata = serde_json::from_slice(&fresh).unwrap();
+    let deleted = chrono::DateTime::parse_from_rfc3339(&record.deleted_at)
+        .unwrap()
+        .to_utc();
+    let expiry = deleted + week;
+    let legacy = serde_json::to_vec(&serde_json::json!({
+        "deleted_at": record.deleted_at, "original_path": record.original_path
+    }))
+    .unwrap();
+    for invalid in [b"bad".as_slice(), &legacy] {
+        store
+            .set_xattr(ino, CONTROL_TRASH_XATTR_NAME, invalid, 0)
+            .await
+            .unwrap();
+        gc.run_gc_cycle_at(&cfg, expiry).await.unwrap();
+        assert!(store.get_deleted_files().await.unwrap().contains(&ino));
+    }
+    store
+        .set_xattr(ino, CONTROL_TRASH_XATTR_NAME, &fresh, 0)
+        .await
+        .unwrap();
+    assert_ne!(raw, fresh);
+    assert!(!store.claim_trash(ino, &raw).await.unwrap());
+    gc.run_gc_cycle_at(&cfg, deleted - week).await.unwrap();
+    let guarded = weekly_gc().with_trash_guard(Arc::new(|_| false));
+    guarded.run_gc_cycle_at(&cfg, expiry).await.unwrap();
+    assert!(store.stat(ino).await.unwrap().is_some());
+    blocks.fail_deletes.store(true, Ordering::SeqCst);
+    gc.run_gc_cycle_at(&cfg, expiry).await.unwrap();
+    assert!(
+        store
+            .restore_deleted_file(ino, root, name.clone())
+            .await
+            .is_err()
+    );
+    blocks.fail_deletes.store(false, Ordering::SeqCst);
+    let restarted = BlockStoreGC::new(store.clone(), blocks.clone());
+    restarted.run_gc_cycle(&cfg).await.unwrap();
+    restarted.run_gc_cycle(&cfg).await.unwrap();
+    assert!(!store.get_deleted_files().await.unwrap().contains(&ino));
+    assert!(store.stat(ino).await.unwrap().is_none());
+    for index in [0, 2] {
+        assert!(
+            store
+                .get_slices(chunk_id_for(ino, index).unwrap())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    for block in 0..2 {
+        for sid in ids {
+            assert!(blocks.read_range((*sid, block), 0, &mut [0]).await.is_err());
+        }
+        for sid in &files[1].2 {
+            let mut buf = [0];
+            blocks.read_range((*sid, block), 0, &mut buf).await.unwrap();
+            assert_eq!(buf, [42]);
+        }
+    }
+}
+
+async fn assert_trash_race<M: MetaStore + Send + Sync + 'static>(store: M) {
+    use crate::meta::trash::CONTROL_TRASH_XATTR_NAME;
+    let store = Arc::new(store);
+    let blocks = Arc::new(RetryBlockStore::default());
+    let cfg = BlockGcConfig::default();
+    let gc = BlockStoreGC::new(store.clone(), blocks.clone()).with_trash_policy(
+        CHUNK_SIZE,
+        Some(10),
+        false,
+    );
+    let root = store.root_ino();
+    let name = format!("race-{}", uuid::Uuid::new_v4());
+    let ino = store.create_file(root, name.clone()).await.unwrap();
+    let cid = chunk_id_for(ino, 0).unwrap();
+    let sid = store.next_id(crate::meta::SLICE_ID_KEY).await.unwrap() as u64;
+    blocks.write_fresh_range((sid, 0), 0, &[17]).await.unwrap();
+    store
+        .write(
+            ino,
+            cid,
+            SliceDesc {
+                slice_id: sid,
+                chunk_id: cid,
+                offset: 0,
+                length: 1,
+            },
+            1,
+        )
+        .await
+        .unwrap();
+    store.unlink(root, &name).await.unwrap();
+    let raw = store
+        .get_xattr(ino, CONTROL_TRASH_XATTR_NAME)
+        .await
+        .unwrap()
+        .unwrap();
+    let (claim, restore) = tokio::join!(
+        store.claim_trash(ino, &raw),
+        store.restore_deleted_file(ino, root, name.clone())
+    );
+    let won = claim.unwrap();
+    assert_ne!(won, restore.is_ok());
+    // Simulate collector exit immediately after winning a durable claim.
+    gc.run_gc_cycle(&cfg).await.unwrap();
+    if won {
+        assert!(store.stat(ino).await.unwrap().is_none());
+        assert!(blocks.read_range((sid, 0), 0, &mut [0]).await.is_err());
+    } else {
+        assert_eq!(store.lookup(root, &name).await.unwrap(), Some(ino));
+        let mut byte = [0];
+        blocks.read_range((sid, 0), 0, &mut byte).await.unwrap();
+        assert_eq!(byte, [17]);
+    }
+
+    let name = format!("legacy-{}", uuid::Uuid::new_v4());
+    let ino = store.create_file(root, name.clone()).await.unwrap();
+    store.unlink(root, &name).await.unwrap();
+    let legacy = br#"{"original_path":"/legacy","deleted_at":"2020-01-01T00:00:00Z"}"#;
+    store
+        .set_xattr(ino, CONTROL_TRASH_XATTR_NAME, legacy, 0)
+        .await
+        .unwrap();
+    let epoch = chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
+        .unwrap()
+        .to_utc();
+    let later = epoch + chrono::Duration::seconds(10);
+    gc.run_gc_cycle_at(&cfg, later).await.unwrap();
+    let disabled =
+        BlockStoreGC::new(store.clone(), blocks.clone()).with_trash_policy(CHUNK_SIZE, None, true);
+    disabled.run_gc_cycle_at(&cfg, later).await.unwrap();
+    let migrated =
+        BlockStoreGC::new(store.clone(), blocks).with_trash_policy(CHUNK_SIZE, Some(10), true);
+    migrated
+        .run_gc_cycle_at(&cfg, later - chrono::Duration::seconds(1))
+        .await
+        .unwrap();
+    assert!(store.stat(ino).await.unwrap().is_some());
+    migrated.run_gc_cycle_at(&cfg, later).await.unwrap();
+    assert!(store.stat(ino).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn trash_gc_sqlite() {
+    let store = DatabaseMetaStore::from_config(config(DatabaseType::Sqlite {
+        url: "sqlite::memory:".into(),
+    }))
+    .await
+    .unwrap();
+    assert_trash_gc(store).await;
+    let store = DatabaseMetaStore::from_config(config(DatabaseType::Sqlite {
+        url: "sqlite::memory:".into(),
+    }))
+    .await
+    .unwrap();
+    assert_trash_race(store).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis via BREWFS_REDIS_TEST_URL"]
+#[serial_test::serial]
+async fn trash_gc_redis() {
+    let url = std::env::var("BREWFS_REDIS_TEST_URL").unwrap();
+    let store = RedisMetaStore::from_config(config(DatabaseType::Redis { url: url.clone() }))
+        .await
+        .unwrap();
+    assert_trash_gc(store).await;
+    let store = RedisMetaStore::from_config(config(DatabaseType::Redis { url: url.clone() }))
+        .await
+        .unwrap();
+    assert_trash_race(store).await;
+
+    // Crash after the first page of a very sparse inode, then reconnect
+    // without automatic expiry. The existing transfer must still finish.
+    let blocks = Arc::new(RetryBlockStore::default());
+    let name = format!("resume-{}", uuid::Uuid::new_v4());
+    let (ino, sid, cid) = {
+        let store = RedisMetaStore::from_config(config(DatabaseType::Redis { url: url.clone() }))
+            .await
+            .unwrap();
+        let root = store.root_ino();
+        let ino = store.create_file(root, name.clone()).await.unwrap();
+        let cid = chunk_id_for(ino, 128).unwrap();
+        let sid = store.next_id(crate::meta::SLICE_ID_KEY).await.unwrap() as u64;
+        blocks.write_fresh_range((sid, 0), 0, &[19]).await.unwrap();
+        let slice = SliceDesc {
+            slice_id: sid,
+            chunk_id: cid,
+            offset: 0,
+            length: 1,
+        };
+        store
+            .write(ino, cid, slice, 128 * CHUNK_SIZE + 1)
+            .await
+            .unwrap();
+        store.unlink(root, &name).await.unwrap();
+        let raw = store
+            .get_xattr(ino, crate::meta::trash::CONTROL_TRASH_XATTR_NAME)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store.claim_trash(ino, &raw).await.unwrap());
+        store.drain_claimed_trash(ino, CHUNK_SIZE).await.unwrap();
+        assert_eq!(store.get_slices(cid).await.unwrap(), vec![slice]);
+        store.remove_file_metadata(ino).await.unwrap();
+        (ino, sid, cid)
+    };
+    let store = Arc::new(
+        RedisMetaStore::from_config(config(DatabaseType::Redis { url }))
+            .await
+            .unwrap(),
+    );
+    assert!(
+        store
+            .restore_deleted_file(ino, store.root_ino(), name)
+            .await
+            .is_err()
+    );
+    let gc =
+        BlockStoreGC::new(store.clone(), blocks.clone()).with_trash_policy(CHUNK_SIZE, None, false);
+    gc.run_gc_cycle(&Default::default()).await.unwrap();
+    assert!(store.get_slices(cid).await.unwrap().is_empty());
+    assert!(!store.get_deleted_files().await.unwrap().contains(&ino));
+    assert!(blocks.read_range((sid, 0), 0, &mut [0]).await.is_err());
+}
+
 #[tokio::test]
 async fn truncate_to_zero_gc_sqlite() {
     let store = DatabaseMetaStore::from_config(config(DatabaseType::Sqlite {

@@ -96,6 +96,10 @@ pub struct WriteConfig {
     pub native_write_coalesce_window: Duration,
     /// Controls ordering of upload vs metadata commit.
     pub writeback_mode: crate::vfs::cache::config::WriteBackMode,
+    /// Volume-local emergency copies, only written after UBC upload failure.
+    pub failed_upload_dir: Option<std::path::PathBuf>,
+    /// Allow two slower retries while the original writer still owns a saved UBC slice.
+    pub ubc_extended_retry: bool,
     /// Experimental page-to-block assembler for cached writeback writes.
     pub cached_block_assembler: bool,
     /// Soft limit for committed-but-not-uploaded dirty bytes. 0 disables this gate.
@@ -156,6 +160,11 @@ impl Default for WriteConfig {
             upload_concurrency: 10,
             native_write_coalesce_window: Duration::ZERO,
             writeback_mode,
+            failed_upload_dir: None,
+            ubc_extended_retry: env_bool(
+                "BREWFS_UBC_EXTENDED_RETRY",
+                cfg!(all(windows, feature = "winfsp")),
+            ),
             cached_block_assembler: env_flag_enabled("BREWFS_CACHED_BLOCK_ASSEMBLER"),
             writeback_recent_pending_soft_limit,
             writeback_recent_pending_hard_limit,
@@ -313,7 +322,7 @@ impl VFSConfig {
                 .buffer_size(cache.read_memory_bytes)
                 .max_ahead(cache.prefetch_max_bytes),
         );
-        let write = Arc::new(
+        let mut write = Arc::new(
             WriteConfig::new(layout)
                 .page_size(page_size)
                 .buffer_size(cache.write_memory_bytes)
@@ -328,6 +337,13 @@ impl VFSConfig {
                 .writeback_recent_pending_hard_limit(cache.writeback_recent_pending_hard_bytes)
                 .writeback_require_stage_before_commit(cache.writeback_require_stage_before_commit),
         );
+        if matches!(
+            cache.writeback_mode,
+            crate::vfs::cache::config::WriteBackMode::UploadBeforeCommit
+        ) {
+            Arc::make_mut(&mut write).failed_upload_dir =
+                Some(cache.cache_root.join("failed-uploads"));
+        }
 
         Self {
             read,

@@ -20,6 +20,7 @@ use crate::meta::store::{
     DirEntry, FileAttr, FileType, MetaError, SetAttrFlags, SetAttrRequest, StatFsSnapshot,
 };
 use crate::vfs::fs::VFS;
+#[cfg(unix)]
 use libc::{getegid, geteuid, getgroups};
 use std::io;
 use std::sync::Arc;
@@ -268,18 +269,24 @@ impl LogContext {
 }
 
 fn make_log_context() -> LogContext {
-    // SAFETY: geteuid/getegid are thread-safe libc calls and do not dereference pointers.
-    let uid = unsafe { geteuid() as u32 };
-    let gid = unsafe { getegid() as u32 };
+    let (uid, gid) = current_ids();
     let pid = std::process::id();
     LogContext::new(uid, gid, pid)
 }
 
+#[cfg(unix)]
 fn current_ids() -> (u32, u32) {
     // SAFETY: geteuid/getegid are thread-safe libc calls and do not dereference pointers.
     let uid = unsafe { geteuid() as u32 };
     let gid = unsafe { getegid() as u32 };
     (uid, gid)
+}
+
+#[cfg(not(unix))]
+fn current_ids() -> (u32, u32) {
+    // Windows has no POSIX uid/gid; BrewFS permissions are emulated with a
+    // single fixed identity (root) on this platform.
+    (0, 0)
 }
 
 #[derive(Debug, Clone)]
@@ -309,6 +316,7 @@ impl CallerIdentity {
     }
 }
 
+#[cfg(unix)]
 fn current_groups(primary_gid: u32) -> Vec<u32> {
     let mut groups = Vec::new();
     // SAFETY: getgroups follows POSIX semantics. We first query the count with a null pointer,
@@ -327,6 +335,11 @@ fn current_groups(primary_gid: u32) -> Vec<u32> {
         groups.push(primary_gid);
     }
     groups
+}
+
+#[cfg(not(unix))]
+fn current_groups(primary_gid: u32) -> Vec<u32> {
+    vec![primary_gid]
 }
 
 /// FileSystem configuration.
@@ -381,7 +394,7 @@ fn access_log_sender(config: &FileSystemConfig) -> Option<mpsc::Sender<AccessLog
     Some(tx)
 }
 
-fn meta_error_to_io(path: &str, err: MetaError) -> io::Error {
+pub(crate) fn meta_error_to_io(path: &str, err: MetaError) -> io::Error {
     let kind = match err {
         MetaError::NotFound(_) | MetaError::EntryNotFound { .. } | MetaError::ParentNotFound(_) => {
             io::ErrorKind::NotFound
@@ -411,7 +424,7 @@ fn meta_error_to_io(path: &str, err: MetaError) -> io::Error {
 pub struct FileSystem<S, M>
 where
     S: BlockStore + Send + Sync + 'static,
-    M: MetaStore + 'static,
+    M: MetaStore + ?Sized + 'static,
 {
     vfs: VFS<S, MetaClient<M>>,
     config: FileSystemConfig,
@@ -430,10 +443,13 @@ bitflags::bitflags! {
 impl<S, M> FileSystem<S, M>
 where
     S: BlockStore + Send + Sync + 'static,
-    M: MetaStore + 'static,
+    M: MetaStore + ?Sized + 'static,
 {
     /// Create a new FileSystem with default meta/client configuration.
-    pub async fn new(layout: ChunkLayout, store: S, meta: M) -> io::Result<Self> {
+    pub async fn new(layout: ChunkLayout, store: S, meta: M) -> io::Result<Self>
+    where
+        M: Sized,
+    {
         Self::with_configs(
             layout,
             store,
@@ -450,7 +466,10 @@ where
         store: S,
         meta: M,
         config: FileSystemConfig,
-    ) -> io::Result<Self> {
+    ) -> io::Result<Self>
+    where
+        M: Sized,
+    {
         Self::with_configs(layout, store, meta, MetaClientConfig::default(), config).await
     }
 
@@ -460,7 +479,10 @@ where
         store: S,
         meta: M,
         meta_config: MetaClientConfig,
-    ) -> io::Result<Self> {
+    ) -> io::Result<Self>
+    where
+        M: Sized,
+    {
         Self::with_configs(
             layout,
             store,
@@ -477,7 +499,10 @@ where
         meta: M,
         meta_config: MetaClientConfig,
         config: FileSystemConfig,
-    ) -> io::Result<Self> {
+    ) -> io::Result<Self>
+    where
+        M: Sized,
+    {
         let vfs = VFS::with_meta_client_config(layout, store, meta, meta_config)
             .await
             .map_err(|e| io::Error::other(format!("vfs init failed: {e}")))?;
@@ -514,7 +539,19 @@ where
         })
     }
 
-    fn meta_layer(&self) -> &MetaClient<M> {
+    /// Wrap an already constructed VFS (for callers that need custom cache and
+    /// background settings, such as the WinFsp mount path).
+    pub fn from_vfs(vfs: VFS<S, MetaClient<M>>, config: FileSystemConfig) -> Self {
+        let access_log_tx = access_log_sender(&config);
+        Self {
+            vfs,
+            config,
+            access_log_tx,
+            next_file_id: AtomicU64::new(1),
+        }
+    }
+
+    pub(crate) fn meta_layer(&self) -> &MetaClient<M> {
         self.vfs.meta_layer()
     }
 
@@ -557,6 +594,50 @@ where
             };
             self.log_access(ctx, op, path, &outcome);
         }
+    }
+
+    /// Read-only per-file upload snapshots for the WinFsp upload monitor.
+    #[allow(dead_code)]
+    pub(crate) async fn upload_snapshots(&self) -> Vec<crate::vfs::io::FileUploadSnapshot> {
+        self.vfs.upload_snapshots().await
+    }
+
+    /// Install the upload monitor's writer-eviction observer.
+    #[allow(dead_code)]
+    pub(crate) fn set_upload_event_sink(
+        &self,
+        sink: std::sync::Arc<dyn crate::vfs::io::upload_events::UploadEventSink>,
+    ) {
+        self.vfs.set_upload_event_sink(sink);
+    }
+
+    /// Cancel an in-progress upload for one inode (WinFsp control plane).
+    #[allow(dead_code)]
+    pub(crate) async fn cancel_upload(
+        &self,
+        ino: u64,
+        path: Option<&str>,
+    ) -> anyhow::Result<crate::vfs::io::upload_events::UploadCancelOutcome> {
+        let path = match path {
+            Some(path) => Self::normalize_path(path),
+            None => {
+                let paths = self.meta_layer().get_paths(i64::try_from(ino)?).await?;
+                anyhow::ensure!(paths.len() == 1, "upload has no unique path");
+                paths.into_iter().next().expect("one path")
+            }
+        };
+        let (dir, name) = Self::split_dir_file(&path);
+        let parent = self.stat(&dir).await?;
+        self.check_access(parent.attr(), AccessMask::WRITE | AccessMask::EXEC, &dir)
+            .await?;
+        self.vfs.cancel_upload(ino, parent.inode(), &name).await
+    }
+
+    /// Whether an in-flight upload for `ino` was cancelled through the control
+    /// plane (used by the WinFsp adapter to fail writes with STATUS_CANCELLED).
+    #[allow(dead_code)]
+    pub(crate) fn upload_cancelled(&self, ino: i64) -> bool {
+        self.vfs.upload_cancelled(ino)
     }
 
     /// Get file system statistics.
@@ -660,11 +741,41 @@ where
         }
     }
 
-    fn check_access(&self, attr: &FileAttr, mask: AccessMask, path: &str) -> io::Result<()> {
+    async fn check_access(&self, attr: &FileAttr, mask: AccessMask, path: &str) -> io::Result<()> {
         if !self.config.enforce_permissions {
             return Ok(());
         }
         let caller = &self.config.caller;
+        let snapshot = if caller.uid != 0 && self.meta_layer().store().supports_posix_acl() {
+            let p = self
+                .meta_layer()
+                .inode_permissions(attr.ino)
+                .await
+                .map_err(|e| meta_error_to_io(path, e))?
+                .ok_or(io::ErrorKind::NotFound)?;
+            if let Some(bytes) = &p.access_acl {
+                let acl = crate::meta::posix_acl::PosixAcl::decode(bytes)
+                    .map_err(|_| io::ErrorKind::InvalidData)?;
+                let requested = u32::from(mask.contains(AccessMask::READ)) * 4
+                    + u32::from(mask.contains(AccessMask::WRITE)) * 2
+                    + u32::from(mask.contains(AccessMask::EXEC));
+                return if acl.allows_access(
+                    p.attr.uid,
+                    p.attr.gid,
+                    caller.uid,
+                    &caller.groups,
+                    requested,
+                ) {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                };
+            }
+            Some(p.attr)
+        } else {
+            None
+        };
+        let attr = snapshot.as_ref().unwrap_or(attr);
         let perm = Self::permission_for(attr);
         if mask.contains(AccessMask::READ) && !perm.can_read(caller.uid, &caller.groups) {
             return Err(io::Error::new(
@@ -777,7 +888,7 @@ where
                 access |= AccessMask::WRITE;
             }
             if !access.is_empty() {
-                self.check_access(fi.attr(), access, &path)?;
+                self.check_access(fi.attr(), access, &path).await?;
             }
 
             // Handle truncate
@@ -799,6 +910,13 @@ where
                 )
                 .await
                 .map_err(io::Error::from)?;
+            // Publish the attributes actually admitted by VFS. A peer can
+            // change EOF after path resolution and before this open.
+            if self.meta_layer().options().revalidate_shared_metadata
+                && let Some(attr) = self.vfs.handle_attr(fh)
+            {
+                fi.attr = attr;
+            }
             let file_id = self.next_file_id.fetch_add(1, Ordering::Relaxed);
 
             Ok(File {
@@ -824,7 +942,7 @@ where
         let path = Self::normalize_path(path);
         let log_ctx = self.log_context();
         let result = async {
-            let fi = self.resolve(&path, false).await?;
+            let mut fi = self.resolve(&path, false).await?;
 
             if fi.is_dir() {
                 return Err(io::Error::new(
@@ -840,7 +958,7 @@ where
                 access |= AccessMask::WRITE;
             }
             if !access.is_empty() {
-                self.check_access(fi.attr(), access, &path)?;
+                self.check_access(fi.attr(), access, &path).await?;
             }
 
             let fh = self
@@ -854,6 +972,13 @@ where
                 )
                 .await
                 .map_err(io::Error::from)?;
+            // Publish the attributes actually admitted by VFS. A peer can
+            // change EOF after path resolution and before this open.
+            if self.meta_layer().options().revalidate_shared_metadata
+                && let Some(attr) = self.vfs.handle_attr(fh)
+            {
+                fi.attr = attr;
+            }
             let file_id = self.next_file_id.fetch_add(1, Ordering::Relaxed);
 
             Ok(File {
@@ -874,6 +999,54 @@ where
         result
     }
 
+    /// Resolve the actual spelling used by the store before keeping a handle
+    /// path for rename, delete and cancellation. Exact POSIX names win. Never
+    /// choose an arbitrary alias when a mixed-client directory is ambiguous.
+    #[cfg(any(test, all(feature = "winfsp", windows)))]
+    pub(crate) async fn winfsp_path(&self, path: String) -> io::Result<String> {
+        if !self.meta_layer().options().case_insensitive || path == "/" {
+            return Ok(path);
+        }
+        let store = self.meta_layer().store();
+        let mut parent = self.meta_layer().root_ino();
+        let mut canonical = String::new();
+        let mut parts = path.split('/').filter(|part| !part.is_empty()).peekable();
+        while let Some(name) = parts.next() {
+            canonical.push('/');
+            if let Some(ino) = store
+                .lookup(parent, name)
+                .await
+                .map_err(|e| meta_error_to_io(&path, e))?
+            {
+                canonical.push_str(name);
+                parent = ino;
+                continue;
+            }
+            let entries = store
+                .readdir(parent)
+                .await
+                .map_err(|e| meta_error_to_io(&path, e))?;
+            let mut matches = entries
+                .into_iter()
+                .filter(|entry| entry.name.eq_ignore_ascii_case(name));
+            let Some(entry) = matches.next() else {
+                if parts.peek().is_some() {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, path.clone()));
+                }
+                canonical.push_str(name);
+                break;
+            };
+            if matches.next().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "ambiguous case-insensitive name",
+                ));
+            }
+            canonical.push_str(&entry.name);
+            parent = entry.ino;
+        }
+        Ok(canonical)
+    }
     /// Create a new file (O_CREAT | O_EXCL).
     pub async fn create(&self, path: &str) -> io::Result<File<S, M>> {
         self.open(path, OpenFlags::create_new()).await
@@ -891,13 +1064,21 @@ where
         self.vfs.exists(&path).await
     }
 
-    /// Create a directory.
+    /// Create a directory, accepting an existing directory.
     pub async fn mkdir(&self, path: &str) -> io::Result<()> {
+        self.mkdir_with_policy(path, false).await
+    }
+
+    pub(crate) async fn mkdir_with_policy(&self, path: &str, exclusive: bool) -> io::Result<()> {
         let path = Self::normalize_path(path);
         let log_ctx = self.log_context();
         let result = async {
             if path == "/" {
-                return Ok(());
+                return if exclusive {
+                    Err(io::Error::from(io::ErrorKind::AlreadyExists))
+                } else {
+                    Ok(())
+                };
             }
             let (dir, name) = Self::split_dir_file(&path);
             if name.is_empty() {
@@ -930,13 +1111,17 @@ where
             if parent_attr.kind != FileType::Dir {
                 return Err(io::Error::new(io::ErrorKind::NotADirectory, dir));
             }
-            self.check_access(&parent_attr, AccessMask::WRITE | AccessMask::EXEC, &dir)?;
+            self.check_access(&parent_attr, AccessMask::WRITE | AccessMask::EXEC, &dir)
+                .await?;
 
-            if let Some(ino) = self
-                .meta_layer()
-                .lookup(parent_ino, &name)
-                .await
-                .map_err(|e| meta_error_to_io(&path, e))?
+            // WinFsp FILE_CREATE needs the metadata store's atomic collision
+            // result, even when the existing entry is itself a directory.
+            if !exclusive
+                && let Some(ino) = self
+                    .meta_layer()
+                    .lookup(parent_ino, &name)
+                    .await
+                    .map_err(|e| meta_error_to_io(&path, e))?
             {
                 let attr = self
                     .meta_layer()
@@ -973,6 +1158,34 @@ where
     }
 
     /// Remove a file (unlink).
+    async fn check_removal(&self, parent: i64, target: &FileAttr, path: &str) -> io::Result<()> {
+        if !self.config.enforce_permissions {
+            return Ok(());
+        }
+        let dir = self
+            .meta_layer()
+            .stat_fresh(parent)
+            .await
+            .map_err(|e| meta_error_to_io(path, e))?
+            .ok_or(io::ErrorKind::NotFound)?;
+        self.check_access(&dir, AccessMask::WRITE | AccessMask::EXEC, path)
+            .await?;
+        self.check_sticky(&dir, target)
+    }
+
+    fn check_sticky(&self, dir: &FileAttr, target: &FileAttr) -> io::Result<()> {
+        let uid = self.config.caller.uid;
+        if self.config.enforce_permissions
+            && dir.mode & 0o1000 != 0
+            && uid != 0
+            && uid != dir.uid
+            && uid != target.uid
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
     pub async fn unlink(&self, path: &str) -> io::Result<()> {
         let path = Self::normalize_path(path);
         let log_ctx = self.log_context();
@@ -1005,6 +1218,7 @@ where
                 .await
                 .map_err(|e| meta_error_to_io(&path, e))?
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.clone()))?;
+            self.check_removal(parent_ino, &attr, &path).await?;
             if attr.kind == FileType::Dir {
                 return Err(io::Error::new(io::ErrorKind::IsADirectory, path.clone()));
             }
@@ -1058,6 +1272,7 @@ where
                 .await
                 .map_err(|e| meta_error_to_io(&path, e))?
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.clone()))?;
+            self.check_removal(parent_ino, &attr, &path).await?;
             if attr.kind != FileType::Dir {
                 return Err(io::Error::new(io::ErrorKind::NotADirectory, path.clone()));
             }
@@ -1096,6 +1311,15 @@ where
 
     /// Rename a file or directory.
     pub async fn rename(&self, old_path: &str, new_path: &str) -> io::Result<()> {
+        self.rename_with_policy(old_path, new_path, false).await
+    }
+
+    pub(crate) async fn rename_with_policy(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        noreplace: bool,
+    ) -> io::Result<()> {
         let old = Self::normalize_path(old_path);
         let new = Self::normalize_path(new_path);
         let log_ctx = self.log_context();
@@ -1130,7 +1354,8 @@ where
                 &old_parent_attr,
                 AccessMask::WRITE | AccessMask::EXEC,
                 &old_dir,
-            )?;
+            )
+            .await?;
 
             let src_ino = self
                 .meta_layer()
@@ -1144,6 +1369,7 @@ where
                 .await
                 .map_err(|e| meta_error_to_io(&old, e))?
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, old.clone()))?;
+            self.check_sticky(&old_parent_attr, &src_attr)?;
 
             let new_dir_ino = if &new_dir == "/" {
                 self.meta_layer().root_ino()
@@ -1172,7 +1398,28 @@ where
                 &new_parent_attr,
                 AccessMask::WRITE | AccessMask::EXEC,
                 &new_dir,
-            )?;
+            )
+            .await?;
+            if !noreplace
+                && self.config.enforce_permissions
+                && new_parent_attr.mode & 0o1000 != 0
+                && let Some((_, target)) = self
+                    .meta_layer()
+                    .lookup_with_attr(new_dir_ino, &new_name)
+                    .await
+                    .map_err(|e| meta_error_to_io(&new, e))?
+            {
+                self.check_sticky(&new_parent_attr, &target)?;
+            }
+            if noreplace {
+                // A prior lookup cannot protect a destination created by a peer.
+                // Retain both parent permission checks and commit with NOREPLACE.
+                return self
+                    .meta_layer()
+                    .rename_noreplace(old_parent_ino, &old_name, new_dir_ino, new_name)
+                    .await
+                    .map_err(|e| meta_error_to_io(&new, e));
+            }
             self.meta_layer()
                 .rename_with_known_attrs(
                     old_parent_ino,
@@ -1246,7 +1493,8 @@ where
                 &parent_attr,
                 AccessMask::WRITE | AccessMask::EXEC,
                 &parent_path,
-            )?;
+            )
+            .await?;
 
             if self
                 .meta_layer()
@@ -1363,7 +1611,8 @@ where
             if fi.file_type() != FileType::File {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, path.clone()));
             }
-            self.check_access(fi.attr(), AccessMask::WRITE, &path)?;
+            self.check_access(fi.attr(), AccessMask::WRITE, &path)
+                .await?;
             self.vfs
                 .truncate_inode(fi.inode(), size)
                 .await
@@ -1373,6 +1622,19 @@ where
         .await;
         self.log_result(log_ctx.as_ref(), "truncate", &path, &result);
         result
+    }
+
+    /// Open Windows handles remain bound to their inode when any client
+    /// renames the file or reuses the old name.
+    #[cfg(any(test, all(feature = "winfsp", windows)))]
+    pub(crate) async fn winfsp_handle_stat(&self, ino: i64) -> io::Result<FileStat> {
+        let attr = self
+            .vfs
+            .stat_ino_checked(ino)
+            .await
+            .map_err(io::Error::from)?
+            .ok_or(io::ErrorKind::NotFound)?;
+        Ok(FileStat::new(String::new(), ino, attr))
     }
 
     /// Set file attributes.
@@ -1386,35 +1648,71 @@ where
         let log_ctx = self.log_context();
         let result = async {
             let fi = self.resolve(&path, true).await?;
-            let attr = fi.attr();
-            if req.mode.is_some()
-                || req.uid.is_some()
-                || req.gid.is_some()
-                || flags.contains(SetAttrFlags::CLEAR_SUID)
-                || flags.contains(SetAttrFlags::CLEAR_SGID)
-            {
-                self.check_owner(attr, &path)?;
-            }
-            if req.size.is_some() {
-                self.check_access(attr, AccessMask::WRITE, &path)?;
-            }
-            if (req.atime.is_some()
-                || req.mtime.is_some()
-                || req.ctime.is_some()
-                || flags.contains(SetAttrFlags::SET_ATIME_NOW)
-                || flags.contains(SetAttrFlags::SET_MTIME_NOW))
-                && self.check_owner(attr, &path).is_err()
-            {
-                self.check_access(attr, AccessMask::WRITE, &path)?;
-            }
-            self.vfs
-                .set_attr(fi.inode(), req, flags)
-                .await
-                .map_err(io::Error::from)
+            self.set_attr_for_stat(&fi, &path, req, flags).await
         }
         .await;
         self.log_result(log_ctx.as_ref(), "set_attr", &path, &result);
         result
+    }
+
+    pub(crate) async fn set_attr_for_stat(
+        &self,
+        fi: &FileStat,
+        path: &str,
+        req: &SetAttrRequest,
+        flags: SetAttrFlags,
+    ) -> io::Result<FileAttr> {
+        let attr = fi.attr();
+        if req.mode.is_some()
+            || req.uid.is_some()
+            || req.gid.is_some()
+            || flags.contains(SetAttrFlags::CLEAR_SUID)
+            || flags.contains(SetAttrFlags::CLEAR_SGID)
+        {
+            self.check_owner(attr, path)?;
+        }
+        if req.size.is_some() {
+            self.check_access(attr, AccessMask::WRITE, path).await?;
+        }
+        if (req.atime.is_some()
+            || req.mtime.is_some()
+            || req.ctime.is_some()
+            || flags.contains(SetAttrFlags::SET_ATIME_NOW)
+            || flags.contains(SetAttrFlags::SET_MTIME_NOW))
+            && self.check_owner(attr, path).is_err()
+        {
+            self.check_access(attr, AccessMask::WRITE, path).await?;
+        }
+        self.vfs
+            .set_attr(fi.inode(), req, flags)
+            .await
+            .map_err(io::Error::from)
+    }
+
+    #[cfg(any(test, all(feature = "winfsp", windows)))]
+    pub(crate) async fn set_winfsp_dacl(
+        &self,
+        ino: i64,
+        permissions: u32,
+        record: &[u8],
+    ) -> io::Result<()> {
+        // Security requests belong to the opened inode, even after rename.
+        let attr = self
+            .meta_layer()
+            .store()
+            .stat_uncached(ino)
+            .await
+            .map_err(|e| meta_error_to_io("set_security", e))?
+            .ok_or(io::ErrorKind::NotFound)?;
+        self.check_owner(&attr, "set_security")?;
+        crate::winfsp_security::write(
+            self.meta_layer(),
+            ino,
+            permissions,
+            attr.kind == FileType::Dir,
+            record,
+        )
+        .await
     }
 
     /// Set an extended attribute on a path.
@@ -1428,6 +1726,21 @@ where
         let path = Self::normalize_path(path);
         let fi = self.resolve(&path, false).await?;
         self.check_owner(fi.attr(), &path)?;
+        if matches!(name, "system.posix_acl_access" | "system.posix_acl_default") {
+            let caller = &self.config.caller;
+            return self
+                .meta_layer()
+                .update_posix_acl_with_flags(
+                    fi.inode(),
+                    name,
+                    Some(value),
+                    flags,
+                    caller.uid,
+                    &caller.groups,
+                )
+                .await
+                .map_err(|e| meta_error_to_io(&path, e));
+        }
         self.vfs
             .set_xattr_ino(fi.inode(), name, value, flags)
             .await
@@ -1459,6 +1772,14 @@ where
         let path = Self::normalize_path(path);
         let fi = self.resolve(&path, false).await?;
         self.check_owner(fi.attr(), &path)?;
+        if matches!(name, "system.posix_acl_access" | "system.posix_acl_default") {
+            let caller = &self.config.caller;
+            return self
+                .meta_layer()
+                .update_posix_acl_with_flags(fi.inode(), name, None, 0, caller.uid, &caller.groups)
+                .await
+                .map_err(|e| meta_error_to_io(&path, e));
+        }
         self.vfs
             .remove_xattr_ino(fi.inode(), name)
             .await
@@ -1479,7 +1800,8 @@ where
             if attr.kind != FileType::Dir {
                 return Err(io::Error::new(io::ErrorKind::NotADirectory, path.clone()));
             }
-            self.check_access(&attr, AccessMask::READ | AccessMask::EXEC, &path)?;
+            self.check_access(&attr, AccessMask::READ | AccessMask::EXEC, &path)
+                .await?;
             self.meta_layer()
                 .readdir(ino)
                 .await
@@ -1496,7 +1818,8 @@ where
         let log_ctx = self.log_context();
         let result = async {
             let fi = self.resolve(&path, true).await?;
-            self.check_access(fi.attr(), AccessMask::READ, &path)?;
+            self.check_access(fi.attr(), AccessMask::READ, &path)
+                .await?;
             read_inode(&self.vfs, fi.inode(), fi.attr().clone(), offset, len, &path).await
         }
         .await;
@@ -1510,7 +1833,8 @@ where
         let log_ctx = self.log_context();
         let result = async {
             let fi = self.resolve(&path, true).await?;
-            self.check_access(fi.attr(), AccessMask::WRITE, &path)?;
+            self.check_access(fi.attr(), AccessMask::WRITE, &path)
+                .await?;
             write_inode(
                 &self.vfs,
                 fi.inode(),
@@ -1612,7 +1936,8 @@ where
                     if attr.kind != FileType::Dir {
                         return Err(io::Error::new(io::ErrorKind::NotADirectory, cur_path));
                     }
-                    self.check_access(&attr, AccessMask::EXEC, &cur_path)?;
+                    self.check_access(&attr, AccessMask::EXEC, &cur_path)
+                        .await?;
                     cur_ino = ino;
                     cur_attr = attr;
                 }
@@ -1621,7 +1946,8 @@ where
                         &cur_attr,
                         AccessMask::WRITE | AccessMask::EXEC,
                         &parent_path,
-                    )?;
+                    )
+                    .await?;
                     let ino = self
                         .meta_layer()
                         .mkdir(cur_ino, part.to_string())
@@ -1678,7 +2004,8 @@ where
         if parent_attr.kind != FileType::Dir {
             return Err(io::Error::new(io::ErrorKind::NotADirectory, dir));
         }
-        self.check_access(&parent_attr, AccessMask::WRITE | AccessMask::EXEC, &dir)?;
+        self.check_access(&parent_attr, AccessMask::WRITE | AccessMask::EXEC, &dir)
+            .await?;
 
         if let Some(existing) = self
             .meta_layer()
@@ -1721,7 +2048,7 @@ async fn read_inode<S, M>(
 ) -> io::Result<Vec<u8>>
 where
     S: BlockStore + Send + Sync + 'static,
-    M: MetaStore + 'static,
+    M: MetaStore + ?Sized + 'static,
 {
     if len == 0 {
         return Ok(Vec::new());
@@ -1751,7 +2078,7 @@ async fn write_inode<S, M>(
 ) -> io::Result<usize>
 where
     S: BlockStore + Send + Sync + 'static,
-    M: MetaStore + 'static,
+    M: MetaStore + ?Sized + 'static,
 {
     match attr.kind {
         FileType::File => {}
@@ -1775,7 +2102,7 @@ where
 pub struct File<S, M>
 where
     S: BlockStore + Send + Sync + 'static,
-    M: MetaStore + 'static,
+    M: MetaStore + ?Sized + 'static,
 {
     id: u64,
     path: String,
@@ -1792,7 +2119,7 @@ where
 impl<S, M> File<S, M>
 where
     S: BlockStore + Send + Sync + 'static,
-    M: MetaStore + 'static,
+    M: MetaStore + ?Sized + 'static,
 {
     fn meta_layer(&self) -> &MetaClient<M> {
         self.vfs.meta_layer()
@@ -1973,6 +2300,32 @@ where
         result
     }
 
+    /// Write under the inode mutation lock, returning the logical EOF for WinFsp.
+    pub(crate) async fn write_winfsp(
+        &self,
+        data: &[u8],
+        offset: u64,
+        write_to_eof: bool,
+        constrained_io: bool,
+    ) -> io::Result<(usize, u64)> {
+        self.vfs
+            .write_winfsp(self.fh, offset, data, write_to_eof, constrained_io)
+            .await
+            .map_err(io::Error::from)
+    }
+
+    /// BrewFS has no reservation primitive. Growing allocation alone must
+    /// leave EOF unchanged, while reducing allocation below EOF truncates it.
+    pub(crate) async fn set_size_winfsp(&mut self, size: u64, allocation: bool) -> io::Result<u64> {
+        if allocation {
+            let eof = self.size().await?;
+            if size >= eof {
+                return Ok(eof);
+            }
+        }
+        self.truncate(size).await?;
+        Ok(size)
+    }
     /// Truncate the file to the given size.
     pub async fn truncate(&mut self, size: u64) -> io::Result<()> {
         let log_ctx = self.log_context();
@@ -2043,6 +2396,32 @@ where
         self.vfs.flush(self.fh).await.map_err(io::Error::from)
     }
 
+    /// Give a healthy peer a chance to see this handle's writes before
+    /// Cleanup returns. Only time out the wait, never cancel publication or
+    /// drop the dirty state. Close must keep the file alive until it finishes.
+    #[cfg(any(test, all(windows, feature = "winfsp")))]
+    pub(crate) async fn flush_winfsp_cleanup(&self) -> Option<tokio::task::JoinHandle<()>> {
+        const WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+        let vfs = self.vfs.clone();
+        let (fh, ino) = (self.fh, self.inode);
+        let mut task = tokio::spawn(async move {
+            if let Err(error) = vfs.flush_dirty_handle_snapshot(fh).await {
+                tracing::warn!(ino, %error, "WinFsp cleanup upload failed");
+            }
+        });
+        match tokio::time::timeout(WAIT, &mut task).await {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => {
+                tracing::warn!(ino, %error, "WinFsp cleanup task failed");
+                None
+            }
+            Err(_) => {
+                tracing::debug!(ino, "WinFsp cleanup upload continues in background");
+                Some(task)
+            }
+        }
+    }
+
     /// Synchronize data or data plus metadata for this file handle.
     pub async fn fsync(&self, datasync: bool) -> io::Result<()> {
         self.vfs
@@ -2075,7 +2454,7 @@ where
 impl<S, M> Drop for File<S, M>
 where
     S: BlockStore + Send + Sync + 'static,
-    M: MetaStore + 'static,
+    M: MetaStore + ?Sized + 'static,
 {
     fn drop(&mut self) {
         if !self.closed.load(Ordering::Acquire) {
@@ -2087,7 +2466,7 @@ where
 fn close_handle_best_effort<S, M>(vfs: VFS<S, MetaClient<M>>, fh: u64)
 where
     S: BlockStore + Send + Sync + 'static,
-    M: MetaStore + 'static,
+    M: MetaStore + ?Sized + 'static,
 {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
@@ -2279,6 +2658,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trash_restore_roundtrip_preserves_file_bytes_and_reopens_for_writes() {
+        use crate::chunk::store::InMemoryBlockStore;
+        use crate::control::protocol::ControlResponse;
+
+        let store: Arc<dyn MetaStore> = create_meta_store_from_url("sqlite::memory:")
+            .await
+            .unwrap()
+            .store();
+        let meta = MetaClient::new(store, Default::default(), Default::default());
+        let fs = FileSystem::from_components(
+            ChunkLayout::default(),
+            Arc::new(InMemoryBlockStore::new()),
+            meta.clone(),
+            FileSystemConfig::default().with_caller(CallerIdentity::root()),
+        )
+        .unwrap();
+        let mut file = fs.create("/recover").await.unwrap();
+        let ino = file.inode();
+        file.write(b"original").await.unwrap();
+        file.flush().await.unwrap();
+        file.close().await.unwrap();
+        fs.unlink("/recover").await.unwrap();
+        assert!(!fs.exists("/recover").await);
+        let ControlResponse::Trash { entries } = meta.list_trash_for_control().await else {
+            panic!("trash unavailable");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, ino.to_string());
+        assert_eq!(entries[0].original_path, "/recover");
+        assert!(matches!(
+            meta.restore_trash_for_control(&entries[0].id).await,
+            ControlResponse::TrashRestored { .. }
+        ));
+        let mut reopened = fs.open("/recover", OpenFlags::read_write()).await.unwrap();
+        assert_eq!(reopened.inode(), ino);
+        let mut buf = [0; 8];
+        assert_eq!(reopened.read_at(&mut buf, 0).await.unwrap(), 8);
+        assert_eq!(&buf, b"original");
+        reopened.write_at(b"!", 8).await.unwrap();
+        reopened.flush().await.unwrap();
+        assert_eq!(reopened.size().await.unwrap(), 9);
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn winfsp_directory_create_is_exclusive() {
+        let fs = create_test_fs().await;
+        fs.mkdir("/parent").await.unwrap();
+        fs.mkdir_with_policy("/parent/child", true).await.unwrap();
+        fs.create_file("/parent/file").await.unwrap();
+
+        for path in ["/", "/parent", "/parent/child", "/parent/file"] {
+            let err = fs.mkdir_with_policy(path, true).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{path}: {err}");
+        }
+        fs.mkdir("/parent/child").await.unwrap();
+        assert!(fs.stat("/parent/file").await.unwrap().is_file());
+    }
+
+    #[tokio::test]
+    async fn winfsp_write_respects_append_constrained_io_and_live_eof() {
+        let fs = create_test_fs().await;
+        let file = fs.create("/data").await.unwrap();
+        let other = fs.open("/data", OpenFlags::read_write()).await.unwrap();
+        file.write(b"abc").await.unwrap();
+        assert_eq!(
+            other
+                .write_winfsp(b"de", u64::MAX, true, false)
+                .await
+                .unwrap(),
+            (2, 5)
+        );
+        assert_eq!(
+            file.write_winfsp(b"X", 0, false, false).await.unwrap(),
+            (1, 5)
+        );
+        assert_eq!(
+            file.write_winfsp(b"YZ!", 4, false, true).await.unwrap(),
+            (1, 5)
+        );
+        assert_eq!(
+            other.write_winfsp(b"!", 5, false, true).await.unwrap(),
+            (0, 5)
+        );
+        assert_eq!(
+            other
+                .write_winfsp(b"!", u64::MAX, true, true)
+                .await
+                .unwrap(),
+            (0, 5)
+        );
+        let mut data = [0; 8];
+        let n = other.read_at(&mut data, 0).await.unwrap();
+        assert_eq!(&data[..n], b"XbcdY");
+    }
+
+    #[tokio::test]
+    async fn winfsp_allocation_and_eof_are_distinct() {
+        let fs = create_test_fs().await;
+        let mut file = fs.create("/alloc").await.unwrap();
+        file.write(b"data").await.unwrap();
+        assert_eq!(file.set_size_winfsp(4096, true).await.unwrap(), 4);
+        assert_eq!(file.size().await.unwrap(), 4);
+        assert_eq!(file.set_size_winfsp(2, true).await.unwrap(), 2);
+        assert_eq!(file.size().await.unwrap(), 2);
+        assert_eq!(file.set_size_winfsp(9, false).await.unwrap(), 9);
+        assert_eq!(file.size().await.unwrap(), 9);
+    }
+    #[tokio::test]
     async fn test_lstat_stat_symlink() {
         let fs = create_test_fs().await;
         fs.mkdir("/links").await.unwrap();
@@ -2297,6 +2785,68 @@ mod tests {
         assert!(stat.is_file());
     }
 
+    #[tokio::test]
+    async fn cancel_rejects_reused_path_and_keeps_both_files_writable() {
+        let fs = create_test_fs().await;
+        let old = fs.create("/old").await.unwrap();
+        old.write(b"first").await.unwrap();
+        fs.rename("/old", "/moved").await.unwrap();
+        let replacement = fs.create("/old").await.unwrap();
+        replacement.write(b"second").await.unwrap();
+
+        assert!(
+            fs.cancel_upload(old.inode() as u64, Some("/old"))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs.stat("/old").await.unwrap().inode(), replacement.inode());
+        assert_eq!(fs.stat("/moved").await.unwrap().inode(), old.inode());
+        old.write(b"!").await.unwrap();
+        replacement.write(b"!").await.unwrap();
+        assert_eq!(old.size().await.unwrap(), 6);
+        assert_eq!(replacement.size().await.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn cancel_rejects_multiple_links_before_discarding_data() {
+        let fs = create_test_fs().await;
+        let file = fs.create("/original").await.unwrap();
+        file.write(b"shared").await.unwrap();
+        fs.link("/original", "/alias").await.unwrap();
+        assert!(
+            fs.cancel_upload(file.inode() as u64, Some("/original"))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs.stat("/original").await.unwrap().inode(), file.inode());
+        let alias = fs.open("/alias", OpenFlags::read_only()).await.unwrap();
+        let mut data = [0; 6];
+        assert_eq!(alias.read(&mut data).await.unwrap(), data.len());
+        assert_eq!(&data, b"shared");
+    }
+
+    #[tokio::test]
+    async fn cancel_fences_open_handle_until_close_and_preserves_replacement() {
+        let fs = create_test_fs().await;
+        let mut file = fs.create("/upload").await.unwrap();
+        file.write(b"partial").await.unwrap();
+        let ino = file.inode();
+        let result = fs.cancel_upload(ino as u64, Some("/upload")).await.unwrap();
+        assert!(result.accepted);
+        assert!(fs.upload_cancelled(ino));
+        assert!(file.write(b"late").await.is_err());
+        let next = fs.create("/upload").await.unwrap();
+        next.write(b"new").await.unwrap();
+        assert!(
+            fs.cancel_upload(ino as u64, Some("/upload"))
+                .await
+                .unwrap()
+                .accepted
+        );
+        file.close().await.unwrap();
+        assert!(!fs.upload_cancelled(ino));
+        assert_eq!(fs.stat("/upload").await.unwrap().inode(), next.inode());
+    }
     #[tokio::test]
     async fn test_append_writes() {
         let fs = create_test_fs().await;

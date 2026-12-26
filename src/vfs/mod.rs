@@ -21,6 +21,7 @@ pub(crate) mod config;
 pub mod diagnostic;
 pub mod error;
 pub mod fs;
+#[cfg(feature = "fuse")]
 pub(crate) mod fuse_read_cancel;
 pub(crate) mod handles;
 pub(crate) mod inode;

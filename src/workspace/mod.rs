@@ -27,4 +27,5 @@ pub use stores::kv_store::packed_admin;
 pub mod packed;
 pub mod publish;
 pub mod resolver;
+mod snapshot;
 pub mod stores;

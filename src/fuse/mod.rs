@@ -1198,10 +1198,7 @@ where
                 let clear_suid_sgid = self
                     .ensure_chown_setattr_allowed(ino as i64, req.uid, req.gid, req.pid, &meta_req)
                     .await?;
-                if clear_suid_sgid
-                    && self.meta_layer().posix_acl_capability()
-                        != crate::meta::layer::PosixAclCapability::ReadWrite
-                {
+                if clear_suid_sgid && !self.meta_layer().atomic_permission_truncate() {
                     meta_flags.insert(SetAttrFlags::CLEAR_SUID | SetAttrFlags::CLEAR_SGID);
                 }
             } else {

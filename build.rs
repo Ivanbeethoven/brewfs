@@ -36,6 +36,23 @@ fn main() {
     if env::var_os("CARGO_FEATURE_HDFS_SDK").is_some() {
         generate_hdfs_header(&manifest_dir);
     }
+
+    if env::var_os("CARGO_FEATURE_WINFSP").is_some()
+        && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+    {
+        // WinFsp only supports delayloading its user-mode DLL. Emit the same
+        // flags as `winfsp::build::winfsp_link_delayload()` without taking a
+        // build-dependency on the crate (which is Windows-only).
+        let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+        let dll = match arch.as_str() {
+            "x86" => "winfsp-x86.dll",
+            "aarch64" => "winfsp-a64.dll",
+            _ => "winfsp-x64.dll",
+        };
+        println!("cargo:rustc-env=BREWFS_WINFSP_DLL={dll}");
+        println!("cargo:rustc-link-lib=dylib=delayimp");
+        println!("cargo:rustc-link-arg=/DELAYLOAD:{dll}");
+    }
 }
 
 fn generate_hdfs_header(manifest_dir: &str) {

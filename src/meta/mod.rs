@@ -13,6 +13,10 @@
 //!   are committed atomically.
 //!
 pub(crate) mod backoff;
+
+/// Linux xattr flag values (identical on every supported target).
+pub(crate) const XATTR_CREATE: i32 = 1;
+pub(crate) const XATTR_REPLACE: i32 = 2;
 pub mod client;
 pub mod config;
 pub(crate) mod entities;
@@ -26,6 +30,7 @@ pub(crate) mod serialization;
 pub mod store;
 pub mod stores;
 pub(crate) mod trash;
+pub(crate) mod windacl;
 
 // Primary exports
 #[allow(dead_code)]

@@ -3,12 +3,16 @@ mod path_trie;
 pub mod session;
 
 use crate::chunk::SliceDesc;
+#[cfg(not(unix))]
+use crate::control::compat::{ControlHandler, ControlServer, InstanceRecord, RuntimeRegistry};
 use crate::control::job::{GcJobResult, JobManager};
 use crate::control::protocol::{
     CONTROL_ACL_XATTR_NAME, ControlAclEntry, ControlDirectoryEntry, ControlFileKind,
     ControlPathMetadata, ControlRequest, ControlResponse, ControlTrashEntry, validate_acl_entries,
 };
+#[cfg(unix)]
 use crate::control::runtime::{InstanceRecord, RuntimeRegistry};
+#[cfg(unix)]
 use crate::control::server::{ControlHandler, ControlServer};
 use crate::meta::config::{CacheCapacity, CacheTtl};
 use crate::meta::file_lock::{FileLockInfo, FileLockQuery, FileLockRange, FileLockType};
@@ -95,6 +99,9 @@ pub struct MetaClientOptions {
     /// When true, lookups fall back to case-insensitive matching similar to
     /// JuiceFS `CaseInsensi`.
     pub case_insensitive: bool,
+    /// Recheck negative directory snapshots and cap the lifetime of hot
+    /// open-file entries on mounts without cross-client invalidation.
+    pub revalidate_shared_metadata: bool,
     /// Maximum symlink follow depth (POSIX SYMLOOP_MAX).
     pub max_symlinks: usize,
     /// Batch attribute prefetch configuration
@@ -298,6 +305,7 @@ impl Default for MetaClientOptions {
             read_only: false,
             no_background_jobs: false,
             case_insensitive: false,
+            revalidate_shared_metadata: false,
             max_symlinks: 40,
             batch_prefetch: BatchPrefetchConfig::default(),
             open_file_cache: OpenFileCacheConfig::default(),
@@ -430,6 +438,7 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
             Arc::new(OpenFileCache::new(
                 options.open_file_cache.capacity,
                 options.open_file_cache.ttl,
+                options.revalidate_shared_metadata,
             ))
         });
 
@@ -683,20 +692,33 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
         }
     }
 
-    async fn list_trash_for_control(&self) -> ControlResponse {
+    pub(crate) async fn list_trash_for_control(&self) -> ControlResponse {
+        if self.root() != self.store.root_ino() {
+            return control_invalid_request("volume trash unavailable on a subtree mount");
+        }
         let deleted_files = match self.store.get_deleted_files().await {
             Ok(inodes) => inodes,
             Err(err) => return control_meta_error(err),
         };
 
+        // Large trash directories should not require two sequential round
+        // trips per inode on the control channel. Bound concurrent lookups.
+        use futures::stream::StreamExt;
         let mut entries = Vec::with_capacity(deleted_files.len());
-        for ino in deleted_files {
-            let attr = match self.store.stat(ino).await {
-                Ok(Some(attr)) => attr,
-                Ok(None) => continue,
+        let mut lookups = stream::iter(deleted_files)
+            .map(|ino| async move {
+                let attr = self.store.stat(ino).await?;
+                let metadata = self.store.get_xattr(ino, CONTROL_TRASH_XATTR_NAME).await;
+                Ok::<_, MetaError>((ino, attr, metadata))
+            })
+            .buffer_unordered(32);
+        while let Some(result) = lookups.next().await {
+            let (ino, attr, raw) = match result {
+                Ok((ino, Some(attr), raw)) => (ino, attr, raw),
+                Ok((_, None, _)) => continue,
                 Err(err) => return control_meta_error(err),
             };
-            let metadata = match self.store.get_xattr(ino, CONTROL_TRASH_XATTR_NAME).await {
+            let metadata = match raw {
                 Ok(Some(raw)) => match serde_json::from_slice::<ControlTrashMetadata>(&raw) {
                     Ok(metadata) => Some(metadata),
                     Err(err) => {
@@ -723,7 +745,10 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
         ControlResponse::Trash { entries }
     }
 
-    async fn restore_trash_for_control(&self, entry_id: &str) -> ControlResponse {
+    pub(crate) async fn restore_trash_for_control(&self, entry_id: &str) -> ControlResponse {
+        if self.root() != self.store.root_ino() {
+            return control_invalid_request("volume trash unavailable on a subtree mount");
+        }
         if let Err(err) = self.ensure_writable() {
             return control_meta_error(err);
         }
@@ -769,6 +794,9 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
     }
 
     async fn delete_trash_for_control(&self, entry_id: &str) -> ControlResponse {
+        if self.root() != self.store.root_ino() {
+            return control_invalid_request("volume trash unavailable on a subtree mount");
+        }
         if let Err(err) = self.ensure_writable() {
             return control_meta_error(err);
         }
@@ -779,19 +807,21 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
         if let Err(err) = self.ensure_trash_inode_for_control(ino).await {
             return control_meta_error(err);
         }
-        match self.load_trash_metadata(ino).await {
-            Ok(Some(_)) => {}
-            Ok(None) => return control_meta_error(MetaError::NotFound(ino)),
+        let raw = match self.store.get_xattr(ino, CONTROL_TRASH_XATTR_NAME).await {
+            Ok(Some(raw)) if serde_json::from_slice::<ControlTrashMetadata>(&raw).is_ok() => raw,
+            Ok(_) => return control_meta_error(MetaError::NotFound(ino)),
             Err(err) => return control_meta_error(err),
-        }
+        };
 
-        match self.remove_file_metadata(ino).await {
-            Ok(()) => {
+        match self.store.claim_trash(ino, &raw).await {
+            Ok(true) => {
                 self.inode_cache.invalidate_inode(ino).await;
+                self.invalidate_open_file_cache_inode(ino).await;
                 ControlResponse::TrashDeleted {
                     entry_id: entry_id.to_string(),
                 }
             }
+            Ok(false) => control_meta_error(MetaError::NotFound(ino)),
             Err(err) => control_meta_error(err),
         }
     }
@@ -859,17 +889,48 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
         self.invalidate_open_file_cache_inode(inode).await;
     }
 
-    /// Update the logical root inode. All subsequent metadata lookups treat
-    /// `ROOT_INODE` as an alias for `inode`.
-    #[allow(dead_code)]
+    /// Resolve a mount view before exposing the client. Do not populate
+    /// mount-relative caches with any paths outside the new root.
+    pub async fn mount_subdir(&self, path: &str) -> Result<(), MetaError> {
+        let mut root = self.store.root_ino();
+        if path != "/" {
+            let rest = path.strip_prefix('/').ok_or(MetaError::InvalidFilename)?;
+            for name in rest.split('/') {
+                Self::validate_entry_name(name)?;
+                if matches!(name, "." | "..") || name.contains('\\') {
+                    return Err(MetaError::InvalidFilename);
+                }
+                let (ino, attr) = self
+                    .store
+                    .lookup_with_attr(root, name)
+                    .await?
+                    .ok_or(MetaError::NotFound(root))?;
+                // A WinFsp directory link is an empty directory with its
+                // reparse record after the byte of DOS attributes.
+                if attr.kind != FileType::Dir
+                    || (self.store.supports_xattr_cas()
+                        && self
+                            .store
+                            .get_xattr(ino, "system.brewfs.winattrs")
+                            .await?
+                            .is_some_and(|v| v.len() > 1))
+                {
+                    return Err(MetaError::NotDirectory(ino));
+                }
+                root = ino;
+            }
+        }
+        self.chroot(root);
+        Ok(())
+    }
+
     pub fn chroot(&self, inode: i64) {
         self.root.store(inode, Ordering::SeqCst);
     }
 
     fn check_root(&self, inode: i64) -> i64 {
         match inode {
-            0 => ROOT_INODE,
-            ROOT_INODE => self.root(),
+            0 | ROOT_INODE => self.root(),
             _ => inode,
         }
     }
@@ -898,6 +959,26 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
         }
 
         Ok(())
+    }
+
+    pub(crate) async fn compare_exchange_xattr(
+        &self,
+        ino: i64,
+        name: &str,
+        expected: Option<&[u8]>,
+        new: Option<&[u8]>,
+    ) -> Result<bool, MetaError> {
+        self.ensure_writable()?;
+        let ino = self.check_root(ino);
+        let changed = self
+            .store
+            .compare_exchange_xattr(ino, name, expected, new)
+            .await?;
+        if changed {
+            self.inode_cache.invalidate_inode(ino).await;
+            self.invalidate_open_file_cache_inode(ino).await;
+        }
+        Ok(changed)
     }
 
     fn ensure_writable(&self) -> Result<(), MetaError> {
@@ -1396,16 +1477,7 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
                     let resolved_target = if target.starts_with('/') {
                         target
                     } else {
-                        let parent_path = MetaLayer::get_paths(self, current_ino)
-                            .await?
-                            .into_iter()
-                            .next()
-                            .unwrap_or_else(|| "/".to_string());
-                        if parent_path == "/" {
-                            format!("/{}", target)
-                        } else {
-                            format!("{}/{}", parent_path, target)
-                        }
+                        format!("/{}/{}", segments[..idx].join("/"), target)
                     };
 
                     current_path = if remaining.is_empty() {
@@ -1513,14 +1585,16 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
                     self.metrics.record_lookup_cache_hit();
                     return Ok(Some(ino));
                 }
-                None if !self.options.case_insensitive => {
+                None if !self.options.case_insensitive
+                    && !self.options.revalidate_shared_metadata =>
+                {
                     trace!("MetaClient: complete lookup MISS ({}, '{}')", parent, name);
                     self.metrics.record_lookup_cache_hit();
                     return Ok(None);
                 }
                 None => {
                     trace!(
-                        "MetaClient: complete lookup MISS ({}, '{}'), checking case-insensitive fallback",
+                        "MetaClient: complete lookup MISS ({}, '{}'), revalidating with backend",
                         parent, name
                     );
                 }
@@ -1638,7 +1712,9 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
                         .await;
                     return Ok(Some((ino, attr)));
                 }
-                None if !self.options.case_insensitive => {
+                None if !self.options.case_insensitive
+                    && !self.options.revalidate_shared_metadata =>
+                {
                     self.metrics.record_lookup_cache_hit();
                     self.metrics.record_lookup_attr_fused_hit();
                     return Ok(None);
@@ -1732,23 +1808,19 @@ impl<T: MetaStore + ?Sized + 'static> MetaClient<T> {
 
         Self::validate_entry_name(&new_name)?;
 
-        let (_src_ino, _src_attr) = match known_src {
-            Some((ino, attr)) => (self.check_root(ino), Some(attr)),
-            None => {
-                let src_ino = self.cached_lookup_required(old_parent, old_name).await?;
-                let src_attr = self.cached_stat(src_ino).await?;
-                (src_ino, src_attr)
-            }
-        };
-
+        // Redis validates both names and the new parent in its atomic Lua
+        // operation. A cached pre-lookup can be stale after a peer rename.
+        let check_inputs = !self.store.validates_rename_inputs();
+        if check_inputs && known_src.is_none() {
+            let src_ino = self.cached_lookup_required(old_parent, old_name).await?;
+            self.cached_stat(src_ino).await?;
+        }
         match known_new_parent_attr {
             Some(attr) if attr.kind != FileType::Dir => {
                 return Err(MetaError::NotDirectory(new_parent));
             }
-            Some(_) => {}
-            None => {
-                self.ensure_directory_exists(new_parent).await?;
-            }
+            None if check_inputs => self.ensure_directory_exists(new_parent).await?,
+            _ => {}
         }
 
         // Only the backend transaction/script can decide whether the current
@@ -2094,6 +2166,12 @@ fn control_meta_error(err: MetaError) -> ControlResponse {
 
 #[async_trait]
 impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
+    /// Slice publication already advances EOF atomically. A later
+    /// timestamp refresh must not set the size from this mount's cache.
+    fn write_commits_size(&self) -> bool {
+        self.store.write_commits_size()
+    }
+
     fn supports_write_coalescing(&self) -> bool {
         self.store.supports_write_coalescing()
     }
@@ -2119,6 +2197,79 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
         MetaClient::set_request_observation(self, observation);
     }
 
+    fn atomic_permission_truncate(&self) -> bool {
+        false
+    }
+    fn revalidate_shared_metadata(&self) -> bool {
+        self.options.revalidate_shared_metadata
+    }
+
+    fn posix_acl_capability(&self) -> crate::meta::layer::PosixAclCapability {
+        use crate::meta::layer::PosixAclCapability;
+        if self.store.supports_posix_acl() {
+            PosixAclCapability::ReadWrite
+        } else {
+            PosixAclCapability::Unsupported
+        }
+    }
+
+    fn permission_snapshot_answers_access(&self) -> bool {
+        self.store.supports_posix_acl()
+    }
+
+    async fn inode_permissions(
+        &self,
+        ino: i64,
+    ) -> Result<Option<crate::meta::layer::InodePermissions>, MetaError> {
+        let ino = self.check_root(ino);
+        if self.store.supports_posix_acl() {
+            return self.store.permission_snapshot(ino).await;
+        }
+        let Some(attr) = self.stat_fresh(ino).await? else {
+            return Ok(None);
+        };
+        Ok(Some(crate::meta::layer::InodePermissions {
+            attr,
+            access_acl: None,
+            control_acl: self
+                .get_xattr(ino, "system.brewfs.acl")
+                .await
+                .ok()
+                .flatten(),
+        }))
+    }
+
+    async fn update_posix_acl(
+        &self,
+        ino: i64,
+        name: &str,
+        value: Option<&[u8]>,
+        uid: u32,
+        groups: &[u32],
+    ) -> Result<(), MetaError> {
+        self.update_posix_acl_with_flags(ino, name, value, 0, uid, groups)
+            .await
+    }
+
+    async fn update_posix_acl_with_flags(
+        &self,
+        ino: i64,
+        name: &str,
+        value: Option<&[u8]>,
+        flags: u32,
+        uid: u32,
+        groups: &[u32],
+    ) -> Result<(), MetaError> {
+        self.ensure_writable()?;
+        let ino = self.check_root(ino);
+        self.store
+            .store_posix_acl(ino, name, value, flags, uid, groups)
+            .await?;
+        self.inode_cache.invalidate_inode(ino).await;
+        self.invalidate_open_file_cache_inode(ino).await;
+        Ok(())
+    }
+
     fn root_ino(&self) -> i64 {
         self.root()
     }
@@ -2141,7 +2292,17 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
 
     #[tracing::instrument(level = "trace", skip(self), fields(ino))]
     async fn stat(&self, ino: i64) -> Result<Option<FileAttr>, MetaError> {
-        self.cached_stat(ino).await
+        let attr = self.cached_stat(ino).await?;
+        // A peer can create an entry before its first data commit. An empty
+        // snapshot must not pin subsequent opens at EOF until cache expiry.
+        if self.options.revalidate_shared_metadata
+            && attr
+                .as_ref()
+                .is_some_and(|a| a.kind == FileType::File && a.size == 0)
+        {
+            return self.stat_fresh(ino).await;
+        }
+        Ok(attr)
     }
 
     #[tracing::instrument(level = "trace", skip(self), fields(ino))]
@@ -2150,7 +2311,11 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
 
         self.metrics.record_open_fresh_stat();
         let _metadata_rpc = self.metadata_rpc_timer();
-        let attr = self.store.stat(inode).await?;
+        let attr = if self.options.revalidate_shared_metadata {
+            self.store.stat_uncached(inode).await?
+        } else {
+            self.store.stat(inode).await?
+        };
         drop(_metadata_rpc);
         match &attr {
             Some(a) => {
@@ -2182,7 +2347,9 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
         let eligible = self.open_file_cache_eligible(read, write, append);
 
         if eligible && let Some(cache) = &self.open_file_cache {
-            if let Some(attr) = cache.attr(inode).await {
+            if let Some(attr) = cache.attr(inode).await
+                && (!self.options.revalidate_shared_metadata || attr.size != 0)
+            {
                 self.metrics.record_open_file_cache_hit();
                 return Ok(Some(attr));
             }
@@ -2507,6 +2674,21 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
         gid: u32,
         rdev: u32,
     ) -> Result<CreateEntryResult, MetaError> {
+        self.create_node_with_umask(parent, name, kind, mode, 0, uid, gid, rdev)
+            .await
+    }
+
+    async fn create_node_with_umask(
+        &self,
+        parent: i64,
+        name: String,
+        kind: FileType,
+        mode: u32,
+        umask: u32,
+        uid: u32,
+        gid: u32,
+        rdev: u32,
+    ) -> Result<CreateEntryResult, MetaError> {
         self.ensure_writable()?;
         let parent = self.check_root(parent);
         Self::validate_entry_name(&name)?;
@@ -2514,7 +2696,7 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
         let _metadata_rpc = self.metadata_rpc_timer();
         let created = self
             .store
-            .create_node_with_attr(parent, name.clone(), kind, mode, uid, gid, rdev)
+            .create_node_with_umask(parent, name.clone(), kind, mode, umask, uid, gid, rdev)
             .await?;
         drop(_metadata_rpc);
         let ino = created.ino;
@@ -2613,6 +2795,15 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
 
     #[tracing::instrument(level = "trace", skip(self), fields(parent, name))]
     async fn unlink(&self, parent: i64, name: &str) -> Result<(), MetaError> {
+        self.unlink_checked(parent, name, None).await
+    }
+
+    async fn unlink_checked(
+        &self,
+        parent: i64,
+        name: &str,
+        expected_last_link: Option<i64>,
+    ) -> Result<(), MetaError> {
         self.ensure_writable()?;
 
         // Validate filename length BEFORE lookup to return ENAMETOOLONG instead of ENOENT
@@ -2621,9 +2812,14 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
         let parent = self.check_root(parent);
         info!("MetaClient: unlink operation for ({}, '{}')", parent, name);
 
-        let target_ino = self.cached_lookup(parent, name).await?;
+        let target_ino = match expected_last_link {
+            Some(ino) => Some(ino),
+            None => self.cached_lookup(parent, name).await?,
+        };
         let _metadata_rpc = self.metadata_rpc_timer();
-        self.store.unlink(parent, name).await?;
+        self.store
+            .unlink_checked(parent, name, expected_last_link)
+            .await?;
         drop(_metadata_rpc);
 
         debug!("MetaClient: unlink completed, updating cache");
@@ -2995,7 +3191,21 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
         }
 
         let _metadata_rpc = self.metadata_rpc_timer();
-        self.store.get_paths(inode).await
+        let paths = self.store.get_paths(inode).await?;
+        if self.root() == self.store.root_ino() {
+            return Ok(paths);
+        }
+        let roots = self.store.get_paths(self.root()).await?;
+        Ok(paths
+            .into_iter()
+            .filter_map(|p| {
+                roots.iter().find_map(|r| {
+                    p.strip_prefix(r)
+                        .filter(|s| s.starts_with('/'))
+                        .map(str::to_owned)
+                })
+            })
+            .collect())
     }
 
     #[tracing::instrument(level = "trace", skip(self), fields(ino))]
@@ -3130,6 +3340,18 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
         self.invalidate_open_file_cache_checked(ino).await;
         let _metadata_rpc = self.metadata_rpc_timer();
         self.store.remove_file_metadata(ino).await
+    }
+
+    #[tracing::instrument(
+        level = "trace",
+        skip(self, chunk_ids),
+        fields(ino, chunks = chunk_ids.len())
+    )]
+    async fn remove_inode_chunks(&self, ino: i64, chunk_ids: &[u64]) -> Result<(), MetaError> {
+        self.ensure_writable()?;
+        self.invalidate_open_file_cache_checked(ino).await;
+        let _metadata_rpc = self.metadata_rpc_timer();
+        self.store.remove_inode_chunks(ino, chunk_ids).await
     }
 
     #[tracing::instrument(
@@ -3302,6 +3524,7 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
         flags: u32,
     ) -> Result<(), MetaError> {
         self.ensure_writable()?;
+        let inode = self.check_root(inode);
         let _metadata_rpc = self.metadata_rpc_timer();
         self.store.set_xattr(inode, name, value, flags).await?;
         drop(_metadata_rpc);
@@ -3310,17 +3533,20 @@ impl<T: MetaStore + ?Sized + 'static> MetaLayer for MetaClient<T> {
     }
 
     async fn get_xattr(&self, inode: i64, name: &str) -> Result<Option<Vec<u8>>, MetaError> {
+        let inode = self.check_root(inode);
         let _metadata_rpc = self.metadata_rpc_timer();
         self.store.get_xattr(inode, name).await
     }
 
     async fn list_xattr(&self, inode: i64) -> Result<Vec<String>, MetaError> {
+        let inode = self.check_root(inode);
         let _metadata_rpc = self.metadata_rpc_timer();
         self.store.list_xattr(inode).await
     }
 
     async fn remove_xattr(&self, inode: i64, name: &str) -> Result<(), MetaError> {
         self.ensure_writable()?;
+        let inode = self.check_root(inode);
         let _metadata_rpc = self.metadata_rpc_timer();
         self.store.remove_xattr(inode, name).await?;
         drop(_metadata_rpc);
@@ -4758,6 +4984,7 @@ mod tests {
         let forged_metadata = ControlTrashMetadata {
             original_path: "/docs/report.txt".to_string(),
             deleted_at: Utc::now().to_rfc3339(),
+            gc_version: 0,
         };
         let raw = serde_json::to_vec(&forged_metadata).unwrap();
         client

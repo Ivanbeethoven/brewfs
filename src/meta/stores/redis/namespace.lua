@@ -57,6 +57,6 @@ local function stage_trash(ino, parent, name, node_prefix, xattr_prefix, xattr_n
         parent = node.parent
     end
     stage('HSET', xattr_prefix .. ino, xattr_name, cjson.encode({
-        original_path='/' .. table.concat(parts, '/'), deleted_at=deleted_at
+        original_path='/' .. table.concat(parts, '/'), deleted_at=deleted_at, gc_version=1
     }))
 end

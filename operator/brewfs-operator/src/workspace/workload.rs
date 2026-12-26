@@ -676,6 +676,18 @@ fn build_stateful_set(
     };
     let mut sidecar_env = rustfs_env(cluster)?;
     sidecar_env.extend(runtime_metadata_env(cluster)?);
+    // The pod label is diagnostic. The backend lease remains authoritative.
+    sidecar_env.push(EnvVar {
+        name: "BREWFS_WORKSPACE_CLIENT".into(),
+        value_from: Some(EnvVarSource {
+            field_ref: Some(k8s_openapi::api::core::v1::ObjectFieldSelector {
+                field_path: "metadata.uid".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
     sidecar_env.extend([
         EnvVar {
             name: "BREWFS_PACKED_MOUNT_UID".into(),

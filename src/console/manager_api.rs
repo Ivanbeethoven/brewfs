@@ -37,6 +37,30 @@ pub(super) fn router(state_dir: PathBuf) -> Router<ConsoleState> {
                 "/volumes/{volume_id}/forks",
                 axum::routing::post(unsupported),
             )
+            .route(
+                "/volumes/{volume_id}/clients",
+                axum::routing::get(unsupported),
+            )
+            .route(
+                "/volumes/{volume_id}/snapshots",
+                axum::routing::get(unsupported),
+            )
+            .route(
+                "/volumes/{volume_id}/workspaces/{workspace_id}/checkpoints",
+                axum::routing::post(unsupported),
+            )
+            .route(
+                "/volumes/{volume_id}/workspaces/{workspace_id}/snapshots",
+                axum::routing::post(unsupported),
+            )
+            .route(
+                "/volumes/{volume_id}/workspaces/{workspace_id}/resume",
+                axum::routing::post(unsupported),
+            )
+            .route(
+                "/volumes/{volume_id}/workspaces/{workspace_id}/discard",
+                axum::routing::post(unsupported),
+            )
             .route("/operations/{operation_id}", get(unsupported))
     };
     unsupported_routes(router)
@@ -62,10 +86,6 @@ pub(super) async fn initialized_router(state_dir: PathBuf) -> anyhow::Result<Rou
 fn unsupported_routes(router: Router<ConsoleState>) -> Router<ConsoleState> {
     router
         .route("/nodes", get(unsupported))
-        .route(
-            "/volumes/{volume_id}/workspaces/{workspace_id}/checkpoints",
-            axum::routing::post(unsupported),
-        )
         .route(
             "/volumes/{volume_id}/workspaces/{workspace_id}/attachments",
             axum::routing::post(unsupported),
@@ -122,7 +142,10 @@ async fn capabilities() -> Json<serde_json::Value> {
         "volume_delete": false,
         "mount": false,
         "drain": false,
-        "checkpoint": false,
+        "checkpoint": enabled,
+        "resume": enabled,
+        "client_registry": enabled,
+        "workspace_lifecycle": if enabled { vec!["redis", "tikv"] } else { vec![] },
         "handoff": false,
         "migration": false,
         "scheduling": false,
@@ -223,6 +246,24 @@ mod enabled {
             .route(
                 "/volumes/{volume_id}/workspaces/{workspace_id}",
                 get(inspect_workspace).delete(delete_workspace),
+            )
+            .route("/volumes/{volume_id}/clients", get(clients))
+            .route("/volumes/{volume_id}/snapshots", get(snapshots))
+            .route(
+                "/volumes/{volume_id}/workspaces/{workspace_id}/checkpoints",
+                post(checkpoint),
+            )
+            .route(
+                "/volumes/{volume_id}/workspaces/{workspace_id}/snapshots",
+                post(checkpoint),
+            )
+            .route(
+                "/volumes/{volume_id}/workspaces/{workspace_id}/resume",
+                post(resume),
+            )
+            .route(
+                "/volumes/{volume_id}/workspaces/{workspace_id}/discard",
+                post(delete_workspace),
             )
             .route("/volumes/{volume_id}/forks", post(fork))
             .route("/operations/{operation_id}", get(operation))
@@ -406,6 +447,88 @@ mod enabled {
             .await
             .map_err(manager_error)?;
         Ok(Json(workspace).into_response())
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SnapshotRequest {
+        name: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ResumeRequest {
+        client: String,
+    }
+
+    async fn checkpoint(
+        Extension(handle): Extension<ManagerHandle>,
+        Path((volume, workspace)): Path<(String, String)>,
+        headers: HeaderMap,
+        body: Result<Json<SnapshotRequest>, JsonRejection>,
+    ) -> Result<Response, api::ApiErrorResponse> {
+        let key = request_key(&headers)?;
+        let request = json(body)?;
+        let result = handle
+            .get()
+            .await?
+            .checkpoint(
+                uuid(&volume)?,
+                WorkspaceId::from(uuid(&workspace)?),
+                key,
+                request.name,
+            )
+            .await
+            .map_err(manager_error)?;
+        Ok(Json(result).into_response())
+    }
+
+    async fn resume(
+        Extension(handle): Extension<ManagerHandle>,
+        Path((volume, workspace)): Path<(String, String)>,
+        headers: HeaderMap,
+        body: Result<Json<ResumeRequest>, JsonRejection>,
+    ) -> Result<Response, api::ApiErrorResponse> {
+        let key = request_key(&headers)?;
+        let request = json(body)?;
+        let result = handle
+            .get()
+            .await?
+            .resume(
+                uuid(&volume)?,
+                WorkspaceId::from(uuid(&workspace)?),
+                key,
+                request.client,
+            )
+            .await
+            .map_err(manager_error)?;
+        Ok(Json(result).into_response())
+    }
+
+    async fn clients(
+        Extension(handle): Extension<ManagerHandle>,
+        Path(volume): Path<String>,
+    ) -> Result<Response, api::ApiErrorResponse> {
+        let rows = handle
+            .get()
+            .await?
+            .clients(uuid(&volume)?)
+            .await
+            .map_err(manager_error)?;
+        Ok(Json(serde_json::json!({"clients":rows})).into_response())
+    }
+
+    async fn snapshots(
+        Extension(handle): Extension<ManagerHandle>,
+        Path(volume): Path<String>,
+    ) -> Result<Response, api::ApiErrorResponse> {
+        let rows = handle
+            .get()
+            .await?
+            .snapshots(uuid(&volume)?)
+            .await
+            .map_err(manager_error)?;
+        Ok(Json(serde_json::json!({"snapshots":rows})).into_response())
     }
 
     async fn fork(

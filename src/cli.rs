@@ -445,6 +445,11 @@ fn init_tracing() {
 }
 
 async fn mount_cmd(mut args: MountConfig) -> anyhow::Result<()> {
+    if std::env::var_os("BREWFS_RESUME_ID").is_some()
+        && args.volume_format != VolumeFormat::Workspace
+    {
+        anyhow::bail!("BREWFS_RESUME_ID requires --volume-format workspace");
+    }
     #[cfg(feature = "workspace")]
     if args.volume_format == VolumeFormat::EntityWorkspace && args.experimental_entity_mount {
         return entity_mount::mount(args).await;
@@ -1746,6 +1751,18 @@ fn percentile_ms(sorted_latencies_us: &[u64], percentile: f64) -> f64 {
     sorted_latencies_us[index] as f64 / 1000.0
 }
 
+fn fuse_meta_client_config(backend: MetaBackendKind) -> MetaClientConfig {
+    let mut config = MetaClientConfig::default();
+    if matches!(backend, MetaBackendKind::Redis) {
+        // A primed directory on one mount may predate a create on a peer.
+        // The zero TTL fallback is for SQLite and would cache the miss for 10 s.
+        config.ttl = crate::meta::config::CacheTtl::for_redis();
+        config.options.revalidate_shared_metadata = true;
+        config.options.open_file_cache.ttl = config.ttl.inode_ttl;
+    }
+    config
+}
+
 async fn mount_with_store<S>(
     layout: ChunkLayout,
     store: S,
@@ -1757,7 +1774,7 @@ where
 {
     let mount_point = &args.mount_point;
     let store = Arc::new(store);
-    let mut meta_config = MetaClientConfig::default();
+    let mut meta_config = fuse_meta_client_config(args.meta_backend);
     meta_config.options.mount_point = Some(mount_point.display().to_string());
     if let Some(ttl_ms) = args.meta_open_file_cache_ttl_ms {
         meta_config.options.open_file_cache.ttl = Duration::from_millis(ttl_ms);
@@ -1784,6 +1801,9 @@ where
         .initialize()
         .await
         .map_err(anyhow::Error::from)?;
+    if let Some(path) = &args.subdir {
+        meta_client.mount_subdir(path).await?;
+    }
     tracing::info!("mount startup meta client initialize complete");
     tracing::info!("mount startup control plane begin");
     meta_client
@@ -1891,6 +1911,33 @@ where
     let packed_budget = workspace::packed::snapshot::SnapshotMountBudget::from_env()?;
     use workspace::stores::local_metadata::{LocalMetadataBackend, LocalMetadataConfig};
     let metadata_sync = LocalMetadataConfig::from_env(&args.mount_point)?;
+    let label = std::env::var_os("BREWFS_WORKSPACE_CLIENT")
+        .map(|s| {
+            s.into_string()
+                .map_err(|_| anyhow::anyhow!("invalid workspace client label"))
+        })
+        .transpose()?;
+    let resume = std::env::var_os("BREWFS_RESUME_ID")
+        .map(|s| {
+            s.to_string_lossy()
+                .parse::<uuid::Uuid>()
+                .context("invalid BREWFS_RESUME_ID")
+        })
+        .transpose()?;
+    if resume.is_some()
+        && (label.is_none()
+            || args.mount_mode.is_shared()
+            || metadata_sync.is_some()
+            || args.workspace_operator_managed
+            || !matches!(
+                args.meta_backend,
+                MetaBackendKind::Redis | MetaBackendKind::TiKv
+            ))
+    {
+        anyhow::bail!(
+            "resume requires a named, exclusive Redis or TiKV mount with remote metadata"
+        );
+    }
     if args.mount_mode.is_shared() && metadata_sync.is_some() {
         anyhow::bail!(
             "--mount-mode shared requires BREWFS_METADATA_SYNC=remote (local-journal and local-buffered are forbidden)"
@@ -1928,6 +1975,7 @@ where
                     .await?;
             let catalog = KvWorkspaceStore::new(backend)
                 .with_packed_reader_pin_budget(packed_budget.clone())
+                .with_client(label, resume)
                 .with_inode_id_blocks();
             let catalog = Arc::new(if args.workspace_operator_managed {
                 catalog.into_runtime()
@@ -1949,6 +1997,7 @@ where
                     .await?;
             let catalog = KvWorkspaceStore::new(backend)
                 .with_packed_reader_pin_budget(packed_budget.clone())
+                .with_client(label, resume)
                 .with_inode_id_blocks();
             let catalog = Arc::new(if args.workspace_operator_managed {
                 catalog.into_runtime()
@@ -2133,6 +2182,9 @@ where
         anyhow::anyhow!("--workspace is required when volume_format is workspace")
     })?;
     let packed_header = workspace_store.packed_mount_header(workspace_id).await?;
+    if packed_header.is_some() && std::env::var_os("BREWFS_RESUME_ID").is_some() {
+        anyhow::bail!("managed resume requests cannot be used on packed workspaces");
+    }
     let header = match packed_header {
         Some(header) => header,
         None => workspace_store.load_volume_header().await?.ok_or_else(|| {
@@ -3656,6 +3708,18 @@ fn database_type_from_url(url: &str) -> DatabaseType {
 #[cfg(test)]
 mod volume_format_tests {
     use super::*;
+
+    #[test]
+    fn redis_fuse_rechecks_peer_creates_after_directory_enumeration() {
+        let config = fuse_meta_client_config(MetaBackendKind::Redis);
+        let ttl = crate::meta::config::CacheTtl::for_redis();
+        assert!(config.options.revalidate_shared_metadata);
+        assert_eq!(config.effective_ttl().inode_ttl, ttl.inode_ttl);
+        assert_eq!(config.effective_ttl().path_ttl, ttl.path_ttl);
+        assert_eq!(config.options.open_file_cache.ttl, ttl.inode_ttl);
+        let other = fuse_meta_client_config(MetaBackendKind::Sqlx);
+        assert!(!other.options.revalidate_shared_metadata);
+    }
 
     #[cfg(feature = "workspace")]
     #[test]

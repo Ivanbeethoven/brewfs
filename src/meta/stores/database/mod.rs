@@ -131,6 +131,7 @@ impl DatabaseMetaStore {
         let value = serde_json::to_vec(&ControlTrashMetadata {
             original_path: format!("/{}", parts.join("/")),
             deleted_at: Utc::now().to_rfc3339(),
+            gc_version: 1,
         })
         .map_err(|err| MetaError::Internal(format!("encode trash metadata: {err}")))?;
         XattrMeta::insert(xattr_meta::ActiveModel {
@@ -938,6 +939,15 @@ impl DatabaseMetaStore {
         slice: SliceDesc,
         retained: bool,
     ) -> Result<(), MetaError> {
+        Self::stage_reclamation_at(conn, slice, retained, Utc::now().timestamp()).await
+    }
+
+    async fn stage_reclamation_at<C: ConnectionTrait>(
+        conn: &C,
+        slice: SliceDesc,
+        retained: bool,
+        created_at: i64,
+    ) -> Result<(), MetaError> {
         let previous = DelayedSlice::find()
             .filter(delayed_slice::Column::ChunkId.eq(slice.chunk_id as i64))
             .filter(delayed_slice::Column::SliceId.eq(slice.slice_id as i64))
@@ -954,7 +964,7 @@ impl DatabaseMetaStore {
         record.chunk_id = Set(slice.chunk_id as i64);
         record.offset = Set(slice.offset as i64);
         record.size = Set(size as i64);
-        record.created_at = Set(Utc::now().timestamp());
+        record.created_at = Set(created_at);
         record.reason = Set("reclaim".to_string());
         record.status = Set(if retained { "retained" } else { "pending" }.to_string());
         record.save(conn).await.map_err(MetaError::Database)?;
@@ -2095,6 +2105,15 @@ impl MetaStore for DatabaseMetaStore {
 
     #[tracing::instrument(level = "trace", skip(self), fields(parent, name))]
     async fn unlink(&self, parent: i64, name: &str) -> Result<(), MetaError> {
+        self.unlink_checked(parent, name, None).await
+    }
+
+    async fn unlink_checked(
+        &self,
+        parent: i64,
+        name: &str,
+        expected_last_link: Option<i64>,
+    ) -> Result<(), MetaError> {
         #[cfg(feature = "observability")]
         let _observation = crate::observability::metadata_timer(
             crate::observability::MetadataOp::Unlink,
@@ -2127,6 +2146,15 @@ impl MetaStore for DatabaseMetaStore {
             .ok_or(MetaError::NotFound(file_id))?
             .into();
 
+        let current_nlink = match &file_meta.nlink {
+            Set(n) | Unchanged(n) => *n,
+            _ => 1,
+        };
+        if expected_last_link.is_some_and(|expected| expected != file_id || current_nlink != 1) {
+            return Err(MetaError::NotSupported(
+                "upload path changed or inode has multiple links".into(),
+            ));
+        }
         // Delete content meta first
         ContentMeta::delete_many()
             .filter(content_meta::Column::ParentInode.eq(parent))
@@ -2136,11 +2164,6 @@ impl MetaStore for DatabaseMetaStore {
             .map_err(MetaError::Database)?;
 
         let now = Self::now_nanos();
-        let current_nlink = match &file_meta.nlink {
-            Set(n) | Unchanged(n) => *n,
-            _ => 1,
-        };
-
         if current_nlink > 1 {
             // Delete the LinkParent entry for this specific (parent, name)
             LinkParentMeta::delete_many()
@@ -2179,8 +2202,10 @@ impl MetaStore for DatabaseMetaStore {
             }
         } else {
             // 1->0 transition: Mark as deleted
-            self.record_trash_in_transaction(&txn, file_id, parent, name)
-                .await?;
+            if expected_last_link.is_none() {
+                self.record_trash_in_transaction(&txn, file_id, parent, name)
+                    .await?;
+            }
             file_meta.deleted = Set(true);
             file_meta.nlink = Set(0);
             file_meta.parent = Set(0);
@@ -3567,6 +3592,89 @@ impl MetaStore for DatabaseMetaStore {
         Ok(deleted_files.into_iter().map(|f| f.inode).collect())
     }
 
+    async fn trash_gc_page(
+        &self,
+        cursor: u64,
+        limit: usize,
+    ) -> Result<(u64, Vec<(i64, Option<Vec<u8>>)>), MetaError> {
+        let rows = XattrMeta::find()
+            .filter(xattr_meta::Column::Name.eq(CONTROL_TRASH_XATTR_NAME))
+            .filter(xattr_meta::Column::Inode.gt(cursor as i64))
+            .order_by_asc(xattr_meta::Column::Inode)
+            .limit(limit as u64)
+            .all(&self.db)
+            .await
+            .map_err(MetaError::Database)?;
+        let next = if rows.len() < limit {
+            0
+        } else {
+            rows.last().map_or(0, |r| r.inode as u64)
+        };
+        Ok((
+            next,
+            rows.into_iter().map(|r| (r.inode, Some(r.value))).collect(),
+        ))
+    }
+
+    async fn claim_trash(&self, ino: i64, record: &[u8]) -> Result<bool, MetaError> {
+        let (_guard, txn) = self.begin_transaction().await?;
+        self.lock_namespace_for_rename(&txn).await?;
+        let file = FileMeta::find_by_id(ino)
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(MetaError::Database)?;
+        let marker = XattrMeta::find()
+            .filter(xattr_meta::Column::Inode.eq(ino))
+            .filter(xattr_meta::Column::Name.eq(CONTROL_TRASH_XATTR_NAME))
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(MetaError::Database)?;
+        if !file.is_some_and(|f| f.deleted && f.nlink == 0)
+            || !marker.is_some_and(|r| r.value == record)
+        {
+            txn.rollback().await.map_err(MetaError::Database)?;
+            return Ok(false);
+        }
+
+        // Consume the tombstone and transfer ownership to delayed_slice in
+        // one transaction. The retention window has already elapsed. Scan the
+        // inode's actual mappings, including sparse and shortened extents.
+        let start = chunk_id_for(ino, 0)?;
+        let next_ino = ino
+            .checked_add(1)
+            .ok_or_else(|| MetaError::Internal("trash inode overflow".into()))?;
+        let end = chunk_id_for(next_ino, 0)?;
+        let end =
+            i64::try_from(end).map_err(|_| MetaError::Internal("chunk id overflow".into()))?;
+        let rows = SliceMeta::find()
+            .filter(slice_meta::Column::ChunkId.gte(start as i64))
+            .filter(slice_meta::Column::ChunkId.lt(end))
+            .lock_exclusive()
+            .all(&txn)
+            .await
+            .map_err(MetaError::Database)?;
+        for row in rows {
+            let id = row.id;
+            Self::stage_reclamation_at(&txn, row.into(), false, 0).await?;
+            SliceMeta::delete_by_id(id)
+                .exec(&txn)
+                .await
+                .map_err(MetaError::Database)?;
+        }
+        XattrMeta::delete_many()
+            .filter(xattr_meta::Column::Inode.eq(ino))
+            .exec(&txn)
+            .await
+            .map_err(MetaError::Database)?;
+        FileMeta::delete_by_id(ino)
+            .exec(&txn)
+            .await
+            .map_err(MetaError::Database)?;
+        txn.commit().await.map_err(MetaError::Database)?;
+        Ok(true)
+    }
     #[tracing::instrument(level = "trace", skip(self), fields(ino))]
     async fn remove_file_metadata(&self, ino: i64) -> Result<(), MetaError> {
         #[cfg(feature = "observability")]
@@ -4138,8 +4246,8 @@ impl MetaStore for DatabaseMetaStore {
             .one(&txn)
             .await
             .map_err(MetaError::Database)?;
-        let create_only = flags & (libc::XATTR_CREATE as u32) != 0;
-        let replace_only = flags & (libc::XATTR_REPLACE as u32) != 0;
+        let create_only = flags & (crate::meta::XATTR_CREATE as u32) != 0;
+        let replace_only = flags & (crate::meta::XATTR_REPLACE as u32) != 0;
 
         match existing {
             Some(entry) => {

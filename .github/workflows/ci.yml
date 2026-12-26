@@ -34,7 +34,18 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
+          sudo apt-get install -y protobuf-compiler redis-tools
+
+      - name: Prepare a private Redis executable without installing a service
+        working-directory: ${{ runner.temp }}
+        run: |
+          apt-get download redis-server redis-tools
+          for package in redis-server_*.deb redis-tools_*.deb; do
+            dpkg-deb --extract "$package" redis-test
+          done
+          server="$RUNNER_TEMP/redis-test/usr/bin/redis-server"
+          "$server" --version
+          echo "BREWFS_TEST_REDIS_BIN=$server" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -49,5 +60,10 @@ jobs:
 
       - name: Test workspace
         run: cargo test --workspace --lib
+      - name: Verify Redis peer, trash and failed upload handling over private sockets
+        run: |
+          cargo test --lib redis_report -- --include-ignored --test-threads=1
+          cargo test --lib redis_trash_gc_restart -- --ignored --test-threads=1
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings

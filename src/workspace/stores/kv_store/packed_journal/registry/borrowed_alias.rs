@@ -359,6 +359,14 @@ impl<B: WorkspaceKvBackend> KvWorkspaceStore<B> {
             if revision_from_layer(&base)? != request.base_revision {
                 return Err(conflict("fork base revision changed"));
             }
+            if request.upper_bucket.is_some()
+                && base.owned_slice_count != 0
+                && packed_fork.binding.is_none()
+            {
+                return Err(conflict(
+                    "forking native shared data requires --shared-bucket",
+                ));
+            }
             if base.parent_layer_id.is_some() || base.depth != 1 {
                 return Err(WorkspaceError::CorruptMetadata(
                     "workspace base revision must be a flat sealed layer".into(),

@@ -8,10 +8,18 @@ use uuid::Uuid;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum FileLockType {
-    Read = libc::F_RDLCK as u32,
-    Write = libc::F_WRLCK as u32,
-    UnLock = libc::F_UNLCK as u32,
+    Read = 0,
+    Write = 1,
+    UnLock = 2,
 }
+
+/// Linux flock/fcntl lock constants, kept for reference by platform code.
+#[cfg(unix)]
+const _F_RDLCK: i32 = libc::F_RDLCK;
+#[cfg(unix)]
+const _F_WRLCK: i32 = libc::F_WRLCK;
+#[cfg(unix)]
+const _F_UNLCK: i32 = libc::F_UNLCK;
 
 /// Serialize as integer (0=Read, 1=Write, 2=UnLock) to match the
 /// format used by the Redis Lua lock scripts.

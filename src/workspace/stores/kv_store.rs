@@ -38,6 +38,7 @@ mod native_merge;
 mod native_read_conflict;
 mod native_reverse;
 mod native_slice_deletion;
+mod native_snapshot;
 pub mod packed_admin;
 mod packed_carrier_basis;
 mod packed_cli_mount;
@@ -50,6 +51,7 @@ mod packed_permissions;
 pub mod packed_reader_pins;
 mod packed_writer_authority;
 mod packed_writer_fences;
+mod registry;
 mod shared_sessions;
 
 #[cfg(test)]
@@ -400,6 +402,8 @@ impl Default for ControlState {
 pub struct KvWorkspaceStore<B> {
     backend: Arc<B>,
     runtime_only: bool,
+    client_label: Option<String>,
+    resume_id: Option<uuid::Uuid>,
     packed_reader_pin_budget:
         std::sync::OnceLock<Arc<crate::workspace::packed::snapshot::SnapshotMountBudget>>,
     native_auxiliary_budget:
@@ -927,6 +931,8 @@ where
         Self {
             backend: Arc::new(backend),
             runtime_only: false,
+            client_label: None,
+            resume_id: None,
             packed_reader_pin_budget: std::sync::OnceLock::new(),
             native_auxiliary_budget: std::sync::OnceLock::new(),
             slice_ids: IdBlock::default(),
@@ -950,6 +956,8 @@ where
         Self {
             backend,
             runtime_only: false,
+            client_label: None,
+            resume_id: None,
             packed_reader_pin_budget: std::sync::OnceLock::new(),
             native_auxiliary_budget: std::sync::OnceLock::new(),
             slice_ids: IdBlock::default(),
@@ -3481,6 +3489,28 @@ where
             .await
     }
 
+    async fn snapshot_workspace(
+        &self,
+        workspace: WorkspaceId,
+        id: SnapshotId,
+        name: Option<String>,
+    ) -> Result<SnapshotRecord, WorkspaceError> {
+        self.capture_native(workspace, id, name).await
+    }
+
+    async fn resume_workspace(
+        &self,
+        workspace: WorkspaceId,
+        request: uuid::Uuid,
+        client: String,
+    ) -> Result<WorkspaceResume, WorkspaceError> {
+        self.request_resume(workspace, request, client).await
+    }
+
+    async fn workspace_clients(&self) -> Result<Vec<WorkspaceClient>, WorkspaceError> {
+        self.live_clients().await
+    }
+
     async fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>, WorkspaceError> {
         self.current_control().await?;
         let mut rows: Vec<WorkspaceRecord> = self.scan(WORKSPACE_PREFIX.to_vec()).await?;
@@ -3626,8 +3656,6 @@ where
             }
             self.ensure_no_live_shared_sessions_in_txn(&mut txn, request.workspace_id, now)
                 .await?;
-            workspace.active_lease = Some(request.lease_id);
-            workspace.updated_at_ns = now;
             let lease = SnapshotLease {
                 lease_id: request.lease_id,
                 workspace_id: request.workspace_id,
@@ -3650,6 +3678,10 @@ where
                     return Err(WorkspaceError::Busy);
                 }
             }
+            self.bind_client(&mut txn, &lease, &workspace, &head, now)
+                .await?;
+            workspace.active_lease = Some(request.lease_id);
+            workspace.updated_at_ns = now;
             txn.put_workspace(&workspace)?;
             txn.put_lease(&lease)?;
             txn.put(lease_index_key(request.lease_id), &request.workspace_id)?;
@@ -6401,6 +6433,7 @@ pub(crate) use tests::packed_adapter_test_store;
 #[cfg(test)]
 mod tests {
     include!("kv_store/native_merge_tests.rs");
+    include!("kv_store/lifecycle_tests.rs");
     #[tokio::test]
     async fn bucket_allocators_reserve_independent_ranges_and_survive_reopen() {
         let backend = MemoryBackend::default();

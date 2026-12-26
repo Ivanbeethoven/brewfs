@@ -1,0 +1,21 @@
+[Unit]
+Description=BrewFS metadata session relay for %i
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=brewfs-relay
+Group=brewfs-relay
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/brewfs/redis/gateway.py /etc/brewfs/relay/%i.json --relay
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,59 @@
+# BrewFS Windows client (WinFsp) users and roles.
+#
+# Copy to e.g. C:\ProgramData\brewfs\users.yaml and protect it with Windows ACLs.
+#
+# Authentication: the adapter runs under the Windows logon of the user (or an
+# explicit BREWFS_WINFSP_USER for service/test accounts). If the user entry has
+# a `token`, the mount must provide the same value in BREWFS_WINFSP_TOKEN.
+#
+# Authorization: `roles` map role names to capability lists. Capabilities:
+#   read    - read files, enumerate directories, open handles
+#   write   - write/truncate/overwrite existing files, set attributes/times
+#   create  - create files and directories
+#   delete  - delete files and directories
+#   rename  - rename/move files and directories
+#   trash   - list and restore deleted files across this volume (privileged)
+#   admin   - alias for all of the above
+# These are enforced in addition to normal BrewFS/POSIX owner/group/world
+# permissions (which are still driven by uid/gid/groups and file mode).
+#
+# If the `roles` section is absent/empty every mapped user gets all
+# capabilities (compatible with the first version of the users file). When
+# roles are defined, every user must reference a role.
+roles:
+  viewer:
+    permissions: [read]
+  editor:
+    permissions: [read, write, create, rename]
+  maintainer:
+    permissions: [read, write, create, rename, delete]
+  admin:
+    permissions: [admin]
+
+users:
+  alice:
+    uid: 1001
+    gid: 1001
+    groups: [1001, 100, 200]
+    role: editor
+    token: "change-me-alice"   # optional; requires BREWFS_WINFSP_TOKEN to match at mount
+  bob:
+    uid: 1002
+    gid: 1002
+    groups: [1002, 100]
+    role: viewer
+    token: "change-me-bob"
+  carol:
+    uid: 1003
+    gid: 1003
+    groups: [1003, 200]
+    role: maintainer
+    token: "change-me-carol"
+  # A platform administrator should map to POSIX root if they must bypass
+  # file-mode checks; the `admin` role only bypasses the capability gates.
+  root-admin:
+    uid: 0
+    gid: 0
+    groups: [0]
+    role: admin
+    token: "change-me-root"

@@ -243,7 +243,11 @@ async fn warm_unified_uses_warm_source_and_skips_holes_and_inline() {
 
     #[async_trait]
     impl UnifiedReadSourceFetcher for WarmRecordingFetcher {
-        async fn read_source(&self, _source: &ReadSource, _output: &mut [u8]) -> anyhow::Result<()> {
+        async fn read_source(
+            &self,
+            _source: &ReadSource,
+            _output: &mut [u8],
+        ) -> anyhow::Result<()> {
             self.read_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }

@@ -205,6 +205,9 @@ pub struct S3GatewayArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct MountArgs {
+    /// Expose an existing directory of a flat volume at the mount root.
+    #[arg(long, value_name = "PATH")]
+    pub subdir: Option<String>,
     /// YAML config file path.
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
@@ -813,6 +816,7 @@ pub enum WorkspaceMetaBackendKind {
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct MountFileConfig {
     pub mount_point: Option<PathBuf>,
+    pub subdir: Option<String>,
     pub volume_format: Option<VolumeFormat>,
     pub volume: Option<VolumeFileConfig>,
     pub native_base: Option<NativeBaseFileConfig>,
@@ -1222,6 +1226,7 @@ pub struct BandwidthFileConfig {
 #[derive(Debug, Clone)]
 pub struct MountConfig {
     pub mount_point: PathBuf,
+    pub subdir: Option<String>,
     pub volume_format: VolumeFormat,
     pub workspace: Option<uuid::Uuid>,
     pub experimental_entity_mount: bool,
@@ -1345,6 +1350,10 @@ impl MountConfig {
                     VolumeFormat::Flat
                 }
             });
+        let subdir = args.subdir.or(file_cfg.subdir).filter(|path| path != "/");
+        if subdir.is_some() && volume_format != VolumeFormat::Flat {
+            anyhow::bail!("--subdir requires a flat volume");
+        }
         if workspace.is_some() && volume_format == VolumeFormat::Flat {
             anyhow::bail!("workspace id cannot be used with volume_format=flat");
         }
@@ -1598,6 +1607,7 @@ impl MountConfig {
 
         Ok(Self {
             mount_point,
+            subdir,
             volume_format,
             workspace,
             experimental_entity_mount: args.experimental_entity_mount,
@@ -1708,6 +1718,9 @@ impl MountConfig {
     /// which those slice IDs refer.
     pub(crate) fn flat_volume_cache_scope(&self) -> anyhow::Result<String> {
         let mut parts = vec!["flat".to_string()];
+        if let Some(path) = &self.subdir {
+            parts.push(format!("subdir:{path}"));
+        }
 
         match self.meta_backend {
             MetaBackendKind::Sqlx => {
@@ -2064,6 +2077,7 @@ mod tests {
 
     fn empty_mount_args(config: Option<PathBuf>, mount_point: Option<PathBuf>) -> MountArgs {
         MountArgs {
+            subdir: None,
             config,
             volume_format: None,
             workspace: None,
@@ -2901,6 +2915,7 @@ mod tests {
     #[test]
     fn mount_config_defaults_scale_fuse_workers_with_available_parallelism() {
         let config = MountConfig::from_sources(MountArgs {
+            subdir: None,
             config: None,
             volume_format: None,
             workspace: None,
@@ -3068,6 +3083,7 @@ mod tests {
     #[test]
     fn mount_config_defaults_raise_s3_concurrency() {
         let config = MountConfig::from_sources(MountArgs {
+            subdir: None,
             config: None,
             volume_format: None,
             workspace: None,
@@ -3634,6 +3650,7 @@ compact:
         assert_eq!(config.compact.min_slice_count, 7);
         assert_eq!(config.compact.min_fragment_ratio, 0.25);
         assert_eq!(config.compact.async_threshold, 64);
+        assert_eq!(config.compact.trash_retention_secs, None);
         assert_eq!(config.compact.sync_threshold, 128);
         assert_eq!(config.compact.interval, std::time::Duration::from_secs(2));
         assert_eq!(config.compact.max_chunks_per_run, 32);
@@ -3666,6 +3683,7 @@ compact:
   interval:
     secs: 2
     nanos: 0
+  trash_retention_secs: 90
   async_threshold: 64
 "#,
         )
@@ -3676,6 +3694,7 @@ compact:
 
         assert_eq!(config.compact.interval, std::time::Duration::from_secs(2));
         assert_eq!(config.compact.async_threshold, 64);
+        assert_eq!(config.compact.trash_retention_secs, Some(90));
         assert_eq!(
             config.compact.min_slice_count,
             CompactConfig::default().min_slice_count

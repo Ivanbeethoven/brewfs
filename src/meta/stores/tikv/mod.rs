@@ -1918,6 +1918,15 @@ impl MetaStore for TiKvMetaStore {
     }
 
     async fn unlink(&self, parent: i64, name: &str) -> Result<(), MetaError> {
+        self.unlink_checked(parent, name, None).await
+    }
+
+    async fn unlink_checked(
+        &self,
+        parent: i64,
+        name: &str,
+        expected_last_link: Option<i64>,
+    ) -> Result<(), MetaError> {
         #[cfg(feature = "observability")]
         let _observation = crate::observability::metadata_timer(
             crate::observability::MetadataOp::Unlink,
@@ -1934,6 +1943,17 @@ impl MetaStore for TiKvMetaStore {
                     .await?
                     .ok_or(MetaError::NotFound(parent))?;
 
+                if let Some(expected) = expected_last_link {
+                    let node = store
+                        .txn_get_node(txn, dentry.ino, true, operation)
+                        .await?
+                        .ok_or(MetaError::NotFound(dentry.ino))?;
+                    if dentry.ino != expected || node.nlink != 1 {
+                        return Err(MetaError::NotSupported(
+                            "upload path changed or inode has multiple links".into(),
+                        ));
+                    }
+                }
                 let now = Self::now();
                 store
                     .txn_remove_non_dir_dentry(txn, parent, &name, dentry, now, operation)

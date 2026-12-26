@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily encrypted BrewFS metadata snapshot for %i
+
+[Timer]
+OnCalendar=*-*-* 00:15:00 Asia/Shanghai
+Persistent=true
+RandomizedDelaySec=60
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

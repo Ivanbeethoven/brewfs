@@ -16,8 +16,34 @@ use redis::{AsyncCommands, IntoConnectionInfo};
 use serial_test::serial;
 use std::ffi::OsStr;
 use std::sync::Arc;
-use tokio::time::{self, Duration};
+use tokio::time::Duration;
 use uuid::Uuid;
+
+#[tokio::test]
+async fn coalesced_registration_retries_only_a_dropped_connection_once() {
+    use std::{future::ready, io};
+    let disconnected = || redis::RedisError::from(io::Error::from(io::ErrorKind::BrokenPipe));
+    for (second, success) in [(Ok(1), true), (Ok(0), false), (Err(disconnected()), false)] {
+        let mut replies = [Err(disconnected()), second].into_iter();
+        let result = super::register_with_reconnect(|| ready(replies.next().unwrap())).await;
+        assert_eq!(result.is_ok(), success);
+        assert_eq!(replies.len(), 0);
+    }
+    for first in [
+        Ok(0),
+        Err(redis::RedisError::from((
+            redis::ErrorKind::ResponseError,
+            "invalid registration",
+        ))),
+    ] {
+        let mut reply = Some(first);
+        assert!(
+            super::register_with_reconnect(|| ready(reply.take().unwrap()))
+                .await
+                .is_err()
+        );
+    }
+}
 
 #[test]
 fn local_txlock_slot_is_stable_for_same_key() {
@@ -126,18 +152,21 @@ async fn redis_standalone_capability_probe_accepts_test_server() {
     RedisMetaStore::from_config(test_config()).await.unwrap();
 }
 
-/// Configuration for shared database testing (multi-session)
-fn shared_db_config() -> Config {
-    Config {
-        database: DatabaseConfig {
-            db_config: DatabaseType::Redis {
-                url: redis_test_url(),
-            },
+// Commandstats cover the whole server. Keep session heartbeats and
+// background workers out of measurements of a single foreground operation.
+fn commandstats_client(store: &Arc<RedisMetaStore>) -> Arc<MetaClient<RedisMetaStore>> {
+    MetaClient::with_options(
+        store.clone(),
+        CacheCapacity {
+            inode: 100,
+            path: 100,
         },
-        cache: CacheConfig::default(),
-        client: ClientOptions::default(),
-        compact: CompactConfig::default(),
-    }
+        CacheTtl::for_redis(),
+        MetaClientOptions {
+            no_background_jobs: true,
+            ..Default::default()
+        },
+    )
 }
 
 async fn new_test_store() -> RedisMetaStore {
@@ -467,21 +496,18 @@ async fn redis_script_calls(store: &RedisMetaStore) -> u64 {
     redis_command_calls(store, "eval").await + redis_command_calls(store, "evalsha").await
 }
 
-/// Create a new test store with pre-configured session ID
-async fn new_test_store_with_session(session_id: Uuid) -> RedisMetaStore {
-    let store = new_test_store().await;
-    store.set_sid(session_id);
-    store
+async fn new_test_store_with_epoch() -> RedisMetaStore {
+    cleanup_test_data().await.unwrap();
+    additional_lock_session().await
 }
 
-/// Create a fully-initialized test store with both session ID and plating epoch.
-/// This is required for any lock-related tests.
-async fn new_test_store_with_epoch() -> RedisMetaStore {
-    let store = new_test_store().await;
-    // Initialize the fencing-token epoch via INCR (same as start_session does)
+// Register a live session and its fencing token without a heartbeat. A
+// second lock owner must join the same database without resetting it.
+async fn additional_lock_session() -> RedisMetaStore {
+    let store = RedisMetaStore::from_config(test_config()).await.unwrap();
     let mut conn = store.conn.clone();
     let epoch: i64 = conn
-        .incr("plock_epoch", 1)
+        .incr(super::PLOCK_EPOCH_KEY, 1)
         .await
         .expect("Failed to incr plock epoch");
     store.set_epoch(epoch);
@@ -679,55 +705,13 @@ struct TestSessionManager {
     stores: Vec<RedisMetaStore>,
 }
 
-use std::sync::LazyLock;
-use tokio::sync::Mutex;
-
-// Static init, executed once.
-static SHARED_DB_INIT: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
 impl TestSessionManager {
     async fn new(session_count: usize) -> Self {
-        // Lock to ensure serial initialization.
-        let _guard = SHARED_DB_INIT.lock().await;
-
-        use std::env;
-        // Clean up existing shared test database
-        let temp_dir = env::temp_dir();
-        let db_path = temp_dir.join("brewfs_shared_test.db");
-
-        static FIRST_INIT: std::sync::Once = std::sync::Once::new();
-        FIRST_INIT.call_once(|| {
-            let _ = std::fs::remove_file(&db_path);
-        });
-
+        cleanup_test_data().await.unwrap();
         let mut stores = Vec::with_capacity(session_count);
-        let mut session_ids = Vec::with_capacity(session_count);
-
-        let config = shared_db_config();
-        let first_store = RedisMetaStore::from_config(config.clone())
-            .await
-            .expect("Failed to create shared test database store");
-
-        let first_session_id = Uuid::now_v7();
-        first_store.set_sid(first_session_id);
-
-        stores.push(first_store);
-        session_ids.push(first_session_id);
-
-        for _ in 1..session_count {
-            let store = RedisMetaStore::from_config(config.clone())
-                .await
-                .expect("Failed to create shared test database store");
-
-            let session_id = Uuid::now_v7();
-            store.set_sid(session_id);
-
-            stores.push(store);
-            session_ids.push(session_id);
-
-            time::sleep(time::Duration::from_millis(5)).await;
+        for _ in 0..session_count {
+            stores.push(additional_lock_session().await);
         }
-
         Self { stores }
     }
 
@@ -835,12 +819,8 @@ async fn test_hardlink_dentry_binding_cross_dir_move_rename() {
 #[tokio::test]
 #[ignore]
 async fn test_basic_read_lock() {
-    let store = new_test_store().await;
-    let session_id = Uuid::now_v7();
+    let store = new_test_store_with_epoch().await;
     let owner: i64 = 1001;
-
-    // Set session
-    store.set_sid(session_id);
 
     // Create a file first
     let parent = store.root_ino();
@@ -1014,11 +994,8 @@ async fn test_write_lock_conflict() {
 #[tokio::test]
 #[ignore]
 async fn test_lock_release() {
-    let session_id = Uuid::now_v7();
     let owner = 1001;
-
-    // Create a store with pre-configured session
-    let store = new_test_store_with_session(session_id).await;
+    let store = new_test_store_with_epoch().await;
 
     // Create a file first
     let parent = store.root_ino();
@@ -1342,8 +1319,8 @@ async fn test_cross_session_lock_visibility() {
         .await
         .unwrap();
 
-    // Verify the lock exists
-    let query = FileLockQuery {
+    // F_GETLK excludes the caller's own locks.
+    let mut query = FileLockQuery {
         owner: 2002,
         lock_type: FileLockType::Write,
         range: FileLockRange {
@@ -1352,6 +1329,9 @@ async fn test_cross_session_lock_visibility() {
         },
     };
 
+    let own = store2.get_plock(file_ino, &query).await.unwrap();
+    assert_eq!(own.lock_type, FileLockType::UnLock);
+    query.owner = 2003;
     let lock_info = store2.get_plock(file_ino, &query).await.unwrap();
     assert_eq!(lock_info.lock_type, FileLockType::Write);
     assert_eq!(lock_info.pid, 5555);
@@ -2315,14 +2295,7 @@ async fn test_rename_same_dir_skips_redundant_parent_get_set() {
 async fn test_meta_client_rename_avoids_redundant_prelookups() {
     let store = Arc::new(new_test_store().await);
     let root = store.root_ino();
-    let client = MetaClient::new(
-        store.clone(),
-        CacheCapacity {
-            inode: 100,
-            path: 100,
-        },
-        CacheTtl::for_redis(),
-    );
+    let client = commandstats_client(&store);
 
     let src_ino = client
         .create_file(root, "client_src.txt".to_string())
@@ -2330,6 +2303,17 @@ async fn test_meta_client_rename_avoids_redundant_prelookups() {
         .unwrap();
     store.node_cache.invalidate(&root).await;
     store.node_cache.invalidate(&src_ino).await;
+
+    // A missing parent stops the Lua script after one source dentry read
+    // and one parent read. No post-rename cache refresh can hide pre-stats.
+    reset_redis_commandstats(&store).await;
+    let missing = 9_999_999;
+    let result = client
+        .rename(root, "client_src.txt", missing, "unused".into())
+        .await;
+    assert!(matches!(result, Err(MetaError::ParentNotFound(ino)) if ino == missing));
+    assert_eq!(redis_command_calls(&store, "hget").await, 1);
+    assert_eq!(redis_command_calls(&store, "get").await, 1);
 
     reset_redis_commandstats(&store).await;
     client
@@ -2339,13 +2323,12 @@ async fn test_meta_client_rename_avoids_redundant_prelookups() {
 
     let hget_calls = redis_command_calls(&store, "hget").await;
     let get_calls = redis_command_calls(&store, "get").await;
+    assert_eq!(hget_calls, 2, "only Lua should look up the two names");
+    // Redis counts GETs executed inside Lua as well as the client cache
+    // refresh of the parent and moved child after success.
     assert!(
-        hget_calls <= 3,
-        "MetaClient rename should let Lua own the two dentry lookups; observed {hget_calls} Redis HGET calls, allowing one session-cleanup lock HGET"
-    );
-    assert!(
-        get_calls <= 2,
-        "MetaClient rename should avoid source/destination/new-parent pre-stats; observed {get_calls} Redis GET calls"
+        (2..=4).contains(&get_calls),
+        "unexpected GET count {get_calls}"
     );
 
     assert_eq!(
@@ -3236,7 +3219,12 @@ async fn test_get_node_cache_expires_after_ttl() {
     let cached = store.get_node(root).await.unwrap().unwrap();
     assert_eq!(cached.attr.mode, original.attr.mode);
 
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let ttl = store
+        .node_cache
+        .policy()
+        .time_to_live()
+        .expect("node cache TTL");
+    tokio::time::sleep(ttl).await;
 
     let refreshed = store.get_node(root).await.unwrap().unwrap();
     assert_eq!(refreshed.attr.mode, mutated.attr.mode);
@@ -3291,14 +3279,7 @@ async fn test_create_entry_uses_lua_parent_lookup_without_rust_prelookup() {
 async fn test_meta_client_create_file_avoids_parent_stat_after_lua_create() {
     let store = Arc::new(new_test_store().await);
     let root = store.root_ino();
-    let client = MetaClient::new(
-        store.clone(),
-        CacheCapacity {
-            inode: 100,
-            path: 100,
-        },
-        CacheTtl::for_redis(),
-    );
+    let client = commandstats_client(&store);
 
     store.node_cache.invalidate(&root).await;
     reset_redis_commandstats(&store).await;
@@ -3325,14 +3306,7 @@ async fn test_meta_client_create_file_avoids_parent_stat_after_lua_create() {
 async fn test_meta_client_mkdir_avoids_parent_stat_after_lua_create() {
     let store = Arc::new(new_test_store().await);
     let root = store.root_ino();
-    let client = MetaClient::new(
-        store.clone(),
-        CacheCapacity {
-            inode: 100,
-            path: 100,
-        },
-        CacheTtl::for_redis(),
-    );
+    let client = commandstats_client(&store);
 
     store.node_cache.invalidate(&root).await;
     reset_redis_commandstats(&store).await;
@@ -3353,14 +3327,7 @@ async fn test_meta_client_mkdir_avoids_parent_stat_after_lua_create() {
 async fn test_meta_client_new_directory_negative_lookup_stays_local() {
     let store = Arc::new(new_test_store().await);
     let root = store.root_ino();
-    let client = MetaClient::new(
-        store.clone(),
-        CacheCapacity {
-            inode: 100,
-            path: 100,
-        },
-        CacheTtl::for_redis(),
-    );
+    let client = commandstats_client(&store);
 
     let dir = client.mkdir(root, "empty_dir".to_string()).await.unwrap();
 
@@ -3431,14 +3398,7 @@ async fn test_meta_client_lookup_uses_fused_store_path() {
         .create_file(root, "client_lookup_attr.txt".to_string())
         .await
         .unwrap();
-    let client = MetaClient::new(
-        store.clone(),
-        CacheCapacity {
-            inode: 100,
-            path: 100,
-        },
-        CacheTtl::for_redis(),
-    );
+    let client = commandstats_client(&store);
 
     store.node_cache.invalidate(&ino).await;
     store
@@ -3521,14 +3481,7 @@ async fn test_dangling_dentry_lookup_returns_not_found_and_fuse_enoent() {
 async fn test_meta_client_stat_fresh_uses_warm_store_node_cache() {
     let store = Arc::new(new_test_store().await);
     let root = store.root_ino();
-    let client = MetaClient::new(
-        store.clone(),
-        CacheCapacity {
-            inode: 100,
-            path: 100,
-        },
-        CacheTtl::for_redis(),
-    );
+    let client = commandstats_client(&store);
 
     let ino = client
         .create_file(root, "fresh_hot.txt".to_string())
@@ -3553,14 +3506,7 @@ async fn test_meta_client_stat_fresh_uses_warm_store_node_cache() {
 #[ignore]
 async fn test_vfs_deleted_inode_timestamp_setattr_stays_local() {
     let store = Arc::new(new_test_store().await);
-    let client = MetaClient::new(
-        store.clone(),
-        CacheCapacity {
-            inode: 100,
-            path: 100,
-        },
-        CacheTtl::for_redis(),
-    );
+    let client = commandstats_client(&store);
     client.initialize().await.unwrap();
 
     let fs = VFS::with_meta_layer_with_default_background(
@@ -3610,14 +3556,7 @@ async fn test_vfs_deleted_inode_timestamp_setattr_stays_local() {
 #[ignore]
 async fn test_vfs_close_without_write_skips_timestamp_metadata_update() {
     let store = Arc::new(new_test_store().await);
-    let client = MetaClient::new(
-        store.clone(),
-        CacheCapacity {
-            inode: 100,
-            path: 100,
-        },
-        CacheTtl::for_redis(),
-    );
+    let client = commandstats_client(&store);
     client.initialize().await.unwrap();
 
     let fs = VFS::with_meta_layer_with_default_background(
@@ -3652,14 +3591,7 @@ async fn test_vfs_close_without_write_skips_timestamp_metadata_update() {
 #[ignore]
 async fn test_vfs_flush_without_write_skips_timestamp_metadata_update() {
     let store = Arc::new(new_test_store().await);
-    let client = MetaClient::new(
-        store.clone(),
-        CacheCapacity {
-            inode: 100,
-            path: 100,
-        },
-        CacheTtl::for_redis(),
-    );
+    let client = commandstats_client(&store);
     client.initialize().await.unwrap();
 
     let fs = VFS::with_meta_layer_with_default_background(
@@ -3695,14 +3627,7 @@ async fn test_vfs_flush_without_write_skips_timestamp_metadata_update() {
 #[ignore]
 async fn test_fuse_flush_without_posix_locks_skips_unlock_metadata() {
     let store = Arc::new(new_test_store().await);
-    let client = MetaClient::new(
-        store.clone(),
-        CacheCapacity {
-            inode: 100,
-            path: 100,
-        },
-        CacheTtl::for_redis(),
-    );
+    let client = commandstats_client(&store);
     client.initialize().await.unwrap();
 
     let fs = VFS::with_meta_layer_with_default_background(
@@ -5033,12 +4958,8 @@ async fn assert_lock_inode_tracked(store: &RedisMetaStore, inode: i64, expected:
 
 async fn check_lock_inventory_session_cleanup(expire: bool) {
     let store = new_test_store_with_epoch().await;
-    let live = RedisMetaStore::from_config(test_config()).await.unwrap();
-    live.set_sid(Uuid::now_v7());
-    live.set_epoch(store.get_epoch().unwrap() + 1);
-    let observer = RedisMetaStore::from_config(test_config()).await.unwrap();
-    observer.set_sid(Uuid::now_v7());
-    observer.set_epoch(store.get_epoch().unwrap() + 2);
+    let live = additional_lock_session().await;
+    let observer = additional_lock_session().await;
     let inode = 99999;
 
     // Two owners on one mount, plus a disjoint lock from another live mount.
@@ -5149,9 +5070,7 @@ async fn test_lock_inventory_expiry_after_owner_unlock() {
 
 async fn check_lock_inventory_mixed_unlock(unlock_posix_first: bool) {
     let store = new_test_store_with_epoch().await;
-    let live = RedisMetaStore::from_config(test_config()).await.unwrap();
-    live.set_sid(Uuid::now_v7());
-    live.set_epoch(store.get_epoch().unwrap() + 1);
+    let live = additional_lock_session().await;
     let inode = 99999;
     acquire_write_lock(&store, inode, 1, false, 1234)
         .await

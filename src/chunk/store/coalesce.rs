@@ -694,6 +694,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trash_gc_keeps_coalesced_object_until_both_files_expire() {
+        let f = fixture(8192, 5000).await;
+        let raw = f.meta.store();
+        let a = raw.create_file(1, "a".into()).await.unwrap();
+        let b = raw.create_file(1, "b".into()).await.unwrap();
+        let ca = crate::vfs::chunk_id_for(a, 0).unwrap();
+        let cb = crate::vfs::chunk_id_for(b, 0).unwrap();
+        let first = enqueue_at(&f, 1, ca, 4096);
+        pending_bytes(&f, 4096).await;
+        let second = enqueue_at(&f, 2, cb, 4096);
+        let first = first.await.unwrap().unwrap();
+        let second = second.await.unwrap().unwrap();
+        let group = decode_id(first).unwrap().0;
+        assert_eq!(decode_id(second).unwrap().0, group);
+        for (ino, chunk_id, slice_id) in [(a, ca, first), (b, cb, second)] {
+            let slice = crate::chunk::SliceDesc {
+                slice_id,
+                chunk_id,
+                offset: 0,
+                length: 4096,
+            };
+            raw.write_with_coalesced_reservation(ino, chunk_id, slice, 4096, true)
+                .await
+                .unwrap();
+        }
+        let gc = crate::chunk::BlockStoreGC::new(raw.clone(), f.store.clone()).with_trash_policy(
+            64 << 20,
+            Some(0),
+            false,
+        );
+        raw.unlink(1, "a").await.unwrap();
+        gc.run_gc_cycle(&Default::default()).await.unwrap();
+        assert!(raw.stat(a).await.unwrap().is_none());
+        assert!(f.root.path().join(object_key(group)).exists());
+        let mut output = [0; 4096];
+        f.store
+            .read_range((second, 0), 0, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(output, [2; 4096]);
+        raw.unlink(1, "b").await.unwrap();
+        gc.run_gc_cycle(&Default::default()).await.unwrap();
+        assert!(!f.root.path().join(object_key(group)).exists());
+    }
+
+    #[tokio::test]
     async fn coalesce_gc_orphan_then_truncate_preserves_live_bytes_and_deletes_last_member() {
         let f = fixture(8192, 5000).await;
         let raw = f.meta.store();
