@@ -39,8 +39,7 @@ pub struct VolumeView {
     pub volume_id: Uuid,
     pub root_snapshot_id: SnapshotId,
     pub root_revision: BaseRevision,
-    pub packed_binding:
-        Option<brewfs::workspace::publish::binding::PackedLowerBindingRecord>,
+    pub packed_binding: Option<brewfs::workspace::publish::binding::PackedLowerBindingRecord>,
 }
 
 #[derive(Clone, Debug)]
@@ -76,8 +75,7 @@ pub trait WorkspaceAdmin: Send + Sync {
     async fn packed_binding(
         &self,
         _id: WorkspaceId,
-    ) -> anyhow::Result<Option<brewfs::workspace::publish::binding::PackedLowerBindingRecord>>
-    {
+    ) -> anyhow::Result<Option<brewfs::workspace::publish::binding::PackedLowerBindingRecord>> {
         Ok(None)
     }
     async fn ensure_packed_workspace(
@@ -95,15 +93,13 @@ pub trait WorkspaceAdmin: Send + Sync {
     async fn clean_released_packed_mount(
         &self,
         _workspace: WorkspaceId,
-    ) -> anyhow::Result<Option<brewfs::workspace::packed_admin::PackedReleasedMountReference>>
-    {
+    ) -> anyhow::Result<Option<brewfs::workspace::packed_admin::PackedReleasedMountReference>> {
         Ok(None)
     }
     async fn recovered_packed_mount(
         &self,
         _workspace: WorkspaceId,
-    ) -> anyhow::Result<Option<brewfs::workspace::packed_admin::PackedRecoveredMountReport>>
-    {
+    ) -> anyhow::Result<Option<brewfs::workspace::packed_admin::PackedRecoveredMountReport>> {
         Ok(None)
     }
     /// Routing report only; the recovery driver must acquire the next owner
@@ -140,15 +136,13 @@ pub trait WorkspaceAdmin: Send + Sync {
     async fn packed_mount_recovery_for_cleanup(
         &self,
         _original: brewfs::workspace::packed_admin::PackedReleasedMountReference,
-    ) -> anyhow::Result<Option<brewfs::workspace::packed_admin::PackedRecoveredMountReport>>
-    {
+    ) -> anyhow::Result<Option<brewfs::workspace::packed_admin::PackedRecoveredMountReport>> {
         Ok(None)
     }
     async fn clean_published_view(
         &self,
         _workspace: WorkspaceId,
-    ) -> anyhow::Result<Option<brewfs::workspace::packed_admin::PackedPublishedViewReport>>
-    {
+    ) -> anyhow::Result<Option<brewfs::workspace::packed_admin::PackedPublishedViewReport>> {
         Ok(None)
     }
     async fn clean_unmounted_packed_epoch(
@@ -192,6 +186,13 @@ pub trait WorkspaceAdmin: Send + Sync {
     async fn verify_revision(&self, revision: &BaseRevision) -> anyhow::Result<()>;
     async fn ensure_snapshot(&self, request: EnsureSnapshotRequest)
         -> anyhow::Result<SnapshotView>;
+    async fn snapshot_workspace(
+        &self,
+        _workspace: WorkspaceId,
+        _request: EnsureSnapshotRequest,
+    ) -> anyhow::Result<SnapshotView> {
+        bail!("this administrator cannot publish a native workspace")
+    }
     async fn load_snapshot(&self, id: SnapshotId) -> anyhow::Result<SnapshotView>;
     async fn delete_snapshot(&self, id: SnapshotId) -> anyhow::Result<()>;
     async fn mark_workspace_deleting(&self, id: WorkspaceId, force: bool) -> anyhow::Result<()>;
@@ -325,6 +326,21 @@ where
         Ok(SnapshotView {
             snapshot_id: snapshot.snapshot_id,
             revision: snapshot.revision,
+        })
+    }
+
+    async fn snapshot_workspace(
+        &self,
+        workspace: WorkspaceId,
+        request: EnsureSnapshotRequest,
+    ) -> anyhow::Result<SnapshotView> {
+        let row = self
+            .store
+            .snapshot_workspace(workspace, request.snapshot_id, Some(request.name))
+            .await?;
+        Ok(SnapshotView {
+            snapshot_id: row.snapshot_id,
+            revision: row.revision,
         })
     }
 

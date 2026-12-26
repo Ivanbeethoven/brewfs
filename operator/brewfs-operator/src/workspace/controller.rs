@@ -361,10 +361,7 @@ pub async fn reconcile_workspace(
     // clean-source admission and the workspace phase; checking only Active
     // would let a suspended workspace advertise a clean view while a release
     // transaction is still in flight.
-    let active_lease = view
-        .leases
-        .iter()
-        .any(|lease| matches!(lease.state, LeaseState::Active | LeaseState::Releasing));
+    let active_lease = workspace_has_writers(&view);
     let packed_binding = admin.packed_binding(workspace_id).await?;
     if cluster_workspace.capabilities.packed_ready() && packed_binding.is_none() {
         return Err(anyhow!("packed workspace is missing its mandatory binding").into());
@@ -743,7 +740,9 @@ pub async fn reconcile_workspace_snapshot(
     };
     // An immutable backend snapshot survives parent reactivation. Check the
     // backend before the suspension gate; a Ready status alone is not proof.
-    if snapshot_requires_suspension(&workspace, &snapshot, existing.is_some()) {
+    if snapshot_requires_suspension(&workspace, &snapshot, existing.is_some())
+        || (existing.is_none() && workspace_has_writers(&current))
+    {
         patch_snapshot_status(
             &api,
             &snapshot,
@@ -830,26 +829,16 @@ pub async fn reconcile_workspace_snapshot(
             }
         }
     } else {
-        // No seal transaction exists: a native workspace head is never
-        // turned into an immutable revision. Snapshots come only from a
-        // packed publication.
-        patch_snapshot_status(
-            &api,
-            &snapshot,
-            "Failed",
-            "snapshots require a packed workspace; native workspaces are never sealed",
-            None,
-            None,
-            Some((workspace_id.to_string(), source_head_epoch)),
-        )
-        .await?;
-        return Ok(Action::await_change());
+        if current.record.head_epoch != source_head_epoch {
+            return Err(anyhow!("workspace head changed after snapshot intent").into());
+        }
+        admin.snapshot_workspace(workspace_id, request).await?
     };
     patch_snapshot_status(
         &api,
         &snapshot,
         "Ready",
-        "the packed workspace revision was pinned",
+        "immutable workspace revision pinned",
         Some(pinned.snapshot_id.to_string()),
         Some(revision_to_status(&pinned.revision)),
         Some((workspace_id.to_string(), source_head_epoch)),
@@ -872,6 +861,14 @@ pub fn error_policy_mount(
     _ctx: Arc<OperatorContext>,
 ) -> Action {
     Action::requeue(Duration::from_secs(15))
+}
+
+fn workspace_has_writers(view: &brewfs::workspace::admin::WorkspaceView) -> bool {
+    view.leases
+        .iter()
+        .map(|lease| lease.state)
+        .chain(view.shared_sessions.iter().map(|session| session.state))
+        .any(|state| matches!(state, LeaseState::Active | LeaseState::Releasing))
 }
 
 fn snapshot_requires_suspension(
@@ -999,11 +996,7 @@ async fn cleanup_workspace(
         .parse()?;
     admin.reap_expired_leases().await?;
     let view = admin.inspect_workspace(workspace_id).await?;
-    if view
-        .leases
-        .iter()
-        .any(|lease| matches!(lease.state, LeaseState::Active | LeaseState::Releasing))
-    {
+    if workspace_has_writers(&view) {
         bail!("waiting for the workspace writable lease to be released");
     }
     if workspace.spec.deletion_policy == WorkspaceDeletionPolicy::Retain {
@@ -1011,7 +1004,16 @@ async fn cleanup_workspace(
     }
     let force = force_delete_requested(workspace)?;
     if workspace.spec.deletion_policy == WorkspaceDeletionPolicy::SnapshotAndDelete {
-        ensure_final_snapshot(client, namespace, workspace).await?;
+        let volume_id = deterministic_uuid(resource_uuid(&resource_uid(&cluster)?), "volume");
+        ensure_final_snapshot(
+            client,
+            namespace,
+            workspace,
+            workspace_id,
+            volume_id,
+            admin.as_ref(),
+        )
+        .await?;
     }
     admin.mark_workspace_deleting(workspace_id, force).await
 }
@@ -1020,6 +1022,9 @@ async fn ensure_final_snapshot(
     client: &Client,
     namespace: &str,
     workspace: &BrewFSWorkspace,
+    workspace_id: WorkspaceId,
+    volume_id: Uuid,
+    admin: &dyn WorkspaceAdmin,
 ) -> anyhow::Result<()> {
     let uid = resource_uid(workspace)?;
     let suffix = uid.replace('-', "").chars().take(12).collect::<String>();
@@ -1044,12 +1049,43 @@ async fn ensure_final_snapshot(
             .await?
         }
     };
-    if snapshot
+    if snapshot.spec.cluster_ref != workspace.spec.cluster_ref
+        || snapshot.spec.workspace_ref.name != workspace.name_any()
+        || snapshot.meta().deletion_timestamp.is_some()
+    {
+        bail!("final snapshot {name} is deleting or belongs to another workspace");
+    }
+    let uid = resource_uid(&snapshot)?;
+    let snapshot_id =
+        SnapshotId::from_uuid(deterministic_uuid(volume_id, &format!("snapshot/{uid}")));
+    let status = snapshot
         .status
         .as_ref()
-        .is_none_or(|status| status.phase != "Ready")
+        .filter(|status| {
+            status.phase == "Ready" && status.observed_generation == snapshot.metadata.generation
+        })
+        .ok_or_else(|| anyhow!("waiting for final snapshot {name} to become Ready"))?;
+    // Never discard the source solely on the strength of a cached Ready status.
+    let pinned = admin.load_snapshot(snapshot_id).await?;
+    verify_final_snapshot(
+        status,
+        workspace_id,
+        snapshot_id,
+        &revision_to_status(&pinned.revision),
+    )
+}
+
+fn verify_final_snapshot(
+    status: &BrewFSWorkspaceSnapshotStatus,
+    source: WorkspaceId,
+    expected: SnapshotId,
+    revision: &WorkspaceRevision,
+) -> anyhow::Result<()> {
+    if status.source_workspace_id.as_deref() != Some(source.to_string().as_str())
+        || status.snapshot_id.as_deref() != Some(expected.to_string().as_str())
+        || status.revision.as_ref() != Some(revision)
     {
-        bail!("waiting for final snapshot {name} to become Ready");
+        bail!("final snapshot identity or pinned revision changed");
     }
     Ok(())
 }
@@ -1496,6 +1532,29 @@ mod tests {
         status.source_workspace_id = Some("recorded-source".into());
         status.source_head_epoch = Some(1);
         assert!(!snapshot_requires_suspension(&workspace, &snapshot, false));
+    }
+
+    #[test]
+    fn discard_requires_the_final_snapshot_of_this_workspace_and_revision() {
+        let source = WorkspaceId::new();
+        let pinned = SnapshotId::new();
+        let mut revision = WorkspaceRevision {
+            layer_id: LayerId::new().to_string(),
+            sealed_version: 3,
+            root_hash: "ab".repeat(32),
+        };
+        let status = BrewFSWorkspaceSnapshotStatus {
+            phase: "Ready".into(),
+            snapshot_id: Some(pinned.to_string()),
+            source_workspace_id: Some(source.to_string()),
+            revision: Some(revision.clone()),
+            ..Default::default()
+        };
+        verify_final_snapshot(&status, source, pinned, &revision).unwrap();
+        assert!(verify_final_snapshot(&status, WorkspaceId::new(), pinned, &revision).is_err());
+        assert!(verify_final_snapshot(&status, source, SnapshotId::new(), &revision).is_err());
+        revision.sealed_version += 1;
+        assert!(verify_final_snapshot(&status, source, pinned, &revision).is_err());
     }
 
     #[test]

@@ -108,6 +108,31 @@ pub struct CreateWorkspace {
     pub upper_bucket: Option<String>,
 }
 
+/// A short-lived handoff intent. Only an ordinary lease CAS can consume it.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceResume {
+    pub request_id: Uuid,
+    pub workspace_id: WorkspaceId,
+    pub client: String,
+    pub head_layer_id: LayerId,
+    pub head_epoch: u64,
+    pub next_sequence: u64,
+    pub updated_at_ns: i64,
+    pub expires_at_ns: i64,
+    pub consumed_by: Option<LeaseId>,
+}
+
+/// An exclusive workspace owner, validated against the catalog clock.
+/// A client label is descriptive and never conveys write authority.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct WorkspaceClient {
+    pub workspace_id: WorkspaceId,
+    pub client: Option<String>,
+    pub lease_id: LeaseId,
+    pub holder_generation: u64,
+    pub expires_at_ns: i64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreateSnapshot {
     pub snapshot_id: SnapshotId,
@@ -773,6 +798,32 @@ pub trait WorkspaceStore: Send + Sync {
         request: CreateWorkspace,
     ) -> Result<WorkspaceRecord, WorkspaceError>;
     async fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>, WorkspaceError>;
+    async fn resume_workspace(
+        &self,
+        _workspace: WorkspaceId,
+        _request: Uuid,
+        _client: String,
+    ) -> Result<WorkspaceResume, WorkspaceError> {
+        Err(WorkspaceError::UnsupportedCapability(
+            "distributed workspace resume",
+        ))
+    }
+    async fn workspace_clients(&self) -> Result<Vec<WorkspaceClient>, WorkspaceError> {
+        Err(WorkspaceError::UnsupportedCapability(
+            "distributed client registry",
+        ))
+    }
+    /// Capture a quiescent workspace, unlike create_snapshot which only pins an existing revision.
+    async fn snapshot_workspace(
+        &self,
+        _workspace: WorkspaceId,
+        _id: SnapshotId,
+        _name: Option<String>,
+    ) -> Result<SnapshotRecord, WorkspaceError> {
+        Err(WorkspaceError::UnsupportedCapability(
+            "native workspace snapshot on Redis or TiKV",
+        ))
+    }
     async fn create_snapshot(
         &self,
         request: CreateSnapshot,

@@ -306,6 +306,49 @@ kubectl apply -f manifests/example-workspace.yaml
 kubectl get brewfsworkspaces,brewfsworkspacemounts,brewfsworkspacesnapshots
 ```
 
+### 集群工作区的四个操作
+
+在 Operator 管理的命名空间中，通过下列资源操作工作区。控制器负责确认租约和后端版本。不要再给同一元数据命名空间配置第二套独立的 Manager。自建调度器可以在独立卷上使用[集群管理 API](../../doc/operations/manager.md#cluster-workspaces)。
+
+| 操作 | Kubernetes 操作 | 完成条件 |
+| --- | --- | --- |
+| 恢复 | 将原 `BrewFSWorkspace.spec.desiredState` 设为 `Active`，保留对应的 `BrewFSWorkspaceMount` | 工作负载就绪，挂载状态中有当前 Pod 和租约，原工作区 ID 不变 |
+| 快照 | 应用写入完成并刷盘后，将工作区设为 `Suspended`，等状态变成 `Suspended` 再创建 `BrewFSWorkspaceSnapshot` | 快照进入 `Ready`，同时记录后端快照 ID 和版本 |
+| 分叉 | 创建新 `BrewFSWorkspace`，将 `source.kind` 设为 `Snapshot` 并填写快照名称 | 新工作区进入 `Active`，使用独立 ID 和写入层。要挂载它，再创建指向该工作区的 Mount |
+| 丢弃 | 确认工作区 ID 和 `deletionPolicy: Delete`，卸载后删除该工作区资源 | 控制器确认没有写租约后标记删除。共享数据由引用和后台 GC 保护 |
+
+示例假定当前命名空间的 `agents` 集群已有 `session-a`，下面先发布快照，再从它新建 `session-b`。如果状态是 `RecoveryRequired`，先用原挂载和原 PVC 完成恢复，避免强行清除 finalizer。
+
+```sh
+kubectl patch brewfsworkspace session-a --type merge -p '{"spec":{"desiredState":"Suspended"}}'
+kubectl wait --for=jsonpath='{.status.phase}'=Suspended brewfsworkspace/session-a --timeout=5m
+kubectl apply -f - <<'YAML'
+apiVersion: storage.brewfs.io/v1alpha1
+kind: BrewFSWorkspaceSnapshot
+metadata:
+  name: session-a-v1
+spec:
+  clusterRef: {name: agents}
+  workspaceRef: {name: session-a}
+YAML
+kubectl wait --for=jsonpath='{.status.phase}'=Ready brewfsworkspacesnapshot/session-a-v1 --timeout=10m
+kubectl apply -f - <<'YAML'
+apiVersion: storage.brewfs.io/v1alpha1
+kind: BrewFSWorkspace
+metadata:
+  name: session-b
+spec:
+  clusterRef: {name: agents}
+  source: {kind: Snapshot, name: session-a-v1}
+  desiredState: Active
+  deletionPolicy: Delete
+YAML
+kubectl patch brewfsworkspace session-a --type merge -p '{"spec":{"desiredState":"Active"}}'
+kubectl get brewfsworkspaces,brewfsworkspacemounts,brewfsworkspacesnapshots
+```
+
+常规集群继续使用 packed 发布流程，保留原有的干净卸载和恢复凭据校验。单独部署的 Manager 提供 Redis/TiKV 共享桶工作区的元数据快照。两条路径各自使用所在卷的版本标识。
+
 ## 后续演进方向
 
 这版 operator 目前是“后端栈 + 挂载工作负载”两层模型。后续如果继续扩展，比较自然的方向是：

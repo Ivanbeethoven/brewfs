@@ -445,6 +445,11 @@ fn init_tracing() {
 }
 
 async fn mount_cmd(mut args: MountConfig) -> anyhow::Result<()> {
+    if std::env::var_os("BREWFS_RESUME_ID").is_some()
+        && args.volume_format != VolumeFormat::Workspace
+    {
+        anyhow::bail!("BREWFS_RESUME_ID requires --volume-format workspace");
+    }
     #[cfg(feature = "workspace")]
     if args.volume_format == VolumeFormat::EntityWorkspace && args.experimental_entity_mount {
         return entity_mount::mount(args).await;
@@ -1906,6 +1911,33 @@ where
     let packed_budget = workspace::packed::snapshot::SnapshotMountBudget::from_env()?;
     use workspace::stores::local_metadata::{LocalMetadataBackend, LocalMetadataConfig};
     let metadata_sync = LocalMetadataConfig::from_env(&args.mount_point)?;
+    let label = std::env::var_os("BREWFS_WORKSPACE_CLIENT")
+        .map(|s| {
+            s.into_string()
+                .map_err(|_| anyhow::anyhow!("invalid workspace client label"))
+        })
+        .transpose()?;
+    let resume = std::env::var_os("BREWFS_RESUME_ID")
+        .map(|s| {
+            s.to_string_lossy()
+                .parse::<uuid::Uuid>()
+                .context("invalid BREWFS_RESUME_ID")
+        })
+        .transpose()?;
+    if resume.is_some()
+        && (label.is_none()
+            || args.mount_mode.is_shared()
+            || metadata_sync.is_some()
+            || args.workspace_operator_managed
+            || !matches!(
+                args.meta_backend,
+                MetaBackendKind::Redis | MetaBackendKind::TiKv
+            ))
+    {
+        anyhow::bail!(
+            "resume requires a named, exclusive Redis or TiKV mount with remote metadata"
+        );
+    }
     if args.mount_mode.is_shared() && metadata_sync.is_some() {
         anyhow::bail!(
             "--mount-mode shared requires BREWFS_METADATA_SYNC=remote (local-journal and local-buffered are forbidden)"
@@ -1943,6 +1975,7 @@ where
                     .await?;
             let catalog = KvWorkspaceStore::new(backend)
                 .with_packed_reader_pin_budget(packed_budget.clone())
+                .with_client(label, resume)
                 .with_inode_id_blocks();
             let catalog = Arc::new(if args.workspace_operator_managed {
                 catalog.into_runtime()
@@ -1964,6 +1997,7 @@ where
                     .await?;
             let catalog = KvWorkspaceStore::new(backend)
                 .with_packed_reader_pin_budget(packed_budget.clone())
+                .with_client(label, resume)
                 .with_inode_id_blocks();
             let catalog = Arc::new(if args.workspace_operator_managed {
                 catalog.into_runtime()
@@ -2148,6 +2182,9 @@ where
         anyhow::anyhow!("--workspace is required when volume_format is workspace")
     })?;
     let packed_header = workspace_store.packed_mount_header(workspace_id).await?;
+    if packed_header.is_some() && std::env::var_os("BREWFS_RESUME_ID").is_some() {
+        anyhow::bail!("managed resume requests cannot be used on packed workspaces");
+    }
     let header = match packed_header {
         Some(header) => header,
         None => workspace_store.load_volume_header().await?.ok_or_else(|| {

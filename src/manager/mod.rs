@@ -27,6 +27,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 mod catalog;
+mod lifecycle;
 #[cfg(feature = "native-packed-base")]
 mod native;
 mod revision;

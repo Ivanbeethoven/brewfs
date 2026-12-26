@@ -8,11 +8,11 @@ use brewfs::chunk::cache::ChunksCacheConfig;
 use brewfs::chunk::store::BlockStoreConfig;
 use brewfs::chunk::{ChunkLayout, Compression, ObjectBlockStore};
 use brewfs::workspace::ids::{JournalId, LeaseId};
+use brewfs::workspace::packed::snapshot::SnapshotMountBudget;
 use brewfs::workspace::packed_admin::{
     PackedCleanAdmission, PackedHeadlessSnapshotDescription, PackedHeadlessSnapshotRequest,
     PackedPublishedViewReport, PackedRecoveredMountReport, PackedReleasedMountReference,
 };
-use brewfs::workspace::packed::snapshot::SnapshotMountBudget;
 use brewfs::workspace::publish::binding::PackedLowerBindingRecord;
 use brewfs::workspace::stores::kv_backend::WorkspaceKvBackend;
 use brewfs::workspace::stores::redis::RedisWorkspaceBackend;
@@ -367,8 +367,7 @@ impl<B: WorkspaceKvBackend> WorkspaceAdmin for PackedStoreWorkspaceAdmin<B> {
             owner_id: Some(identity.owner_id.clone()),
         };
         let client = self.object_client(&budget).await?;
-        let scratch =
-            Arc::new(tempfile::tempdir().context("create bounded packed root scratch")?);
+        let scratch = Arc::new(tempfile::tempdir().context("create bounded packed root scratch")?);
         let upper = Arc::new(
             ObjectBlockStore::new_with_configs_async(
                 client.clone(),
@@ -620,6 +619,7 @@ impl<B: WorkspaceKvBackend> WorkspaceAdmin for PackedStoreWorkspaceAdmin<B> {
             base_revision: view.base_revision,
             layer_depth: view.layer_depth,
             leases: view.leases,
+            shared_sessions: self.native.store.list_shared_sessions(id).await?,
         })
     }
     async fn verify_revision(&self, revision: &BaseRevision) -> anyhow::Result<()> {
@@ -631,6 +631,14 @@ impl<B: WorkspaceKvBackend> WorkspaceAdmin for PackedStoreWorkspaceAdmin<B> {
     ) -> anyhow::Result<SnapshotView> {
         self.native.ensure_snapshot(request).await
     }
+    async fn snapshot_workspace(
+        &self,
+        workspace: WorkspaceId,
+        request: EnsureSnapshotRequest,
+    ) -> anyhow::Result<SnapshotView> {
+        self.native.snapshot_workspace(workspace, request).await
+    }
+
     async fn load_snapshot(&self, id: SnapshotId) -> anyhow::Result<SnapshotView> {
         let snapshot = self.native.store.inspect_packed_snapshot(id).await?;
         Ok(SnapshotView {

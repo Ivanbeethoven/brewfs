@@ -140,12 +140,17 @@ unsupported formats are rejected.
 | `GET /volumes/{volume_id}` | Inspect the authoritative catalog identity and root revision |
 | `GET /volumes/{volume_id}/revisions/{layer_id}` | Read and verify the exact v1 or native P1 revision object |
 | `POST /volumes/{volume_id}/forks` | Fork an exact revision into 1–100 independent workspaces |
+| `GET /volumes/{volume_id}/clients` | List unexpired exclusive leases and client labels |
+| `GET /volumes/{volume_id}/snapshots` | List pinned catalog snapshots and revisions |
+| `POST /volumes/{volume_id}/workspaces/{workspace_id}/snapshots` | Publish a quiescent workspace, also available as `/checkpoints` |
+| `POST /volumes/{volume_id}/workspaces/{workspace_id}/resume` | Issue a time-limited request for an exclusive mount |
+| `POST /volumes/{volume_id}/workspaces/{workspace_id}/discard` | Alias for lease-checked workspace deletion |
 | `GET /volumes/{volume_id}/workspaces` | List workspaces; `limit=1..100`, optional `after=UUID` |
 | `GET /volumes/{volume_id}/workspaces/{workspace_id}` | Inspect workspace, base revision, leases, mount identity, and native control state when applicable |
 | `DELETE /volumes/{volume_id}/workspaces/{workspace_id}` | Request a lease-checked logical deletion; preserve shared lower layers |
 | `GET /operations/{operation_id}` | Query durable operation and per-item results |
 
-A mutation returns `202 Accepted`, a `Location` pointing to its operation, and
+Volume creation, fork and discard return `202 Accepted`, a `Location` pointing to the operation, and
 the operation record. Acceptance means the request and target IDs have been
 recorded durably. It does not mean metadata is ready. Inspect the operation's
 state and each item; a successful catalog operation reports metadata readiness,
@@ -220,6 +225,81 @@ epoch/generation, commit sequence, lease presence, and deletion state. The nativ
 per-workspace bucket. Native workspaces use a shared object pool with isolated
 object keys, not an independent bucket per workspace. These fields do not certify
 remote durability; resource and operation-item `remote_ready` remains `null`.
+
+## Cluster workspaces
+
+Use a `workspace` volume on Redis or TiKV and one shared object store.
+Give each worker its own cache, its own backend credentials and the same
+namespace, object layout and bucket. Keep the Console administrator token on
+the coordinator. Use one authority per catalog. The Manager and an Operator
+must not reconcile the same namespace independently.
+
+1. **Resume on a worker.** The coordinator sends
+   `POST /volumes/{v}/workspaces/{w}/resume` with `{"client":"pod-uid"}`
+   and a fresh idempotency key. Pass the returned `request_id` and the same
+   client label to the selected worker. These values contain no credentials.
+   The intent expires after 120 seconds according to the backend clock.
+   A worker must acquire the ordinary exclusive lease while the request
+   still matches the workspace and writable head. Only one acquisition can
+   consume it. A request does not reserve the workspace or start a process.
+
+   ```sh
+   BREWFS_METADATA_SYNC=remote BREWFS_WORKSPACE_CLIENT="$CLIENT" \
+     BREWFS_RESUME_ID="$REQUEST_ID" brewfs mount --volume-format workspace \
+     --workspace "$WORKSPACE_ID" --config "$WORKER_CONFIG" "$MOUNT_POINT"
+   ```
+
+   Wait for the worker's own mount readiness signal. Check `GET /volumes/{v}/clients`
+   for the live exclusive lease, its generation, label and expiry. This list can
+   change immediately and does not establish kernel readiness. A plain client
+   can still mount with existing credentials, and may have a null label.
+   Repeating the request with its original key returns its current receipt,
+   including `consumed_by` once the lease has been acquired. Use a fresh key
+   for a new attempt after expiry or consumption. After a worker crash wait
+   for lease expiry, recover any pending writes and resume from durable state.
+   Never treat unflushed process memory as recoverable.
+
+2. **Snapshot.** Stop changes, fsync application data, wait for remote writes
+   and cleanly unmount. Send `POST /volumes/{v}/workspaces/{w}/snapshots`
+   with `{"name":"baseline-1"}` or `{}`. An active lease, live shared session
+   or unresolved recovery prevents publication. The catalog resolves the
+   visible directory tree, links, metadata, ACLs, xattrs and byte ranges,
+   then atomically pins one sealed depth-one layer. It reuses existing data
+   slices and leaves the source head in place. The coordinator scans both
+   metadata layers. The resolved layer and its indexes must fit a single
+   bounded catalog transaction. An oversized publication fails before the
+   snapshot becomes visible. Use the packed publication workflow for packed
+   volumes. Dedicated upper buckets are ineligible.
+
+3. **Fork.** Send `POST /volumes/{v}/forks` with the snapshot's entire
+   `revision` object and `count` between 1 and 100. Poll the operation to
+   completion. Each successful item has an independent writable head over
+   the pinned lower layer. Use its workspace ID to resume a worker.
+
+4. **Discard.** Stop and unmount the selected branch. Send an empty
+   `POST /volumes/{v}/workspaces/{w}/discard` with an idempotency key.
+   Poll the operation and check `deletion_marked`. A workspace GC worker
+   reclaims unreferenced data separately. Other branches and snapshots
+   continue to pin shared slices. The HTTP response never certifies physical
+   reclamation.
+
+Snapshot and resume return HTTP 200 with a catalog receipt. The key is scoped
+to the volume, workspace and action. A different name or client with the same
+key returns 409. Reuse the original key after a lost response. Retain the
+receipt data with the catalog during backup. Neither action is available
+on SQLite, `native-workspace`, a shared mount or an Operator-managed packed mount.
+
+### Local end-to-end test
+
+On Linux with Redis, Python 3, FUSE 3, and unprivileged user and mount namespaces
+enabled, run the following from the repository root. The user namespace maps
+the caller to the owner of the fresh volume root. All services are disposable
+and bound to loopback.
+
+```sh
+cargo build --locked -p brewfs --no-default-features --features fuse-tokio-runtime,workspace --bin brewfs
+unshare --user --map-root-user --mount -- python3 scripts/test_cluster_lifecycle.py target/debug/brewfs
+```
 
 ## Separate request examples
 
